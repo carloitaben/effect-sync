@@ -1,0 +1,62 @@
+{
+  "name": "test-event",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#/*": "./src/*"
+  },
+  "scripts": {
+    "dev": "pnpm run --parallel \"/^dev:/\"",
+    "dev:app": "vite dev --port 3000",
+    "dev:server": "node --watch src/server/main.ts",
+    "server": "node src/server/main.ts",
+    "build": "vite build",
+    "preview": "vite preview",
+    "start": "node .output/server/index.mjs",
+    "typecheck": "tsc --noEmit -p .",
+    "format": "oxfmt --write .",
+    "format:check": "oxfmt --check .",
+    "lint": "oxlint .",
+    "prepare": "effect-tsgo patch --no-typescript --oxlint",
+    "test": "vitest run",
+    "test:e2e": "playwright test",
+    "generate:db": "drizzle-kit generate",
+    "db:migrate": "drizzle-kit migrate",
+    "db:push": "drizzle-kit push",
+    "db:studio": "drizzle-kit studio",
+    "db:seed": "node src/server/seed.ts",
+    "db:reset": "rm -f data/server.db data/server.db-* && mkdir -p data && drizzle-kit migrate && node src/server/seed.ts"
+  },
+  "dependencies": {
+    "@effect/atom-react": "4.1.5",
+    "@effect/platform-browser": "4.1.5",
+    "@effect/platform-node": "4.1.5",
+    "@effect/sql-sqlite-node": "4.1.5",
+    "@tanstack/react-router": "1.170.46",
+    "@tanstack/react-start": "1.169.7",
+    "drizzle-orm": "1.0.0-rc.5",
+    "effect": "4.1.5",
+    "nitro": "3.0.260610-beta",
+    "react": "^19.3.0",
+    "react-dom": "^19.3.0",
+    "yjs": "13.6.33"
+  },
+  "devDependencies": {
+    "@effect/tsgo": "0.67.7",
+    "@effect/vitest": "4.1.5",
+    "@playwright/test": "1.65.1",
+    "@types/node": "^22.10.2",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.0.1",
+    "drizzle-kit": "1.0.0-rc.5",
+    "fast-check": "4.11.0",
+    "oxfmt": "0.65.0",
+    "oxlint": "1.93.0",
+    "oxlint-tsgolint": "7.0.2006",
+    "typescript": "7.0.2",
+    "vite": "^8.0.0",
+    "vitest": "5.1.1"
+  },
+  "packageManager": "pnpm@11.13.1"
+}

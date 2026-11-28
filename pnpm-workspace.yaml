@@ -1,0 +1,15 @@
+onlyBuiltDependencies:
+  - esbuild
+  - lightningcss
+
+minimumReleaseAgeExclude:
+  - "@effect/tsgo-darwin-arm64@0.67.7"
+  - "@effect/tsgo-darwin-x64@0.67.7"
+  - "@effect/tsgo-linux-arm64@0.67.7"
+  - "@effect/tsgo-linux-arm@0.67.7"
+  - "@effect/tsgo-linux-x64@0.67.7"
+  - "@effect/tsgo-win32-arm64@0.67.7"
+  - "@effect/tsgo-win32-x64@0.67.7"
+  - "@effect/tsgo@0.67.7"
+  - "@effect/vitest@4.1.5"
+  - effect@4.1.5
