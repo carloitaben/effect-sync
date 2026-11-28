@@ -1,4 +1,6 @@
 import { HeadContent, Scripts, createRootRoute } from "@tanstack/react-router"
+import { useEffect } from "react"
+import { enableOfflineShell } from "../offlineShell.ts"
 import appCss from "../styles.css?url"
 
 export const Route = createRootRoute({
@@ -14,6 +16,11 @@ export const Route = createRootRoute({
 })
 
 function RootDocument({ children }: { children: React.ReactNode }) {
+  useEffect(() => {
+    enableOfflineShell().catch((error) =>
+      console.error("offline shell unavailable", error),
+    )
+  }, [])
   return (
     <html lang="en">
       <head>
