@@ -6,6 +6,7 @@ import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import { Base64 } from "effect/encoding"
 import {
+  EventJournal,
   EventLog,
   EventLogMessage,
   EventLogRemote,
@@ -17,6 +18,7 @@ import * as Layer from "effect/Layer"
 import { RpcTest } from "effect/rpc"
 import * as Schedule from "effect/Schedule"
 import * as Scope from "effect/Scope"
+import * as SubscriptionRef from "effect/SubscriptionRef"
 import { ApplicationLog } from "../src/EventLog.ts"
 import * as Database from "../src/server/db/Database.ts"
 import { identities } from "../src/server/db/schema.ts"
@@ -27,6 +29,7 @@ import {
   StoreMappingLayer,
   SyncAuthorizationLayer,
 } from "../src/server/SyncAuthorization.ts"
+import * as CharacterReplica from "../src/sync/CharacterReplica.ts"
 
 export const tempDbFile = () =>
   join(mkdtempSync(join(tmpdir(), "sync-spike-")), "server.db")
@@ -116,6 +119,67 @@ export const startServer = (filename: string) =>
   })
 
 export type TestServer = Effect.Success<ReturnType<typeof startServer>>
+
+const memoryStorage = (): CharacterReplica.SyncStorage => {
+  const map = new Map<string, string>()
+  return {
+    getItem: (k) => map.get(k) ?? null,
+    setItem: (k, v) => void map.set(k, v),
+    removeItem: (k) => void map.delete(k),
+  }
+}
+
+/**
+ * A device: durable journal + storage that survive replica restarts ("reloads").
+ * The server it talks to can be swapped (server restart).
+ */
+export const makeDevice = (server: { current: TestServer }) =>
+  Effect.gen(function* () {
+    const journal = yield* EventJournal.makeMemory
+    const persistent = memoryStorage()
+    const session = memoryStorage()
+    const platform: CharacterReplica.ReplicaPlatform = {
+      journal: () => Layer.succeed(EventJournal.EventJournal, journal),
+      remote: (hooks) =>
+        Layer.effect(
+          EventLogRemote.EventLogRemote,
+          EventLogRemote.makeUnencrypted.pipe(
+            Effect.tap(() => hooks.onConnect),
+          ),
+        ).pipe(
+          Layer.provide(
+            Layer.unwrap(Effect.sync(() => server.current.connectionLayer)),
+          ),
+        ),
+      registerIdentity: (userId, identity) =>
+        Effect.suspend(() => server.current.registerIdentity(userId, identity)),
+      persistent,
+      session,
+    }
+    return { platform }
+  })
+
+/** Opens a replica in its own scope; `close` is a reload/tab close. */
+export const openReplica = (
+  config: CharacterReplica.ReplicaConfig,
+  platform: CharacterReplica.ReplicaPlatform,
+) =>
+  Effect.gen(function* () {
+    const scope = yield* Scope.make()
+    const transport =
+      yield* SubscriptionRef.make<CharacterReplica.TransportState>("connected")
+    const replica = yield* CharacterReplica.make(
+      config,
+      platform,
+      transport,
+    ).pipe(Scope.provide(scope))
+    return Object.assign(replica, { close: Scope.close(scope, Exit.void) })
+  })
+
+export const characterOf = (replica: CharacterReplica.Replica) =>
+  Effect.map(SubscriptionRef.get(replica.character), (o) =>
+    o._tag === "Some" ? o.value : undefined,
+  )
 
 /** Retries an assertion until it passes (sync is asynchronous by nature). */
 export const eventually = <A, E, R>(
