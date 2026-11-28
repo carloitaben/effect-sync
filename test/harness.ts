@@ -1,0 +1,131 @@
+import { mkdtempSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { migrate } from "drizzle-orm/effect-sqlite-node/migrator"
+import * as Context from "effect/Context"
+import * as Effect from "effect/Effect"
+import { Base64 } from "effect/encoding"
+import {
+  EventLog,
+  EventLogMessage,
+  EventLogRemote,
+  EventLogServerUnencrypted,
+  EventLogSessionAuth,
+} from "effect/eventlog"
+import * as Exit from "effect/Exit"
+import * as Layer from "effect/Layer"
+import { RpcTest } from "effect/rpc"
+import * as Schedule from "effect/Schedule"
+import * as Scope from "effect/Scope"
+import { ApplicationLog } from "../src/EventLog.ts"
+import * as Database from "../src/server/db/Database.ts"
+import { identities } from "../src/server/db/schema.ts"
+import { runSeed } from "../src/server/seed.ts"
+import { EventLogStorage } from "../src/server/Server.ts"
+import { ServerHandlers } from "../src/server/ServerHandlers.ts"
+import {
+  StoreMappingLayer,
+  SyncAuthorizationLayer,
+} from "../src/server/SyncAuthorization.ts"
+
+export const tempDbFile = () =>
+  join(mkdtempSync(join(tmpdir(), "sync-spike-")), "server.db")
+
+/** Migrate with drizzle's Effect migrator, then seed through EventLog (like `pnpm db:reset`). */
+export const prepareDatabase = (filename: string) =>
+  Effect.gen(function* () {
+    yield* Effect.gen(function* () {
+      const db = yield* Database.Database
+      yield* migrate(db, { migrationsFolder: "drizzle" })
+    }).pipe(Effect.provide(Database.layerFile(filename)))
+    yield* runSeed(filename)
+  })
+
+/**
+ * The real server (authorization, SQL storage, same-transaction projections) without
+ * HTTP. `close` + `start` on the same file simulates a server restart.
+ */
+export const startServer = (filename: string) =>
+  Effect.gen(function* () {
+    const scope = yield* Scope.make()
+    const shared = yield* Layer.buildWithScope(
+      Layer.mergeAll(
+        EventLogStorage,
+        SyncAuthorizationLayer,
+        StoreMappingLayer,
+      ).pipe(Layer.provideMerge(Database.layerFile(filename))),
+      scope,
+    )
+    const db = Context.get(shared, Database.Database)
+    const authorization = Context.get(
+      shared,
+      EventLogServerUnencrypted.EventLogServerAuthorization,
+    )
+    const storeMapping = Context.get(
+      shared,
+      EventLogServerUnencrypted.StoreMapping,
+    )
+
+    /** One in-memory "connection": its own RPC server, so per-connection auth state is isolated. */
+    const connectionLayer = Layer.effect(
+      EventLogRemote.EventLogRemoteClient,
+      // EventLogRemoteClient also declares optional compaction RPCs this group doesn't have.
+      RpcTest.makeClient(
+        EventLogMessage.EventLogRemoteRpcs,
+      ) as unknown as Effect.Effect<
+        EventLogRemote.EventLogRemoteClient["Service"],
+        never,
+        Scope.Scope
+      >,
+    ).pipe(
+      Layer.provide(
+        EventLogServerUnencrypted.layerNoRpcServer(
+          ApplicationLog,
+          ServerHandlers,
+        ),
+      ),
+      Layer.provide(Layer.succeedContext(shared)),
+    )
+
+    return {
+      filename,
+      db,
+      authorization,
+      storeMapping,
+      connectionLayer,
+      registerIdentity: (
+        userId: string,
+        identity: EventLog.Identity["Service"],
+      ) =>
+        Effect.gen(function* () {
+          const signingPublicKey = Base64.encode(
+            yield* EventLogSessionAuth.deriveSigningPublicKey(identity),
+          )
+          yield* db
+            .insert(identities)
+            .values({
+              publicKey: identity.publicKey,
+              userId,
+              signingPublicKey,
+              createdAt: new Date(),
+            })
+            .onConflictDoNothing()
+        }),
+      close: Scope.close(scope, Exit.void),
+    }
+  })
+
+export type TestServer = Effect.Success<ReturnType<typeof startServer>>
+
+/** Retries an assertion until it passes (sync is asynchronous by nature). */
+export const eventually = <A, E, R>(
+  effect: Effect.Effect<A, E, R>,
+  timeout = 5000,
+) =>
+  Effect.retry(effect, {
+    schedule: Schedule.spaced("25 millis"),
+    times: Math.ceil(timeout / 25),
+  })
+
+/** Runs a throwing assertion as an Effect failure, so `eventually` can retry it. */
+export const check = (f: () => void) => Effect.try(f)
