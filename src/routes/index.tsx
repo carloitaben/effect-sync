@@ -9,6 +9,7 @@ import {
   CharacterEditor,
   type PermissionStatus,
 } from "../editor/CharacterEditor.tsx"
+import { PreferencesSettings } from "../editor/PreferencesSettings.tsx"
 import { DebugPanel, SyncStatus, usePolling } from "../editor/SyncPanel.tsx"
 import { accountKey, useReplica } from "../sync/ReplicaRuntime.ts"
 import { devLogin, request } from "../sync/serverApi.ts"
@@ -62,6 +63,7 @@ function RouteContent() {
       defaultIdleTTL={400}
     >
       <>
+        <PreferencesSettings account={{ serverUrl, userId: user }} />
         <Suspense
           fallback={
             <p role="status" data-startup-stage="local">

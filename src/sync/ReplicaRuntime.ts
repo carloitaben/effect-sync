@@ -1,4 +1,4 @@
-import { useAtomSuspense, useAtomValue } from "@effect/atom-react"
+import { useAtom, useAtomSuspense, useAtomValue } from "@effect/atom-react"
 import * as Cause from "effect/Cause"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
@@ -10,8 +10,10 @@ import * as Schema from "effect/Schema"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import { use, useMemo } from "react"
 import { browser } from "react-dom"
+import type { UserPreferenceSetting } from "../preferences/Preferences.ts"
 import * as BrowserPlatform from "./BrowserPlatform.ts"
 import * as CharacterReplica from "./CharacterReplica.ts"
+import * as PreferencesReplica from "./PreferencesReplica.ts"
 
 export const AccountKey = Schema.Struct({
   serverUrl: Schema.String,
@@ -127,7 +129,40 @@ export const makeReplicaAtoms = (
       .pipe(Atom.withServerValueInitial)
   })
 
-  return { accountRuntime, characterReplica }
+  const preferencesReplica = Atom.family((rawKey: string) => {
+    const account = decodeAccountKey(rawKey)
+    return accountRuntime(accountKey(account))
+      .atom(
+        Effect.gen(function* () {
+          const runtime = yield* AccountRuntime
+          return yield* PreferencesReplica.make(
+            runtime.account.userId,
+            runtime.platform,
+          )
+        }),
+      )
+      .pipe(Atom.withServerValueInitial)
+  })
+
+  const setPreference = Atom.family((rawKey: string) => {
+    const account = decodeAccountKey(rawKey)
+    return accountRuntime(accountKey(account)).fn(
+      (
+        assignment: {
+          readonly setting: UserPreferenceSetting
+          readonly value: boolean
+        },
+        get,
+      ) =>
+        Effect.gen(function* () {
+          const replica = yield* get.result(preferencesReplica(rawKey))
+          yield* replica.set(assignment.setting, assignment.value)
+        }),
+      { concurrent: true },
+    )
+  })
+
+  return { accountRuntime, characterReplica, preferencesReplica, setPreference }
 }
 
 /** The browser app's single atom graph. Each account registry gets its own values. */
@@ -164,6 +199,13 @@ export const useReplica = (key: ReplicaKey): ReplicaResult => {
 /** Reads the replica's native async state without suspending or activating it during SSR. */
 export const useReplicaState = (key: ReplicaKey) =>
   useAtomValue(replicaAtoms.characterReplica(replicaKey(key)))
+
+export const useAccountPreferences = (account: AccountKey) => {
+  const key = accountKey(account)
+  const preferences = useAtomValue(replicaAtoms.preferencesReplica(key))
+  const [saveResult, save] = useAtom(replicaAtoms.setPreference(key))
+  return { preferences, saveResult, save }
+}
 
 /**
  * Subscribes to a SubscriptionRef through an Atom in the current React registry
