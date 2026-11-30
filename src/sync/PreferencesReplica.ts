@@ -7,6 +7,7 @@ import {
   EventRow,
 } from "effect/eventlog"
 import * as Layer from "effect/Layer"
+import * as KeyValueStore from "effect/persistence/KeyValueStore"
 import * as Queue from "effect/Queue"
 import { Reactivity } from "effect/reactivity"
 import * as Schedule from "effect/Schedule"
@@ -58,18 +59,18 @@ const mapReplicaError = <A, E, R>(
 const identityStorageKey = (userId: string) =>
   `preferences-eventlog-identity:${userId}`
 
-const loadOrCreateIdentity = (platform: ReplicaPlatform, userId: string) =>
+const loadOrCreateIdentity = (
+  storage: KeyValueStore.KeyValueStore,
+  userId: string,
+) =>
   Effect.gen(function* () {
     const storageKey = identityStorageKey(userId)
-    const stored = platform.persistent.getItem(storageKey)
-    if (stored !== null) return EventLog.decodeIdentityString(stored)
+    const stored = yield* storage.get(storageKey)
+    if (stored !== undefined) return EventLog.decodeIdentityString(stored)
     const identity = yield* EventLog.makeIdentity.pipe(
       Effect.provide(EventLogEncryption.layerSubtle),
     )
-    platform.persistent.setItem(
-      storageKey,
-      EventLog.encodeIdentityString(identity),
-    )
+    yield* storage.set(storageKey, EventLog.encodeIdentityString(identity))
     return identity
   })
 
@@ -84,7 +85,12 @@ export const make = Effect.fn("PreferencesReplica.make")(function* (
   userId: string,
   platform: ReplicaPlatform,
 ) {
-  const identity = yield* loadOrCreateIdentity(platform, userId)
+  const scope = yield* Scope.Scope
+  const storage = Context.get(
+    yield* Layer.buildWithScope(platform.persistent, scope),
+    KeyValueStore.KeyValueStore,
+  )
+  const identity = yield* loadOrCreateIdentity(storage, userId)
   const storeId = preferenceStoreIdFor(userId)
   const database = preferencesJournalDatabaseFor(userId)
   const values = yield* SubscriptionRef.make<Preferences>(
@@ -122,7 +128,6 @@ export const make = Effect.fn("PreferencesReplica.make")(function* (
       ),
     ),
   )
-  const scope = yield* Scope.Scope
   const context = yield* mapReplicaError(
     "open",
     Layer.buildWithScope(

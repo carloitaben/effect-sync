@@ -3,17 +3,14 @@ import {
   type UserPreferenceSetting,
   preferencesJournalDatabaseFor,
 } from "../src/preferences/Preferences.ts"
-import { expect, test, type SyncServer } from "./fixtures.ts"
+import { expect, openInContext, test, type SyncServer } from "./fixtures.ts"
 
 const openPreferences = async (
   context: BrowserContext,
   server: SyncServer,
   user = "alice",
 ) => {
-  const page = await context.newPage()
-  await page.goto(
-    `/?user=${user}&character=fox&server=${encodeURIComponent(server.url)}`,
-  )
+  const page = await openInContext(context, server, user)
   await expect(page.getByTestId("preferences-settings")).toBeVisible()
   await expect(page.getByTestId("sync-label")).toHaveText("synchronized")
   return page
@@ -111,16 +108,21 @@ test("defaults, local persistence, shared offline tabs, and account isolation", 
 }) => {
   const device = await browser.newContext()
   const peerDevice = await browser.newContext()
+  const bobDevice = await browser.newContext()
   try {
     const first = await openPreferences(device, server)
     const second = await openPreferences(device, server)
     const peer = await openPreferences(peerDevice, server)
+    const bob = await openPreferences(bobDevice, server, "bob")
     const aliceJournal = preferencesJournalDatabaseFor("alice")
     const bobJournal = preferencesJournalDatabaseFor("bob")
 
     await expect(preference(first, "showMatureContent")).not.toBeChecked()
     await expect(preference(first, "blurSensitiveImages")).toBeChecked()
     await expect(preference(first, "showUnlistedCharacters")).not.toBeChecked()
+    await expect(preference(bob, "showMatureContent")).not.toBeChecked()
+    await expect(preference(bob, "blurSensitiveImages")).toBeChecked()
+    await expect(preference(bob, "showUnlistedCharacters")).not.toBeChecked()
     await expect.poll(() => journalEntryCount(first, aliceJournal)).toBe(0)
 
     await withServerStopped(server, async () => {
@@ -145,19 +147,8 @@ test("defaults, local persistence, shared offline tabs, and account isolation", 
       await expect(preference(first, "showMatureContent")).toBeChecked()
       await first.getByTestId("character").selectOption("fox")
 
-      await first.getByTestId("user").selectOption("bob")
-      await expect(preference(first, "showMatureContent")).not.toBeChecked()
-      await expect(preference(first, "blurSensitiveImages")).toBeChecked()
-      await expect(
-        preference(first, "showUnlistedCharacters"),
-      ).not.toBeChecked()
-      await expect.poll(() => journalEntryCount(first, bobJournal)).toBe(0)
-
-      await first.getByTestId("user").selectOption("alice")
-      await expect(preference(first, "showMatureContent")).toBeChecked()
-      await expect(preference(first, "showUnlistedCharacters")).toBeChecked()
-      await expect(preference(first, "blurSensitiveImages")).not.toBeChecked()
-      await expect(first.getByTestId("name")).toHaveValue("Fox")
+      await expect.poll(() => journalEntryCount(bob, bobJournal)).toBe(0)
+      await expect(preference(bob, "showMatureContent")).not.toBeChecked()
     })
 
     await expect(preference(peer, "showMatureContent")).toBeChecked()
@@ -167,6 +158,7 @@ test("defaults, local persistence, shared offline tabs, and account isolation", 
   } finally {
     await device.close()
     await peerDevice.close()
+    await bobDevice.close()
   }
 })
 

@@ -13,6 +13,7 @@ import * as SubscriptionRef from "effect/SubscriptionRef"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import * as CharacterReplica from "../src/sync/CharacterReplica.ts"
+import * as PreferencesReplica from "../src/sync/PreferencesReplica.ts"
 import {
   type AccountKey,
   accountKey,
@@ -318,4 +319,16 @@ describe("account-keyed replica atoms", () => {
     }),
   )
 
+  it.live("preferences identity remains in persistent native storage", () =>
+    Effect.gen(function* () {
+      const platform = localPlatform()
+      yield* Effect.scoped(PreferencesReplica.make("alice", platform))
+      const key = "preferences-eventlog-identity:alice"
+      const storedIdentity = platform.persistentValues.get(key)
+      expect(storedIdentity).toBeDefined()
+
+      yield* Effect.scoped(PreferencesReplica.make("alice", platform))
+      expect(platform.persistentValues.get(key)).toBe(storedIdentity)
+    }),
+  )
 })
