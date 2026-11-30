@@ -63,6 +63,7 @@ const CharacterStoreId = Schema.TemplateLiteralParser([
   "character:",
   Schema.NonEmptyString,
 ])
+export type CharacterStoreIdSuffix = (typeof CharacterStoreId.Type)[1]
 
 export const storeIdFor = (characterId: string) =>
   EventLogMessage.StoreId.make(`character:${characterId}`)

@@ -45,6 +45,7 @@ const PreferenceStoreId = Schema.TemplateLiteralParser([
   "preferences:",
   Schema.NonEmptyString,
 ])
+export type PreferenceStoreIdSuffix = (typeof PreferenceStoreId.Type)[1]
 
 export const userIdFromPreferenceStoreId = (
   storeId: string,
