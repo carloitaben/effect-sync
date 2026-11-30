@@ -12,9 +12,9 @@ import * as Layer from "effect/Layer"
 import * as Result from "effect/Result"
 import * as Schema from "effect/Schema"
 import * as SqlSchema from "effect/sql/SqlSchema"
+import { AccessRole } from "../auth/AccessRole.ts"
 import { characterIdFromStoreId } from "../character/Character.ts"
 import type { CharacterStoreIdSuffix } from "../character/Character.ts"
-import { Roles } from "../dev/fixtures.ts"
 import {
   UserPreferenceAssignment,
   userIdFromPreferenceStoreId,
@@ -57,7 +57,7 @@ const makeAccessFor = (db: Database["Service"]) => {
     }),
     Result: Schema.Struct({
       userId: Schema.String,
-      role: Schema.NullOr(Schema.Literals(Roles)),
+      role: Schema.NullOr(AccessRole),
     }),
     execute: ({ publicKey, characterId }) =>
       db
