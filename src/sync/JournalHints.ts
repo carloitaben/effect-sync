@@ -1,6 +1,4 @@
 import * as Effect from "effect/Effect"
-import * as Option from "effect/Option"
-import * as Queue from "effect/Queue"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
@@ -41,20 +39,21 @@ export const makeJournalHintStream = (
   typeof BroadcastChannel !== "function"
     ? Effect.succeed(Stream.empty as Stream.Stream<void>)
     : Effect.acquireRelease(
-        Effect.gen(function* () {
+        Effect.sync(() => {
           const channel = new BroadcastChannel(channelName(database))
-          const queue = yield* Queue.unbounded<void>()
-          const onMessage = (event: MessageEvent) => {
-            if (Option.isSome(decodeHint(event.data))) {
-              Queue.offerUnsafe(queue, undefined)
-            }
-          }
-          channel.addEventListener("message", onMessage)
-          return { channel, queue, onMessage }
+          const messages = Stream.fromEventListener<MessageEvent>(
+            channel,
+            "message",
+            {
+              capture: false,
+              passive: false,
+              bufferSize: 16,
+            },
+          ).pipe(
+            Stream.filter((event) => decodeHint(event.data)._tag === "Some"),
+            Stream.map(() => undefined),
+          )
+          return { channel, messages }
         }),
-        ({ channel, onMessage }) =>
-          Effect.sync(() => {
-            channel.removeEventListener("message", onMessage)
-            channel.close()
-          }),
-      ).pipe(Effect.map(({ queue }) => Stream.fromQueue(queue)))
+        ({ channel }) => Effect.sync(() => channel.close()),
+      ).pipe(Effect.map(({ messages }) => messages))
