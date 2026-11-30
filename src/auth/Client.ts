@@ -1,9 +1,9 @@
+import { createAuthClient } from "better-auth/client"
 import * as Context from "effect/Context"
 import * as Data from "effect/Data"
 import * as Effect from "effect/Effect"
 import * as FetchHttpClient from "effect/http/FetchHttpClient"
 import * as HttpClient from "effect/http/HttpClient"
-import * as HttpClientError from "effect/http/HttpClientError"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as Layer from "effect/Layer"
 import * as Schema from "effect/Schema"
@@ -15,15 +15,10 @@ export const User = Schema.Struct({
 })
 export type User = typeof User.Type
 
-const SessionIdentityResponse = Schema.Struct({
-  session: Schema.Struct({ id: Schema.String }),
-  user: User,
-})
-const SessionResponse = Schema.NullOr(SessionIdentityResponse)
-const SignInResponse = Schema.Struct({ user: User })
+type AuthSession = ReturnType<typeof createAuthClient>["$Infer"]["Session"]
 export type SessionIdentity = {
   readonly sessionId: string
-  readonly user: User
+  readonly user: AuthSession["user"]
 }
 
 export const Access = Schema.Struct({
@@ -52,62 +47,6 @@ export class DecodeFailure extends Data.TaggedError("AuthDecodeFailure")<{
   readonly cause: unknown
 }> {}
 
-export interface Service {
-  readonly session: (
-    serverUrl: string,
-  ) => Effect.Effect<
-    SessionIdentity | null,
-    HttpClientError.HttpClientError | HttpFailure | DecodeFailure
-  >
-  readonly signIn: (
-    serverUrl: string,
-    email: string,
-    password: string,
-  ) => Effect.Effect<
-    SessionIdentity,
-    HttpClientError.HttpClientError | HttpFailure | DecodeFailure
-  >
-  readonly signOut: (
-    serverUrl: string,
-  ) => Effect.Effect<
-    void,
-    HttpClientError.HttpClientError | HttpFailure | DecodeFailure
-  >
-  readonly me: (
-    serverUrl: string,
-  ) => Effect.Effect<
-    typeof MeResponse.Type,
-    HttpClientError.HttpClientError | HttpFailure | DecodeFailure
-  >
-  readonly users: (
-    serverUrl: string,
-  ) => Effect.Effect<
-    typeof UsersResponse.Type,
-    HttpClientError.HttpClientError | HttpFailure | DecodeFailure
-  >
-  readonly setRole: (
-    serverUrl: string,
-    characterId: string,
-    userId: string,
-    role: GrantRole,
-  ) => Effect.Effect<
-    void,
-    HttpClientError.HttpClientError | HttpFailure | DecodeFailure
-  >
-  readonly removeAccess: (
-    serverUrl: string,
-    characterId: string,
-    userId: string,
-  ) => Effect.Effect<
-    void,
-    HttpClientError.HttpClientError | HttpFailure | DecodeFailure
-  >
-}
-
-export class Client extends Context.Service<Client, Service>()(
-  "effect-sync/Auth/Client",
-) {}
-
 const decode = <A, I, R>(
   operation: string,
   schema: Schema.Codec<A, I, R>,
@@ -119,6 +58,34 @@ const decode = <A, I, R>(
 
 const make = Effect.gen(function* () {
   const client = yield* HttpClient.HttpClient
+  const sdk = (serverUrl: string) =>
+    createAuthClient({
+      baseURL: serverUrl,
+      fetchOptions: { credentials: "include", throw: true },
+    })
+  const sdkRequest = <A>(
+    operation: string,
+    request: (signal: AbortSignal) => Promise<A>,
+  ) =>
+    Effect.tryPromise({
+      try: request,
+      catch: (cause) => {
+        const status =
+          typeof cause === "object" && cause !== null && "status" in cause
+            ? Number(cause.status)
+            : 0
+        return new HttpFailure({
+          operation,
+          status,
+          message:
+            status > 0
+              ? `${operation} failed with HTTP ${status}`
+              : cause instanceof Error
+                ? cause.message
+                : `${operation} request failed`,
+        })
+      },
+    })
   const execute = (
     operation: string,
     request: HttpClientRequest.HttpClientRequest,
@@ -144,11 +111,9 @@ const make = Effect.gen(function* () {
   const session = Effect.fn("AuthClient.session")(function* (
     serverUrl: string,
   ) {
-    const body = yield* execute(
-      "session",
-      HttpClientRequest.get(url(serverUrl, "/api/auth/get-session")),
+    const result = yield* sdkRequest("session", (signal) =>
+      sdk(serverUrl).getSession(undefined, { signal }),
     )
-    const result = yield* decode("session", SessionResponse, body)
     return result === null
       ? null
       : { sessionId: result.session.id, user: result.user }
@@ -159,17 +124,9 @@ const make = Effect.gen(function* () {
     email: string,
     password: string,
   ) {
-    const request = yield* HttpClientRequest.schemaBodyJson(
-      Schema.Struct({ email: Schema.String, password: Schema.String }),
-    )({ email, password })(
-      HttpClientRequest.post(url(serverUrl, "/api/auth/sign-in/email")),
-    ).pipe(
-      Effect.mapError(
-        (cause) => new DecodeFailure({ operation: "sign-in", cause }),
-      ),
+    yield* sdkRequest("sign-in", (signal) =>
+      sdk(serverUrl).signIn.email({ email, password }, { signal }),
     )
-    const body = yield* execute("sign-in", request)
-    yield* decode("sign-in", SignInResponse, body)
     const currentSession = yield* session(serverUrl)
     if (currentSession === null) {
       return yield* new DecodeFailure({
@@ -183,14 +140,8 @@ const make = Effect.gen(function* () {
   const signOut = Effect.fn("AuthClient.signOut")(function* (
     serverUrl: string,
   ) {
-    const body = yield* execute(
-      "sign-out",
-      HttpClientRequest.post(url(serverUrl, "/api/auth/sign-out")),
-    )
-    yield* decode(
-      "sign-out",
-      Schema.Struct({ success: Schema.Literal(true) }),
-      body,
+    yield* sdkRequest("sign-out", (signal) =>
+      sdk(serverUrl).signOut(undefined, { signal }),
     )
   })
 
@@ -254,7 +205,7 @@ const make = Effect.gen(function* () {
     yield* decode("remove access", bodySchema, body)
   })
 
-  return Client.of({
+  return {
     session,
     signIn,
     signOut,
@@ -262,17 +213,25 @@ const make = Effect.gen(function* () {
     users,
     setRole,
     removeAccess,
-  })
+  }
 })
 
-export const layer = Layer.effect(Client, make).pipe(
+export class Client extends Context.Service<
+  Client,
+  Effect.Success<typeof make>
+>()("effect-sync/Auth/Client") {}
+
+export const layer = Layer.effect(Client, Effect.map(make, Client.of)).pipe(
   Layer.provide([
     FetchHttpClient.layer,
     Layer.succeed(FetchHttpClient.RequestInit, { credentials: "include" }),
   ]),
 )
 
-export const session = (serverUrl: string) =>
-  Effect.flatMap(Client, (client) => client.session(serverUrl)).pipe(
-    Effect.provide(layer),
-  )
+export const session = Effect.fn("AuthClient.session")(function* (
+  serverUrl: string,
+) {
+  return yield* Effect.flatMap(Client, (client) =>
+    client.session(serverUrl),
+  ).pipe(Effect.provide(layer))
+})

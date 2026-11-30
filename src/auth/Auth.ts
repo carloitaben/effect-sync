@@ -1,33 +1,22 @@
 import { betterAuth } from "better-auth"
-import { AuthCallError, EffectSqlAdapter } from "better-auth-effect"
-import * as RuntimeConfig from "effect/Config"
+import { EffectSqlAdapter } from "better-auth-effect"
+import * as Config from "effect/Config"
 import * as Context from "effect/Context"
 import * as Data from "effect/Data"
+import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import * as PubSub from "effect/PubSub"
 import * as Redacted from "effect/Redacted"
-import * as Scope from "effect/Scope"
-import { SqlClient } from "effect/sql"
 import * as Stream from "effect/Stream"
 import { demoAccounts } from "./demoAccounts.ts"
 
 export const AUTH_PATH = "/api/auth"
 
-export interface AuthConfig {
+export type AuthConfig = {
   readonly secret: string
   readonly baseURL: string
   readonly trustedOrigins: ReadonlyArray<string>
-}
-
-export interface Session {
-  readonly id: string
-  readonly expiresAt: Date
-  readonly user: {
-    readonly id: string
-    readonly name: string
-    readonly email: string
-  }
 }
 
 export interface SessionRevocation {
@@ -39,35 +28,7 @@ class InvalidAuthConfig extends Data.TaggedError("InvalidAuthConfig")<{
   readonly message: string
 }> {}
 
-/**
- * Preserve the caller's SqlClient context for adapter transactions.
- */
-export interface Service {
-  readonly handler: (
-    request: Request,
-  ) => Effect.Effect<Response, AuthCallError, SqlClient.SqlClient>
-  readonly getSession: (
-    headers: Headers,
-  ) => Effect.Effect<Session | undefined, AuthCallError, SqlClient.SqlClient>
-  readonly isTrustedOrigin: (origin: string | undefined) => boolean
-  readonly sessionRevocations: Stream.Stream<SessionRevocation>
-  readonly sessionRevocationSubscription: Effect.Effect<
-    PubSub.Subscription<SessionRevocation>,
-    never,
-    Scope.Scope
-  >
-  readonly createDemoAccount: (input: {
-    readonly email: string
-    readonly name: string
-    readonly password: string
-  }) => Effect.Effect<void, AuthCallError, SqlClient.SqlClient>
-}
-
-/** @effect-expect-leaking SqlClient */
-export class Auth extends Context.Service<Auth, Service>()(
-  "effect-sync/Auth",
-) {}
-
+/** Preserve the caller's SqlClient context for adapter transactions. */
 const demoUserIds = new Map<string, string>(
   demoAccounts.map(({ email, id }) => [email, id]),
 )
@@ -143,8 +104,8 @@ const make = (config: AuthConfig) =>
         requireEmailVerification: false,
       },
       session: {
-        expiresIn: 30 * 24 * 60 * 60,
-        updateAge: 24 * 60 * 60,
+        expiresIn: Duration.toSeconds(Duration.days(30)),
+        updateAge: Duration.toSeconds(Duration.days(1)),
         cookieCache: { enabled: false },
       },
       databaseHooks: {
@@ -242,19 +203,27 @@ const make = (config: AuthConfig) =>
       },
     )
 
-    return Auth.of({
+    return {
       handler,
       getSession,
-      isTrustedOrigin: (origin) =>
+      isTrustedOrigin: (origin: string | undefined) =>
         origin !== undefined && trustedOrigins.has(origin),
       sessionRevocations: Stream.fromPubSub(revocations),
       sessionRevocationSubscription: PubSub.subscribe(revocations),
       createDemoAccount,
-    })
+    }
   })
 
+export class Auth extends Context.Service<
+  Auth,
+  Effect.Success<ReturnType<typeof make>>
+>()("effect-sync/Auth") {}
+
 export const layer = (config: AuthConfig) =>
-  Layer.effect(Auth, Effect.flatMap(validateConfig(config), make))
+  Layer.effect(
+    Auth,
+    Effect.map(Effect.flatMap(validateConfig(config), make), Auth.of),
+  )
 
 const trustedOriginsFrom = (value: string) =>
   value
@@ -263,9 +232,9 @@ const trustedOriginsFrom = (value: string) =>
     .filter((origin) => origin.length > 0)
 
 export const configFromEnvironment = Effect.gen(function* () {
-  const secret = yield* RuntimeConfig.Redacted("BETTER_AUTH_SECRET")
-  const baseURL = yield* RuntimeConfig.String("BETTER_AUTH_URL")
-  const origins = yield* RuntimeConfig.String("BETTER_AUTH_TRUSTED_ORIGINS")
+  const secret = yield* Config.Redacted("BETTER_AUTH_SECRET")
+  const baseURL = yield* Config.String("BETTER_AUTH_URL")
+  const origins = yield* Config.String("BETTER_AUTH_TRUSTED_ORIGINS")
   const trustedOrigins = trustedOriginsFrom(origins)
   const config = {
     secret: Redacted.value(secret),
