@@ -7,6 +7,7 @@ import * as HttpClient from "effect/http/HttpClient"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as Layer from "effect/Layer"
 import * as Schema from "effect/Schema"
+import { AccessRole } from "./AccessRole.ts"
 
 export const User = Schema.Struct({
   id: Schema.String,
@@ -23,7 +24,7 @@ export type SessionIdentity = {
 
 export const Access = Schema.Struct({
   characterId: Schema.String,
-  role: Schema.Literals(["owner", "editor", "viewer"]),
+  role: AccessRole,
 })
 export type Access = typeof Access.Type
 export const GrantRole = Schema.Literals(["editor", "viewer"])
