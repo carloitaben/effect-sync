@@ -1,5 +1,6 @@
 import { and, eq, sql } from "drizzle-orm"
 import * as Clock from "effect/Clock"
+import * as DateTime from "effect/DateTime"
 import * as Effect from "effect/Effect"
 import { Base64 } from "effect/encoding"
 import * as SchemaBinary from "effect/encoding/SchemaBinary"
@@ -163,7 +164,7 @@ export const SyncAuthorizationLayer = Layer.effect(
     }) => {
       return Effect.gen(function* () {
         const timestamp = yield* Clock.currentTimeMillis
-        const now = new Date(timestamp)
+        const now = DateTime.toDateUtc(DateTime.makeUnsafe(timestamp))
         yield* recordRejectionQuery({
           ...r,
           userId: r.userId ?? null,

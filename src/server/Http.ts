@@ -1,6 +1,7 @@
 import { and, desc, eq } from "drizzle-orm"
 import * as Clock from "effect/Clock"
 import * as Data from "effect/Data"
+import * as DateTime from "effect/DateTime"
 import * as Effect from "effect/Effect"
 import * as Http from "effect/http"
 import * as Layer from "effect/Layer"
@@ -194,7 +195,7 @@ const RegisterIdentity = Http.HttpRouter.add(
     const boundRows = yield* registerAndReadIdentity({
       ...body,
       userId: session.user.id,
-      createdAt: new Date(timestamp),
+      createdAt: DateTime.toDateUtc(DateTime.makeUnsafe(timestamp)),
     })
     const [bound] = boundRows
     if (
