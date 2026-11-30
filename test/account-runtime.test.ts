@@ -107,6 +107,7 @@ const localPlatform = (options?: {
   }
   return {
     ...platform,
+    directoryJournal: platform.journal,
     persistentValues: persistent.values,
     sessionValues: session.values,
     protocol: () => protocolLayer,
