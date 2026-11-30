@@ -1,10 +1,14 @@
 import { and, desc, eq } from "drizzle-orm"
+import * as Clock from "effect/Clock"
 import * as Data from "effect/Data"
 import * as Effect from "effect/Effect"
 import * as Http from "effect/http"
 import * as Layer from "effect/Layer"
 import * as Schema from "effect/Schema"
+import * as SqlSchema from "effect/sql/SqlSchema"
+import { AccessRole } from "../auth/AccessRole.ts"
 import * as Auth from "../auth/Auth.ts"
+import { CharacterStatus } from "../character/Character.ts"
 import { characterIdFromStoreId } from "../character/Character.ts"
 import { userIdFromPreferenceStoreId } from "../preferences/Preferences.ts"
 import { Database } from "./db/Database.ts"
@@ -44,16 +48,25 @@ const roleFor = (
   characterId: string,
 ) =>
   Effect.gen(function* () {
-    const [access] = yield* db
-      .select({ role: characterAccess.role })
-      .from(characterAccess)
-      .where(
-        and(
-          eq(characterAccess.characterId, characterId),
-          eq(characterAccess.userId, userId),
-        ),
-      )
-    return access?.role
+    const accessFor = SqlSchema.findOneOption({
+      Request: Schema.Struct({
+        characterId: Schema.String,
+        userId: Schema.String,
+      }),
+      Result: Schema.Struct({ role: AccessRole }),
+      execute: ({ characterId, userId }) =>
+        db
+          .select({ role: characterAccess.role })
+          .from(characterAccess)
+          .where(
+            and(
+              eq(characterAccess.characterId, characterId),
+              eq(characterAccess.userId, userId),
+            ),
+          ),
+    })
+    const access = yield* accessFor({ characterId, userId })
+    return access._tag === "Some" ? access.value.role : undefined
   })
 
 const AuthHandler = Layer.unwrap(
@@ -78,13 +91,22 @@ const Me = Http.HttpRouter.add(
   Effect.gen(function* () {
     const session = yield* currentSession
     const db = yield* Database
-    const access = yield* db
-      .select({
-        characterId: characterAccess.characterId,
-        role: characterAccess.role,
-      })
-      .from(characterAccess)
-      .where(eq(characterAccess.userId, session.user.id))
+    const accessForUser = SqlSchema.findAll({
+      Request: Schema.Struct({ userId: Schema.String }),
+      Result: Schema.Struct({
+        characterId: Schema.String,
+        role: AccessRole,
+      }),
+      execute: ({ userId }) =>
+        db
+          .select({
+            characterId: characterAccess.characterId,
+            role: characterAccess.role,
+          })
+          .from(characterAccess)
+          .where(eq(characterAccess.userId, userId)),
+    })
+    const access = yield* accessForUser({ userId: session.user.id })
     return json({ user: session.user, access })
   }).pipe(unauthorized),
 )
@@ -95,20 +117,36 @@ const Users = Http.HttpRouter.add(
   Effect.gen(function* () {
     const session = yield* currentSession
     const db = yield* Database
-    const [owned] = yield* db
-      .select({ characterId: characterAccess.characterId })
-      .from(characterAccess)
-      .where(
-        and(
-          eq(characterAccess.userId, session.user.id),
-          eq(characterAccess.role, "owner"),
-        ),
-      )
-      .limit(1)
-    if (owned === undefined) return forbidden()
-    const result = yield* db
-      .select({ id: users.id, name: users.name, email: users.email })
-      .from(users)
+    const ownedCharacter = SqlSchema.findOneOption({
+      Request: Schema.Struct({ userId: Schema.String }),
+      Result: Schema.Struct({ characterId: Schema.String }),
+      execute: ({ userId }) =>
+        db
+          .select({ characterId: characterAccess.characterId })
+          .from(characterAccess)
+          .where(
+            and(
+              eq(characterAccess.userId, userId),
+              eq(characterAccess.role, "owner"),
+            ),
+          )
+          .limit(1),
+    })
+    const owned = yield* ownedCharacter({ userId: session.user.id })
+    if (owned._tag === "None") return forbidden()
+    const allUsers = SqlSchema.findAll({
+      Request: Schema.Struct({}),
+      Result: Schema.Struct({
+        id: Schema.String,
+        name: Schema.String,
+        email: Schema.String,
+      }),
+      execute: () =>
+        db
+          .select({ id: users.id, name: users.name, email: users.email })
+          .from(users),
+    })
+    const result = yield* allUsers({})
     return json(result)
   }).pipe(unauthorized),
 )
@@ -129,18 +167,36 @@ const RegisterIdentity = Http.HttpRouter.add(
       }),
     )
     const db = yield* Database
-    yield* db
-      .insert(identities)
-      .values({
-        ...body,
-        userId: session.user.id,
-        createdAt: new Date(),
-      })
-      .onConflictDoNothing()
-    const [bound] = yield* db
-      .select()
-      .from(identities)
-      .where(eq(identities.publicKey, body.publicKey))
+    const registerAndReadIdentity = SqlSchema.findAll({
+      Request: Schema.Struct({
+        publicKey: Schema.String,
+        signingPublicKey: Schema.String,
+        userId: Schema.String,
+        createdAt: Schema.Date,
+      }),
+      Result: Schema.Struct({
+        publicKey: Schema.String,
+        userId: Schema.String,
+        signingPublicKey: Schema.String,
+        createdAt: Schema.Date,
+      }),
+      execute: (request) =>
+        Effect.flatMap(
+          db.insert(identities).values(request).onConflictDoNothing(),
+          () =>
+            db
+              .select()
+              .from(identities)
+              .where(eq(identities.publicKey, request.publicKey)),
+        ),
+    })
+    const timestamp = yield* Clock.currentTimeMillis
+    const boundRows = yield* registerAndReadIdentity({
+      ...body,
+      userId: session.user.id,
+      createdAt: new Date(timestamp),
+    })
+    const [bound] = boundRows
     if (
       bound?.userId !== session.user.id ||
       bound.signingPublicKey !== body.signingPublicKey
@@ -170,17 +226,35 @@ const Rejections = Http.HttpRouter.add(
         ? (yield* roleFor(db, session.user.id, characterId)) !== undefined
         : preferenceUserId === session.user.id
     if (!authorized) return forbidden()
-    const rows = yield* db
-      .select()
-      .from(syncRejections)
-      .where(
-        and(
-          eq(syncRejections.storeId, storeId),
-          eq(syncRejections.userId, session.user.id),
-        ),
-      )
-      .orderBy(desc(syncRejections.lastAt))
-      .limit(20)
+    const rejectionsForStore = SqlSchema.findAll({
+      Request: Schema.Struct({ storeId: Schema.String, userId: Schema.String }),
+      Result: Schema.Struct({
+        publicKey: Schema.String,
+        storeId: Schema.String,
+        userId: Schema.NullOr(Schema.String),
+        entryCount: Schema.Int,
+        reason: Schema.String,
+        attempts: Schema.Int,
+        firstAt: Schema.Date,
+        lastAt: Schema.Date,
+      }),
+      execute: ({ storeId, userId }) =>
+        db
+          .select()
+          .from(syncRejections)
+          .where(
+            and(
+              eq(syncRejections.storeId, storeId),
+              eq(syncRejections.userId, userId),
+            ),
+          )
+          .orderBy(desc(syncRejections.lastAt))
+          .limit(20),
+    })
+    const rows = yield* rejectionsForStore({
+      storeId,
+      userId: session.user.id,
+    })
     return json(rows)
   }).pipe(unauthorized),
 )
@@ -197,11 +271,25 @@ const CharacterProjection = Http.HttpRouter.add(
     const db = yield* Database
     const role = yield* roleFor(db, session.user.id, id)
     if (role === undefined) return forbidden()
-    const [row] = yield* db
-      .select()
-      .from(characterProjection)
-      .where(eq(characterProjection.id, id))
-    return row === undefined ? json({ error: "not found" }, 404) : json(row)
+    const projectionForId = SqlSchema.findOneOption({
+      Request: Schema.Struct({ id: Schema.String }),
+      Result: Schema.Struct({
+        id: Schema.String,
+        name: Schema.String,
+        species: Schema.String,
+        status: CharacterStatus,
+        isArchived: Schema.Boolean,
+      }),
+      execute: ({ id }) =>
+        db
+          .select()
+          .from(characterProjection)
+          .where(eq(characterProjection.id, id)),
+    })
+    const row = yield* projectionForId({ id })
+    return row._tag === "None"
+      ? json({ error: "not found" }, 404)
+      : json(row.value)
   }).pipe(unauthorized),
 )
 
@@ -221,31 +309,59 @@ const Permissions = Http.HttpRouter.add(
     const db = yield* Database
     const actorRole = yield* roleFor(db, session.user.id, body.characterId)
     if (actorRole !== "owner") return forbidden()
-    const [targetUser] = yield* db
-      .select({ id: users.id })
-      .from(users)
-      .where(eq(users.id, body.userId))
-    if (targetUser === undefined) {
+    const userForId = SqlSchema.findOneOption({
+      Request: Schema.Struct({ id: Schema.String }),
+      Result: Schema.Struct({ id: Schema.String }),
+      execute: ({ id }) =>
+        db.select({ id: users.id }).from(users).where(eq(users.id, id)),
+    })
+    const targetUser = yield* userForId({ id: body.userId })
+    if (targetUser._tag === "None") {
       return json({ error: "user not found" }, 404)
     }
-    const [previousAccess] = yield* db
-      .select({ role: characterAccess.role })
-      .from(characterAccess)
-      .where(
-        and(
-          eq(characterAccess.characterId, body.characterId),
-          eq(characterAccess.userId, body.userId),
-        ),
-      )
-    if (previousAccess?.role === "owner") return forbidden()
-    yield* db
-      .insert(characterAccess)
-      .values(body)
-      .onConflictDoUpdate({
-        target: [characterAccess.characterId, characterAccess.userId],
-        set: { role: body.role },
-      })
-    if (previousAccess?.role !== body.role) {
+    const previousRole = SqlSchema.findOneOption({
+      Request: Schema.Struct({
+        characterId: Schema.String,
+        userId: Schema.String,
+      }),
+      Result: Schema.Struct({ role: AccessRole }),
+      execute: ({ characterId, userId }) =>
+        db
+          .select({ role: characterAccess.role })
+          .from(characterAccess)
+          .where(
+            and(
+              eq(characterAccess.characterId, characterId),
+              eq(characterAccess.userId, userId),
+            ),
+          ),
+    })
+    const previousAccess = yield* previousRole({
+      characterId: body.characterId,
+      userId: body.userId,
+    })
+    if (previousAccess._tag === "Some" && previousAccess.value.role === "owner")
+      return forbidden()
+    const setPermission = SqlSchema.void({
+      Request: Schema.Struct({
+        characterId: Schema.String,
+        userId: Schema.String,
+        role: AccessRole,
+      }),
+      execute: ({ characterId, userId, role }) =>
+        db
+          .insert(characterAccess)
+          .values({ characterId, userId, role })
+          .onConflictDoUpdate({
+            target: [characterAccess.characterId, characterAccess.userId],
+            set: { role },
+          }),
+    })
+    yield* setPermission(body)
+    if (
+      previousAccess._tag === "None" ||
+      previousAccess.value.role !== body.role
+    ) {
       const sessionRpc = yield* SessionRpc.Control
       yield* sessionRpc.revokeCharacterAccess({
         characterId: body.characterId,
@@ -273,15 +389,24 @@ const RemovePermission = Http.HttpRouter.add(
     if (actorRole !== "owner") return forbidden()
     const targetRole = yield* roleFor(db, body.userId, body.characterId)
     if (targetRole === "owner") return forbidden()
-    const removed = yield* db
-      .delete(characterAccess)
-      .where(
-        and(
-          eq(characterAccess.characterId, body.characterId),
-          eq(characterAccess.userId, body.userId),
-        ),
-      )
-      .returning({ characterId: characterAccess.characterId })
+    const removeAccess = SqlSchema.findAll({
+      Request: Schema.Struct({
+        characterId: Schema.String,
+        userId: Schema.String,
+      }),
+      Result: Schema.Struct({ characterId: Schema.String }),
+      execute: ({ characterId, userId }) =>
+        db
+          .delete(characterAccess)
+          .where(
+            and(
+              eq(characterAccess.characterId, characterId),
+              eq(characterAccess.userId, userId),
+            ),
+          )
+          .returning({ characterId: characterAccess.characterId }),
+    })
+    const removed = yield* removeAccess(body)
     if (removed.length === 0) {
       return json({ error: "access entry not found" }, 404)
     }

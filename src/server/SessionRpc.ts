@@ -8,7 +8,9 @@ import * as Headers from "effect/http/Headers"
 import * as Layer from "effect/Layer"
 import * as PubSub from "effect/PubSub"
 import * as Rpc from "effect/rpc/Rpc"
+import * as Schema from "effect/Schema"
 import { SqlClient } from "effect/sql"
+import * as SqlSchema from "effect/sql/SqlSchema"
 import * as Auth from "../auth/Auth.ts"
 import {
   SessionRpcAuthUnavailable,
@@ -69,6 +71,16 @@ const layer = Layer.effectContext(
   Effect.gen(function* () {
     const auth = yield* Auth.Auth
     const db = yield* Database
+    const identityUserForKey = SqlSchema.findOneOption({
+      Request: Schema.Struct({ publicKey: Schema.String }),
+      Result: Schema.Struct({ userId: Schema.String }),
+      execute: ({ publicKey }) =>
+        db
+          .select({ userId: identities.userId })
+          .from(identities)
+          .where(eq(identities.publicKey, publicKey))
+          .limit(1),
+    })
     const sqlContext = yield* Effect.context<SqlClient.SqlClient>()
     const accessRevocations =
       yield* PubSub.unbounded<CharacterAccessRevocation>()
@@ -119,19 +131,14 @@ const layer = Layer.effectContext(
       userId: string,
       requestTag: string,
     ) {
-      const [identity] = yield* db
-        .select({ userId: identities.userId })
-        .from(identities)
-        .where(eq(identities.publicKey, publicKey))
-        .limit(1)
-        .pipe(
-          Effect.provideContext(sqlContext),
-          Effect.tapError((cause) =>
-            Effect.logError("RPC identity lookup failed", cause),
-          ),
-          Effect.mapError(() => authUnavailable(requestTag)),
-        )
-      if (identity?.userId !== userId) {
+      const identity = yield* identityUserForKey({ publicKey }).pipe(
+        Effect.provideContext(sqlContext),
+        Effect.tapError((cause) =>
+          Effect.logError("RPC identity lookup failed", cause),
+        ),
+        Effect.mapError(() => authUnavailable(requestTag)),
+      )
+      if (identity._tag === "None" || identity.value.userId !== userId) {
         return yield* sessionError(requestTag, publicKey)
       }
     })

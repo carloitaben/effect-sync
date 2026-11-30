@@ -82,18 +82,6 @@ const makeAccessFor = (db: Database["Service"]) => {
   })
 }
 
-const userIdFor = Effect.fn("SyncAuthorization.userIdFor")(function* (
-  db: Database["Service"],
-  publicKey: string,
-) {
-  const [row] = yield* db
-    .select({ userId: identities.userId })
-    .from(identities)
-    .where(eq(identities.publicKey, publicKey))
-    .limit(1)
-  return row?.userId
-})
-
 const decodePreferencePayload = Schema.decodeUnknownEffect(
   SchemaBinary.toCodec(UserPreferenceAssignment.payload),
 )
@@ -112,22 +100,46 @@ export const SyncAuthorizationLayer = Layer.effect(
   Effect.gen(function* () {
     const db = yield* Database
     const accessFor = makeAccessFor(db)
+    const userIdFor = SqlSchema.findOneOption({
+      Request: Schema.Struct({ publicKey: Schema.String }),
+      Result: Schema.Struct({ userId: Schema.String }),
+      execute: ({ publicKey }) =>
+        db
+          .select({ userId: identities.userId })
+          .from(identities)
+          .where(eq(identities.publicKey, publicKey))
+          .limit(1),
+    })
+    const identityFor = SqlSchema.findOneOption({
+      Request: Schema.Struct({ publicKey: Schema.String }),
+      Result: Schema.Struct({
+        publicKey: Schema.String,
+        userId: Schema.String,
+        signingPublicKey: Schema.String,
+        createdAt: Schema.Date,
+      }),
+      execute: ({ publicKey }) =>
+        db
+          .select()
+          .from(identities)
+          .where(eq(identities.publicKey, publicKey))
+          .limit(1),
+    })
 
-    const recordRejection = (r: {
-      publicKey: string
-      storeId: string
-      userId: string | undefined
-      entryCount: number
-      reason: string
-    }) => {
-      return Effect.gen(function* () {
-        const timestamp = yield* Clock.currentTimeMillis
-        const now = new Date(timestamp)
-        yield* db
+    const recordRejectionQuery = SqlSchema.void({
+      Request: Schema.Struct({
+        publicKey: Schema.String,
+        storeId: Schema.String,
+        userId: Schema.NullOr(Schema.String),
+        entryCount: Schema.Int,
+        reason: Schema.String,
+        now: Schema.Date,
+      }),
+      execute: ({ now, ...r }) =>
+        db
           .insert(syncRejections)
           .values({
             ...r,
-            userId: r.userId ?? null,
             attempts: 1,
             firstAt: now,
             lastAt: now,
@@ -140,7 +152,23 @@ export const SyncAuthorizationLayer = Layer.effect(
               lastAt: now,
               attempts: sql`${syncRejections.attempts} + 1`,
             },
-          })
+          }),
+    })
+    const recordRejection = (r: {
+      publicKey: string
+      storeId: string
+      userId: string | undefined
+      entryCount: number
+      reason: string
+    }) => {
+      return Effect.gen(function* () {
+        const timestamp = yield* Clock.currentTimeMillis
+        const now = new Date(timestamp)
+        yield* recordRejectionQuery({
+          ...r,
+          userId: r.userId ?? null,
+          now,
+        })
         yield* Effect.logWarning("sync write rejected", r)
       })
     }
@@ -149,15 +177,16 @@ export const SyncAuthorizationLayer = Layer.effect(
     // Defect only Drizzle query errors here; declared auth/store errors stay typed.
     return EventLogServerUnencrypted.EventLogServerAuthorization.of({
       authorizeIdentity: Effect.fn(function* ({ publicKey, signingPublicKey }) {
-        const [identity] = yield* db
-          .select()
-          .from(identities)
-          .where(eq(identities.publicKey, publicKey))
-          .pipe(Effect.catchTag("EffectDrizzleQueryError", Effect.die))
+        const identity = yield* identityFor({ publicKey }).pipe(
+          Effect.catchTags({
+            EffectDrizzleQueryError: Effect.die,
+            SchemaError: Effect.die,
+          }),
+        )
         if (
-          identity === undefined ||
+          identity._tag === "None" ||
           signingPublicKey === undefined ||
-          Base64.encode(signingPublicKey) !== identity.signingPublicKey
+          Base64.encode(signingPublicKey) !== identity.value.signingPublicKey
         ) {
           return yield* new EventLogServerUnencrypted.EventLogServerAuthError({
             reason: "Unauthorized",
@@ -170,9 +199,13 @@ export const SyncAuthorizationLayer = Layer.effect(
         const target = storeTargetFor(storeId)
         let allowed = false
         if (target?._tag === "UserPreferences") {
-          const userId = yield* userIdFor(db, publicKey).pipe(
-            Effect.catchTag("EffectDrizzleQueryError", Effect.die),
+          const user = yield* userIdFor({ publicKey }).pipe(
+            Effect.catchTags({
+              EffectDrizzleQueryError: Effect.die,
+              SchemaError: Effect.die,
+            }),
           )
+          const userId = user._tag === "Some" ? user.value.userId : undefined
           allowed = userId === target.userId
         } else if (target?._tag === "Character") {
           const access = yield* accessFor(publicKey, target.characterId).pipe(
@@ -215,9 +248,13 @@ export const SyncAuthorizationLayer = Layer.effect(
                 ? `entries are not valid for ${storeId}`
                 : undefined
         } else if (target?._tag === "UserPreferences") {
-          userId = yield* userIdFor(db, publicKey).pipe(
-            Effect.catchTag("EffectDrizzleQueryError", Effect.die),
+          const user = yield* userIdFor({ publicKey }).pipe(
+            Effect.catchTags({
+              EffectDrizzleQueryError: Effect.die,
+              SchemaError: Effect.die,
+            }),
           )
+          userId = user._tag === "Some" ? user.value.userId : undefined
           if (userId !== target.userId) {
             reason = `user ${userId ?? "?"} cannot write ${storeId}`
           } else {
@@ -241,7 +278,12 @@ export const SyncAuthorizationLayer = Layer.effect(
           userId,
           entryCount: entries.length,
           reason,
-        }).pipe(Effect.catchTag("EffectDrizzleQueryError", Effect.die))
+        }).pipe(
+          Effect.catchTags({
+            EffectDrizzleQueryError: Effect.die,
+            SchemaError: Effect.die,
+          }),
+        )
         return yield* new EventLogServerUnencrypted.EventLogServerAuthError({
           reason: "Unauthorized",
           publicKey,
@@ -258,20 +300,37 @@ export const StoreMappingLayer = Layer.effect(
   EventLogServerUnencrypted.StoreMapping,
   Effect.gen(function* () {
     const db = yield* Database
+    const storeExists = SqlSchema.findAll({
+      Request: Schema.Struct({
+        kind: Schema.Literals(["character", "user"]),
+        id: Schema.String,
+      }),
+      Result: Schema.Struct({ id: Schema.String }),
+      execute: ({ kind, id }) =>
+        kind === "character"
+          ? db
+              .select({ id: characters.id })
+              .from(characters)
+              .where(eq(characters.id, id))
+          : db.select({ id: users.id }).from(users).where(eq(users.id, id)),
+    })
     const exists = (storeId: string) => {
       const target = storeTargetFor(storeId)
       if (target === undefined) return Effect.succeed(false)
-      return target._tag === "Character"
-        ? db
-            .select({ id: characters.id })
-            .from(characters)
-            .where(eq(characters.id, target.characterId))
-            .pipe(Effect.map((rows) => rows.length > 0))
-        : db
-            .select({ id: users.id })
-            .from(users)
-            .where(eq(users.id, target.userId))
-            .pipe(Effect.map((rows) => rows.length > 0))
+      const query =
+        target._tag === "Character"
+          ? storeExists({ kind: "character", id: target.characterId }).pipe(
+              Effect.map((rows) => rows.length > 0),
+            )
+          : storeExists({ kind: "user", id: target.userId }).pipe(
+              Effect.map((rows) => rows.length > 0),
+            )
+      return query.pipe(
+        Effect.catchTags({
+          EffectDrizzleQueryError: Effect.die,
+          SchemaError: Effect.die,
+        }),
+      )
     }
     // StoreMapping errors become Unauthorized on writes in Effect 4.1.5, so only
     // NotFound remains typed; do not relabel a database failure as PersistenceFailure.
@@ -287,11 +346,8 @@ export const StoreMappingLayer = Layer.effect(
                   storeId,
                 }),
               ),
-        ).pipe(Effect.catchTag("EffectDrizzleQueryError", Effect.die)),
-      hasStore: ({ storeId }) =>
-        exists(storeId).pipe(
-          Effect.catchTag("EffectDrizzleQueryError", Effect.die),
         ),
+      hasStore: ({ storeId }) => exists(storeId),
     })
   }),
 )
