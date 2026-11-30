@@ -3,8 +3,11 @@ import { EffectDrizzleQueryError } from "drizzle-orm/effect-core/errors"
 import * as Effect from "effect/Effect"
 import { EventLog, EventRow } from "effect/eventlog"
 import * as Layer from "effect/Layer"
+import * as Schema from "effect/Schema"
+import * as SqlSchema from "effect/sql/SqlSchema"
 import {
   CharacterCompaction,
+  Character,
   CharacterPersistenceError,
   CharacterRow,
 } from "../character/Character.ts"
@@ -20,13 +23,17 @@ export const mapProjectionError = <A, E, R>(
   effect: Effect.Effect<A, E, R>,
 ): Effect.Effect<
   A,
-  CharacterPersistenceError | Exclude<E, Extract<E, EffectDrizzleQueryError>>,
+  | CharacterPersistenceError
+  | Exclude<E, Extract<E, EffectDrizzleQueryError | Schema.SchemaError>>,
   R
 > =>
   Effect.catchIf(
     effect,
-    (error): error is Extract<E, EffectDrizzleQueryError> =>
-      error instanceof EffectDrizzleQueryError,
+    (
+      error,
+    ): error is Extract<E, EffectDrizzleQueryError | Schema.SchemaError> =>
+      error instanceof EffectDrizzleQueryError ||
+      error instanceof Schema.SchemaError,
     () =>
       Effect.fail(
         new CharacterPersistenceError({
@@ -46,31 +53,44 @@ export const mapProjectionError = <A, E, R>(
 const Handlers = EventLog.group(ApplicationEvents, (handlers) =>
   Effect.gen(function* () {
     const db = yield* Database
+    const setProjection = SqlSchema.void({
+      Request: Character,
+      execute: (row) =>
+        db.insert(characterProjection).values(row).onConflictDoUpdate({
+          target: characterProjection.id,
+          set: row,
+        }),
+    })
+    const patchProjection = SqlSchema.void({
+      Request: Schema.Struct({
+        id: Schema.String,
+        fields: Schema.Struct({
+          name: Schema.optionalKey(Character.fields.name),
+          species: Schema.optionalKey(Character.fields.species),
+          status: Schema.optionalKey(Character.fields.status),
+          isArchived: Schema.optionalKey(Character.fields.isArchived),
+        }),
+      }),
+      execute: ({ id, fields }) =>
+        db
+          .update(characterProjection)
+          .set(fields)
+          .where(eq(characterProjection.id, id)),
+    })
+    const removeProjection = SqlSchema.void({
+      Request: Schema.Struct({ id: Schema.String }),
+      execute: ({ id }) =>
+        db.delete(characterProjection).where(eq(characterProjection.id, id)),
+    })
     return (
       handlers
         .handle(
           "CharacterRow.v1",
           EventRow.handler(CharacterRow, {
-            set: (row) =>
-              mapProjectionError(
-                db.insert(characterProjection).values(row).onConflictDoUpdate({
-                  target: characterProjection.id,
-                  set: row,
-                }),
-              ),
+            set: (row) => mapProjectionError(setProjection(row)),
             patch: (id, fields) =>
-              mapProjectionError(
-                db
-                  .update(characterProjection)
-                  .set(fields)
-                  .where(eq(characterProjection.id, id)),
-              ),
-            remove: (id) =>
-              mapProjectionError(
-                db
-                  .delete(characterProjection)
-                  .where(eq(characterProjection.id, id)),
-              ),
+              mapProjectionError(patchProjection({ id, fields })),
+            remove: (id) => mapProjectionError(removeProjection({ id })),
           }),
         )
         // Yjs updates are stored in the log only; the server does not merge a Y.Doc.

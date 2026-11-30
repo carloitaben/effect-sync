@@ -1,9 +1,12 @@
 import { and, desc, eq } from "drizzle-orm"
+import * as Clock from "effect/Clock"
 import * as Data from "effect/Data"
 import * as Effect from "effect/Effect"
 import * as Http from "effect/http"
 import * as Layer from "effect/Layer"
 import * as Schema from "effect/Schema"
+import * as SqlSchema from "effect/sql/SqlSchema"
+import { CharacterStatus } from "../character/Character.ts"
 import { Roles } from "../dev/fixtures.ts"
 import { Database } from "./db/Database.ts"
 import {
@@ -25,8 +28,22 @@ class NotLoggedIn extends Data.TaggedError("NotLoggedIn") {}
 const findUser = (userId: string) =>
   Effect.gen(function* () {
     const db = yield* Database
-    const [user] = yield* db.select().from(users).where(eq(users.id, userId))
-    return user
+    const userForId = SqlSchema.findOneOption({
+      Request: Schema.Struct({ id: Schema.String }),
+      Result: Schema.Struct({
+        id: Schema.String,
+        name: Schema.String,
+        email: Schema.String,
+        emailVerified: Schema.Boolean,
+        image: Schema.NullOr(Schema.String),
+        createdAt: Schema.String,
+        updatedAt: Schema.String,
+      }),
+      execute: ({ id }) =>
+        db.select().from(users).where(eq(users.id, id)).limit(1),
+    })
+    const result = yield* userForId({ id: userId })
+    return result._tag === "Some" ? result.value : undefined
   })
 
 const currentUser = Effect.gen(function* () {
@@ -72,13 +89,22 @@ const Me = Http.HttpRouter.add(
   Effect.gen(function* () {
     const user = yield* currentUser
     const db = yield* Database
-    const access = yield* db
-      .select({
-        characterId: characterAccess.characterId,
-        role: characterAccess.role,
-      })
-      .from(characterAccess)
-      .where(eq(characterAccess.userId, user.id))
+    const accessForUser = SqlSchema.findAll({
+      Request: Schema.Struct({ userId: Schema.String }),
+      Result: Schema.Struct({
+        characterId: Schema.String,
+        role: Schema.Literals(Roles),
+      }),
+      execute: ({ userId }) =>
+        db
+          .select({
+            characterId: characterAccess.characterId,
+            role: characterAccess.role,
+          })
+          .from(characterAccess)
+          .where(eq(characterAccess.userId, userId)),
+    })
+    const access = yield* accessForUser({ userId: user.id })
     return json({ user, access })
   }).pipe(unauthorized),
 )
@@ -88,7 +114,20 @@ const Users = Http.HttpRouter.add(
   "/users",
   Effect.gen(function* () {
     const db = yield* Database
-    return json(yield* db.select().from(users))
+    const allUsers = SqlSchema.findAll({
+      Request: Schema.Struct({}),
+      Result: Schema.Struct({
+        id: Schema.String,
+        name: Schema.String,
+        email: Schema.String,
+        emailVerified: Schema.Boolean,
+        image: Schema.NullOr(Schema.String),
+        createdAt: Schema.String,
+        updatedAt: Schema.String,
+      }),
+      execute: () => db.select().from(users),
+    })
+    return json(yield* allUsers({}))
   }),
 )
 
@@ -108,14 +147,36 @@ const RegisterIdentity = Http.HttpRouter.add(
       }),
     )
     const db = yield* Database
-    yield* db
-      .insert(identities)
-      .values({ ...body, userId: user.id, createdAt: new Date() })
-      .onConflictDoNothing()
-    const [bound] = yield* db
-      .select()
-      .from(identities)
-      .where(eq(identities.publicKey, body.publicKey))
+    const registerAndReadIdentity = SqlSchema.findAll({
+      Request: Schema.Struct({
+        publicKey: Schema.String,
+        signingPublicKey: Schema.String,
+        userId: Schema.String,
+        createdAt: Schema.Date,
+      }),
+      Result: Schema.Struct({
+        publicKey: Schema.String,
+        userId: Schema.String,
+        signingPublicKey: Schema.String,
+        createdAt: Schema.Date,
+      }),
+      execute: (request) =>
+        Effect.flatMap(
+          db.insert(identities).values(request).onConflictDoNothing(),
+          () =>
+            db
+              .select()
+              .from(identities)
+              .where(eq(identities.publicKey, request.publicKey)),
+        ),
+    })
+    const timestamp = yield* Clock.currentTimeMillis
+    const boundRows = yield* registerAndReadIdentity({
+      ...body,
+      userId: user.id,
+      createdAt: new Date(timestamp),
+    })
+    const [bound] = boundRows
     if (
       bound?.userId !== user.id ||
       bound.signingPublicKey !== body.signingPublicKey
@@ -137,12 +198,27 @@ const Rejections = Http.HttpRouter.add(
       Schema.Struct({ storeId: Schema.String }),
     )
     const db = yield* Database
-    const rows = yield* db
-      .select()
-      .from(syncRejections)
-      .where(eq(syncRejections.storeId, storeId))
-      .orderBy(desc(syncRejections.lastAt))
-      .limit(20)
+    const rejectionsForStore = SqlSchema.findAll({
+      Request: Schema.Struct({ storeId: Schema.String }),
+      Result: Schema.Struct({
+        publicKey: Schema.String,
+        storeId: Schema.String,
+        userId: Schema.NullOr(Schema.String),
+        entryCount: Schema.Int,
+        reason: Schema.String,
+        attempts: Schema.Int,
+        firstAt: Schema.Date,
+        lastAt: Schema.Date,
+      }),
+      execute: ({ storeId }) =>
+        db
+          .select()
+          .from(syncRejections)
+          .where(eq(syncRejections.storeId, storeId))
+          .orderBy(desc(syncRejections.lastAt))
+          .limit(20),
+    })
+    const rows = yield* rejectionsForStore({ storeId })
     return json(rows)
   }),
 )
@@ -156,11 +232,25 @@ const CharacterProjection = Http.HttpRouter.add(
       Schema.Struct({ id: Schema.String }),
     )
     const db = yield* Database
-    const [row] = yield* db
-      .select()
-      .from(characterProjection)
-      .where(eq(characterProjection.id, id))
-    return row === undefined ? json({ error: "not found" }, 404) : json(row)
+    const projectionForId = SqlSchema.findOneOption({
+      Request: Schema.Struct({ id: Schema.String }),
+      Result: Schema.Struct({
+        id: Schema.String,
+        name: Schema.String,
+        species: Schema.String,
+        status: CharacterStatus,
+        isArchived: Schema.Boolean,
+      }),
+      execute: ({ id }) =>
+        db
+          .select()
+          .from(characterProjection)
+          .where(eq(characterProjection.id, id)),
+    })
+    const row = yield* projectionForId({ id })
+    return row._tag === "None"
+      ? json({ error: "not found" }, 404)
+      : json(row.value)
   }),
 )
 
@@ -177,15 +267,24 @@ const Permissions = Http.HttpRouter.add(
       }),
     )
     const db = yield* Database
-    yield* db
-      .update(characterAccess)
-      .set({ role: body.role })
-      .where(
-        and(
-          eq(characterAccess.characterId, body.characterId),
-          eq(characterAccess.userId, body.userId),
-        ),
-      )
+    const updatePermission = SqlSchema.void({
+      Request: Schema.Struct({
+        characterId: Schema.String,
+        userId: Schema.String,
+        role: Schema.Literals(Roles),
+      }),
+      execute: ({ characterId, userId, role }) =>
+        db
+          .update(characterAccess)
+          .set({ role })
+          .where(
+            and(
+              eq(characterAccess.characterId, characterId),
+              eq(characterAccess.userId, userId),
+            ),
+          ),
+    })
+    yield* updatePermission(body)
     return json(body)
   }),
 )
