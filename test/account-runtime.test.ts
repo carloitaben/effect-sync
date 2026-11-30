@@ -1,15 +1,19 @@
 import { RegistryProvider } from "@effect/atom-react"
 import { describe, expect, it } from "@effect/vitest"
+import * as Cause from "effect/Cause"
 import * as Effect from "effect/Effect"
 import { EventJournal, EventLogRemote } from "effect/eventlog"
 import * as Layer from "effect/Layer"
+import * as KeyValueStore from "effect/persistence/KeyValueStore"
 import { Atom } from "effect/reactivity"
 import { AtomRegistry } from "effect/reactivity"
 import * as AsyncResult from "effect/reactivity/AsyncResult"
 import { RpcClient, RpcSerialization } from "effect/rpc"
+import * as SubscriptionRef from "effect/SubscriptionRef"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import * as CharacterReplica from "../src/sync/CharacterReplica.ts"
+import * as PreferencesReplica from "../src/sync/PreferencesReplica.ts"
 import {
   type AccountKey,
   accountKey,
@@ -20,15 +24,6 @@ import {
 import { check, eventually } from "./harness.ts"
 
 const serverUrl = "http://localhost:1"
-
-const memoryStorage = (): CharacterReplica.SyncStorage => {
-  const values = new Map<string, string>()
-  return {
-    getItem: (key) => values.get(key) ?? null,
-    setItem: (key, value) => void values.set(key, value),
-    removeItem: (key) => void values.delete(key),
-  }
-}
 
 const protocolLayer = Layer.effect(
   RpcClient.Protocol,
@@ -50,7 +45,28 @@ const protocolLayer = Layer.effect(
  * remote never completes, and no server is involved. Scope finalizers remain
  * the real CharacterReplica/Bridge ones.
  */
-const localPlatform = (options?: { readonly failingIdentity?: boolean }) => {
+const memoryKeyValueStore = () => {
+  const values = new Map<string, string>()
+  const service = KeyValueStore.makeStringOnly({
+    get: (key) => Effect.sync(() => values.get(key)),
+    set: (key, value) => Effect.sync(() => void values.set(key, value)),
+    remove: (key) => Effect.sync(() => void values.delete(key)),
+    clear: Effect.sync(() => values.clear()),
+    size: Effect.sync(() => values.size),
+    keys: Effect.sync(() => [...values.keys()]),
+  })
+  return {
+    layer: Layer.succeed(KeyValueStore.KeyValueStore, service),
+    values,
+  }
+}
+
+const localPlatform = (options?: {
+  readonly failingIdentity?: boolean
+  readonly failingStorage?: boolean
+}) => {
+  const persistent = memoryKeyValueStore()
+  const session = memoryKeyValueStore()
   const journals = new Map<string, EventJournal.EventJournal["Service"]>()
   const journalFor = (database: string) => {
     const existing = journals.get(database)
@@ -67,11 +83,32 @@ const localPlatform = (options?: { readonly failingIdentity?: boolean }) => {
       options?.failingIdentity === true
         ? Effect.die(new Error("session expired"))
         : Effect.void,
-    persistent: memoryStorage(),
-    session: memoryStorage(),
+    persistent:
+      options?.failingStorage === true
+        ? Layer.succeed(
+            KeyValueStore.KeyValueStore,
+            KeyValueStore.makeStringOnly({
+              get: () =>
+                Effect.fail(
+                  new KeyValueStore.KeyValueStoreError({
+                    method: "get",
+                    message: "storage denied",
+                  }),
+                ),
+              set: () => Effect.void,
+              remove: () => Effect.void,
+              clear: Effect.void,
+              size: Effect.succeed(0),
+              keys: Effect.succeed([]),
+            }),
+          )
+        : persistent.layer,
+    session: session.layer,
   }
   return {
     ...platform,
+    persistentValues: persistent.values,
+    sessionValues: session.values,
     protocol: () => protocolLayer,
   }
 }
@@ -145,10 +182,20 @@ describe("account-keyed replica atoms", () => {
         const registry = AtomRegistry.make()
         const unmount = registry.mount(atom)
         const replica = yield* waitReplica(registry, atom)
+        expect(platform.persistentValues.has("eventlog-identity:alice")).toBe(
+          true,
+        )
+        expect(
+          platform.persistentValues.has("eventlog-remote-id:journal:alice:fox"),
+        ).toBe(false)
         const before = yield* entryCount(replica)
         yield* replica.patch({ name: "Durable after disposal" })
         const written = yield* entryCount(replica)
         expect(written).toBeGreaterThan(before)
+        yield* replica.disconnect
+        expect(
+          platform.sessionValues.has("eventlog-offline:journal:alice:fox"),
+        ).toBe(true)
         unmount()
         yield* disposeRegistry(registry)
         yield* waitDestroyed(replica.doc)
@@ -158,6 +205,15 @@ describe("account-keyed replica atoms", () => {
         const reopened = AtomRegistry.make()
         const reopenedAtom = atoms.characterReplica(replicaKey(key))
         const reopenedReplica = yield* waitReplica(reopened, reopenedAtom)
+        expect(reopenedReplica.identity.publicKey).toBe(
+          replica.identity.publicKey,
+        )
+        expect(
+          platform.sessionValues.has("eventlog-offline:journal:alice:fox"),
+        ).toBe(true)
+        expect(yield* SubscriptionRef.get(reopenedReplica.sync)).toMatchObject({
+          wantsOnline: false,
+        })
         expect(yield* entryCount(reopenedReplica)).toBeGreaterThanOrEqual(
           written,
         )
@@ -237,6 +293,42 @@ describe("account-keyed replica atoms", () => {
       expect(yield* entryCount(replica)).toBeGreaterThan(0)
       expect(replica.doc.isDestroyed).toBe(false)
       yield* disposeRegistry(registry)
+    }),
+  )
+
+  it.live("a failing native key-value store fails replica initialization", () =>
+    Effect.gen(function* () {
+      const platform = localPlatform({ failingStorage: true })
+      const atoms = makeReplicaAtoms(() => platform)
+      const registry = AtomRegistry.make()
+      const atom = atoms.characterReplica(
+        replicaKey({ serverUrl, userId: "alice", characterId: "fox" }),
+      )
+      const unmount = registry.mount(atom)
+      yield* eventually(
+        check(() => {
+          const result = registry.get(atom)
+          expect(AsyncResult.isFailure(result)).toBe(true)
+          if (AsyncResult.isFailure(result)) {
+            expect(Cause.pretty(result.cause)).toContain("storage denied")
+          }
+        }),
+      )
+      unmount()
+      yield* disposeRegistry(registry)
+    }),
+  )
+
+  it.live("preferences identity remains in persistent native storage", () =>
+    Effect.gen(function* () {
+      const platform = localPlatform()
+      yield* Effect.scoped(PreferencesReplica.make("alice", platform))
+      const key = "preferences-eventlog-identity:alice"
+      const storedIdentity = platform.persistentValues.get(key)
+      expect(storedIdentity).toBeDefined()
+
+      yield* Effect.scoped(PreferencesReplica.make("alice", platform))
+      expect(platform.persistentValues.get(key)).toBe(storedIdentity)
     }),
   )
 })
