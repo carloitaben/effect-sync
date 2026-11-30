@@ -70,6 +70,8 @@ export interface AccountReplicaPlatform extends Omit<
   ReplicaPlatform,
   "remote"
 > {
+  /** Directory reads must not run replica startup recovery side effects. */
+  readonly directoryJournal: ReplicaPlatform["journal"]
   readonly protocol: (
     hooks: RpcClient.ConnectionHooks["Service"],
   ) => Layer.Layer<RpcClient.Protocol>
@@ -117,7 +119,27 @@ export const remoteIdKey = (database: string) =>
   `eventlog-remote-id:${database}`
 const offlineKey = (config: ReplicaConfig) =>
   `eventlog-offline:${journalDatabase(config)}`
-const identityKey = (userId: string) => `eventlog-identity:${userId}`
+export const identityStorageKey = (userId: string) =>
+  `eventlog-identity:${userId}`
+
+export class StoredIdentityDecodeError extends Data.TaggedError(
+  "StoredIdentityDecodeError",
+)<{
+  readonly cause: unknown
+}> {}
+
+export const readExistingIdentity = (
+  storage: KeyValueStore.KeyValueStore,
+  userId: string,
+) =>
+  Effect.gen(function* () {
+    const stored = yield* storage.get(identityStorageKey(userId))
+    if (stored === undefined) return undefined
+    return yield* Effect.try({
+      try: () => EventLog.decodeIdentityString(stored),
+      catch: (cause) => new StoredIdentityDecodeError({ cause }),
+    })
+  })
 
 /** One EventLog identity per (user, installation), persisted so the server's key binding stays valid. */
 const loadOrCreateIdentity = (
@@ -125,13 +147,13 @@ const loadOrCreateIdentity = (
   userId: string,
 ) =>
   Effect.gen(function* () {
-    const stored = yield* storage.get(identityKey(userId))
-    if (stored !== undefined) return EventLog.decodeIdentityString(stored)
+    const existing = yield* readExistingIdentity(storage, userId)
+    if (existing !== undefined) return existing
     const identity = yield* EventLog.makeIdentity.pipe(
       Effect.provide(EventLogEncryption.layerSubtle),
     )
     yield* storage.set(
-      identityKey(userId),
+      identityStorageKey(userId),
       EventLog.encodeIdentityString(identity),
     )
     return identity
@@ -507,8 +529,18 @@ const build = Effect.fnUntraced(function* (
   const client = yield* EventLog.makeClient(CharacterLog).pipe(
     Effect.provideContext(context),
   )
+  let pendingRevision = 0
+  const invalidatePending = Effect.sync(() => pendingRevision++).pipe(
+    Effect.andThen(
+      SubscriptionRef.update(sync, (s) => ({ ...s, pending: undefined })),
+    ),
+  )
   const writeLocal = (item: Parameters<typeof client>[0]) =>
-    client(item).pipe(Effect.provideService(Source, "local"))
+    invalidatePending.pipe(
+      Effect.andThen(client(item).pipe(Effect.provideService(Source, "local"))),
+      Effect.andThen(refreshPendingStatus),
+    )
+  const scalarCommits = yield* SubscriptionRef.make(0)
 
   // Bound after boot, so replayed history is never mistaken for local edits.
   const bridge = yield* Bridge.make({
@@ -522,7 +554,19 @@ const build = Effect.fnUntraced(function* (
 
   // --- Remote: built on demand, torn down by the dev "offline" toggle ------------------
   const setConnection = (connection: Connection) =>
-    SubscriptionRef.update(sync, (s) => ({ ...s, connection }))
+    (connection === "connected" ? invalidatePending : Effect.void).pipe(
+      Effect.andThen(
+        SubscriptionRef.update(sync, (s) => ({ ...s, connection })),
+      ),
+    )
+  const accessAllowed = yield* SubscriptionRef.make(true)
+  const connectionControls = yield* Semaphore.make(1)
+  const mayConnect = Effect.gen(function* () {
+    const allowed = yield* SubscriptionRef.get(accessAllowed)
+    const manuallyOffline =
+      (yield* session.get(offlineKey(config))) !== undefined
+    return allowed && !manuallyOffline
+  })
   // The account-level socket may stay open for another store while this store
   // is manually offline, so transport state alone is not a store connection.
   let remoteActive = false
@@ -534,6 +578,7 @@ const build = Effect.fnUntraced(function* (
     .pipe(Layer.provide(Layer.succeed(EventLog.Registry, registry)))
 
   const runConnection = Effect.gen(function* () {
+    if (!(yield* mayConnect)) return
     yield* setConnection("connecting")
     // Idempotent on the server, so it simply runs on every connection attempt.
     yield* platform.registerIdentity(config.userId, identity)
@@ -591,16 +636,39 @@ const build = Effect.fnUntraced(function* (
   )
 
   const connection = yield* FiberHandle.make()
-  const connect = Effect.gen(function* () {
-    yield* session.remove(offlineKey(config))
-    yield* SubscriptionRef.update(sync, (s) => ({ ...s, wantsOnline: true }))
-    yield* FiberHandle.run(connection, runConnection, { onlyIfMissing: true })
-  })
-  const disconnect = Effect.gen(function* () {
-    yield* session.set(offlineKey(config), "1")
-    yield* SubscriptionRef.update(sync, (s) => ({ ...s, wantsOnline: false }))
-    yield* FiberHandle.clear(connection)
-  })
+  const connect = connectionControls.withPermit(
+    Effect.gen(function* () {
+      yield* session.remove(offlineKey(config))
+      yield* SubscriptionRef.update(sync, (s) => ({ ...s, wantsOnline: true }))
+      if (yield* SubscriptionRef.get(accessAllowed)) {
+        yield* FiberHandle.run(connection, runConnection, {
+          onlyIfMissing: true,
+        })
+      }
+    }),
+  )
+  const disconnect = connectionControls.withPermit(
+    Effect.gen(function* () {
+      yield* session.set(offlineKey(config), "1")
+      yield* SubscriptionRef.update(sync, (s) => ({ ...s, wantsOnline: false }))
+      yield* FiberHandle.clear(connection)
+    }),
+  )
+  const setAccessAllowed = (allowed: boolean) =>
+    connectionControls.withPermit(
+      Effect.gen(function* () {
+        yield* SubscriptionRef.set(accessAllowed, allowed)
+        if (!allowed) {
+          yield* FiberHandle.clear(connection)
+          return
+        }
+        if ((yield* session.get(offlineKey(config))) === undefined) {
+          yield* FiberHandle.run(connection, runConnection, {
+            onlyIfMissing: true,
+          })
+        }
+      }),
+    )
 
   // --- Pending = local entries the server has not acknowledged -------------------------
   const countPending = Effect.gen(function* () {
@@ -633,12 +701,14 @@ const build = Effect.fnUntraced(function* (
       return next === a ? Effect.void : SubscriptionRef.set(ref, next)
     })
   const refresh = Effect.gen(function* () {
+    const revision = pendingRevision
     const journalEntries = (yield* journal.entries).length
     yield* updateIfChanged(debug, (d) =>
       d.journalEntries === journalEntries ? d : { ...d, journalEntries },
     )
     const pending = yield* countPending
     if (pending === undefined) return
+    if (revision !== pendingRevision) return
     const now = Date.now()
     yield* updateIfChanged(sync, (s) => {
       const synced = s.connection === "connected" && pending === 0
@@ -657,6 +727,7 @@ const build = Effect.fnUntraced(function* (
       Effect.logWarning("status refresh failed", cause),
     ),
   )
+  const refreshPendingStatus = refresh
   yield* refresh.pipe(
     Effect.repeat(Schedule.spaced("1 second")),
     Effect.forkScoped,
@@ -677,9 +748,15 @@ const build = Effect.fnUntraced(function* (
     docStats: bridge.stats,
     /** Local-first LWW patch: the projection updates before this returns, the server later. */
     patch: (fields: Partial<Omit<Character, "id">>) =>
-      writeLocal(CharacterRow.patch(config.characterId, fields)),
+      writeLocal(CharacterRow.patch(config.characterId, fields)).pipe(
+        Effect.andThen(
+          SubscriptionRef.update(scalarCommits, (value) => value + 1),
+        ),
+      ),
+    scalarCommits,
     connect,
     disconnect,
+    setAccessAllowed,
     countPending,
     entries: journal.entries,
   }

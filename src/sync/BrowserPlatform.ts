@@ -40,11 +40,24 @@ const toRpcClientError = (cause: unknown) =>
 // EventLogRemoteClient's service type predates session middleware failures.
 // Keep non-protocol auth errors nested so the replica can classify them.
 const normalizeError = (
+  serverUrl: string,
   cause: unknown,
-): RpcClientError | EventLogMessage.EventLogProtocolError =>
-  EventLogMessage.EventLogProtocolError.is(cause)
-    ? cause
-    : toRpcClientError(cause)
+): RpcClientError | EventLogMessage.EventLogProtocolError => {
+  if (EventLogMessage.EventLogProtocolError.is(cause)) {
+    if (
+      (cause.code === "Unauthorized" || cause.code === "Forbidden") &&
+      typeof window !== "undefined"
+    ) {
+      window.dispatchEvent(
+        new CustomEvent("effect-sync:auth-required", {
+          detail: { serverUrl },
+        }),
+      )
+    }
+    return cause
+  }
+  return toRpcClientError(cause)
+}
 
 type EventLogRpcs = RpcGroup.Rpcs<typeof EventLogMessage.EventLogRemoteRpcs>
 type AuthenticatedRpcs = RpcGroup.Rpcs<
@@ -58,173 +71,180 @@ type ChangesOptions<
   Discard = false,
 > = RpcClient.RpcClient.Options<AuthRpc<"EventLog.Changes">, AsQueue, Discard>
 
-const authenticatedEventLogClient = Layer.effect(
-  EventLogRemote.EventLogRemoteClient,
-  Effect.gen(function* () {
-    const client = yield* RpcClient.make(SessionRpc.authenticatedEventLogRpcs)
-    const hello: BaseRemoteClient["EventLog.Hello"] = <
-      const AsQueue extends boolean = false,
-      const Discard = false,
-    >(
-      input: Rpc.PayloadConstructor<AuthRpc<"EventLog.Hello">>,
-      options?: RpcClient.RpcClient.Options<
-        AuthRpc<"EventLog.Hello">,
+const authenticatedEventLogClient = (serverUrl: string) =>
+  Layer.effect(
+    EventLogRemote.EventLogRemoteClient,
+    Effect.gen(function* () {
+      const client = yield* RpcClient.make(SessionRpc.authenticatedEventLogRpcs)
+      const hello: BaseRemoteClient["EventLog.Hello"] = <
+        const AsQueue extends boolean = false,
+        const Discard = false,
+      >(
+        input: Rpc.PayloadConstructor<AuthRpc<"EventLog.Hello">>,
+        options?: RpcClient.RpcClient.Options<
+          AuthRpc<"EventLog.Hello">,
+          AsQueue,
+          Discard
+        >,
+      ): RpcClient.RpcClient.Result<
+        EventLogRpc<"EventLog.Hello">,
+        RpcClientError,
         AsQueue,
         Discard
-      >,
-    ): RpcClient.RpcClient.Result<
-      EventLogRpc<"EventLog.Hello">,
-      RpcClientError,
-      AsQueue,
-      Discard
-    > =>
-      client["EventLog.Hello"](input, options).pipe(
-        Effect.mapError(toRpcClientError),
-      )
-    function authenticate(
-      input: Rpc.PayloadConstructor<AuthRpc<"EventLog.Authenticate">>,
-      options: RpcClient.RpcClient.Options<
-        AuthRpc<"EventLog.Authenticate">,
+      > =>
+        client["EventLog.Hello"](input, options).pipe(
+          Effect.mapError(toRpcClientError),
+        )
+      function authenticate(
+        input: Rpc.PayloadConstructor<AuthRpc<"EventLog.Authenticate">>,
+        options: RpcClient.RpcClient.Options<
+          AuthRpc<"EventLog.Authenticate">,
+          false,
+          true
+        >,
+      ): RpcClient.RpcClient.Result<
+        EventLogRpc<"EventLog.Authenticate">,
+        RpcClientError,
         false,
         true
-      >,
-    ): RpcClient.RpcClient.Result<
-      EventLogRpc<"EventLog.Authenticate">,
-      RpcClientError,
-      false,
-      true
-    >
-    function authenticate(
-      input: Rpc.PayloadConstructor<AuthRpc<"EventLog.Authenticate">>,
-      options?: RpcClient.RpcClient.Options<
-        AuthRpc<"EventLog.Authenticate">,
-        false,
-        false
-      >,
-    ): RpcClient.RpcClient.Result<
-      EventLogRpc<"EventLog.Authenticate">,
-      RpcClientError,
-      false,
-      false
-    >
-    function authenticate(
-      input: Rpc.PayloadConstructor<AuthRpc<"EventLog.Authenticate">>,
-      options?: RpcClient.RpcClient.Options<
-        AuthRpc<"EventLog.Authenticate">,
-        false,
-        boolean
-      >,
-    ) {
-      const request = client["EventLog.Authenticate"](input, options)
-      return options?.discard === true
-        ? request.pipe(Effect.mapError(toRpcClientError))
-        : request.pipe(Effect.mapError(normalizeError))
-    }
-    const writeChunked: BaseRemoteClient["EventLog.WriteChunked"] = <
-      const AsQueue extends boolean = false,
-      const Discard = false,
-    >(
-      input: Rpc.PayloadConstructor<AuthRpc<"EventLog.WriteChunked">>,
-      options?: RpcClient.RpcClient.Options<
-        AuthRpc<"EventLog.WriteChunked">,
-        AsQueue,
-        Discard
-      >,
-    ): RpcClient.RpcClient.Result<
-      EventLogRpc<"EventLog.WriteChunked">,
-      RpcClientError,
-      AsQueue,
-      Discard
-    > =>
-      client["EventLog.WriteChunked"](input, options).pipe(
-        Effect.mapError(normalizeError),
-      )
-    const writeSingle: BaseRemoteClient["EventLog.WriteSingle"] = <
-      const AsQueue extends boolean = false,
-      const Discard = false,
-    >(
-      input: Rpc.PayloadConstructor<AuthRpc<"EventLog.WriteSingle">>,
-      options?: RpcClient.RpcClient.Options<
-        AuthRpc<"EventLog.WriteSingle">,
-        AsQueue,
-        Discard
-      >,
-    ): RpcClient.RpcClient.Result<
-      EventLogRpc<"EventLog.WriteSingle">,
-      RpcClientError,
-      AsQueue,
-      Discard
-    > =>
-      client["EventLog.WriteSingle"](input, options).pipe(
-        Effect.mapError(normalizeError),
-      )
-    function changes(
-      input: Rpc.PayloadConstructor<AuthRpc<"EventLog.Changes">>,
-      options: ChangesOptions<true>,
-    ): RpcClient.RpcClient.Result<
-      EventLogRpc<"EventLog.Changes">,
-      RpcClientError,
-      true,
-      false
-    >
-    function changes(
-      input: Rpc.PayloadConstructor<AuthRpc<"EventLog.Changes">>,
-      options?: ChangesOptions<false>,
-    ): RpcClient.RpcClient.Result<
-      EventLogRpc<"EventLog.Changes">,
-      RpcClientError,
-      false,
-      false
-    >
-    function changes(
-      input: Rpc.PayloadConstructor<AuthRpc<"EventLog.Changes">>,
-      options?: ChangesOptions<boolean>,
-    ):
-      | RpcClient.RpcClient.Result<
-          EventLogRpc<"EventLog.Changes">,
-          RpcClientError,
-          true,
-          false
-        >
-      | RpcClient.RpcClient.Result<
-          EventLogRpc<"EventLog.Changes">,
-          RpcClientError,
+      >
+      function authenticate(
+        input: Rpc.PayloadConstructor<AuthRpc<"EventLog.Authenticate">>,
+        options?: RpcClient.RpcClient.Options<
+          AuthRpc<"EventLog.Authenticate">,
           false,
           false
-        > {
-      if (options?.asQueue === true) {
-        const queued = client["EventLog.Changes"](input, {
-          ...options,
-          asQueue: true,
-        })
-        return queued.pipe(
-          Effect.flatMap((queue) =>
-            // Preserve the native Dequeue interface while adapting middleware
-            // errors into the error channel EventLogRemoteClient exposes.
-            Stream.toQueue(
-              Stream.fromQueue(queue).pipe(Stream.mapError(normalizeError)),
-              { capacity: options.streamBufferSize ?? 16 },
+        >,
+      ): RpcClient.RpcClient.Result<
+        EventLogRpc<"EventLog.Authenticate">,
+        RpcClientError,
+        false,
+        false
+      >
+      function authenticate(
+        input: Rpc.PayloadConstructor<AuthRpc<"EventLog.Authenticate">>,
+        options?: RpcClient.RpcClient.Options<
+          AuthRpc<"EventLog.Authenticate">,
+          false,
+          boolean
+        >,
+      ) {
+        const request = client["EventLog.Authenticate"](input, options)
+        return options?.discard === true
+          ? request.pipe(Effect.mapError(toRpcClientError))
+          : request.pipe(
+              Effect.mapError((cause) => normalizeError(serverUrl, cause)),
+            )
+      }
+      const writeChunked: BaseRemoteClient["EventLog.WriteChunked"] = <
+        const AsQueue extends boolean = false,
+        const Discard = false,
+      >(
+        input: Rpc.PayloadConstructor<AuthRpc<"EventLog.WriteChunked">>,
+        options?: RpcClient.RpcClient.Options<
+          AuthRpc<"EventLog.WriteChunked">,
+          AsQueue,
+          Discard
+        >,
+      ): RpcClient.RpcClient.Result<
+        EventLogRpc<"EventLog.WriteChunked">,
+        RpcClientError,
+        AsQueue,
+        Discard
+      > =>
+        client["EventLog.WriteChunked"](input, options).pipe(
+          Effect.mapError((cause) => normalizeError(serverUrl, cause)),
+        )
+      const writeSingle: BaseRemoteClient["EventLog.WriteSingle"] = <
+        const AsQueue extends boolean = false,
+        const Discard = false,
+      >(
+        input: Rpc.PayloadConstructor<AuthRpc<"EventLog.WriteSingle">>,
+        options?: RpcClient.RpcClient.Options<
+          AuthRpc<"EventLog.WriteSingle">,
+          AsQueue,
+          Discard
+        >,
+      ): RpcClient.RpcClient.Result<
+        EventLogRpc<"EventLog.WriteSingle">,
+        RpcClientError,
+        AsQueue,
+        Discard
+      > =>
+        client["EventLog.WriteSingle"](input, options).pipe(
+          Effect.mapError((cause) => normalizeError(serverUrl, cause)),
+        )
+      function changes(
+        input: Rpc.PayloadConstructor<AuthRpc<"EventLog.Changes">>,
+        options: ChangesOptions<true>,
+      ): RpcClient.RpcClient.Result<
+        EventLogRpc<"EventLog.Changes">,
+        RpcClientError,
+        true,
+        false
+      >
+      function changes(
+        input: Rpc.PayloadConstructor<AuthRpc<"EventLog.Changes">>,
+        options?: ChangesOptions<false>,
+      ): RpcClient.RpcClient.Result<
+        EventLogRpc<"EventLog.Changes">,
+        RpcClientError,
+        false,
+        false
+      >
+      function changes(
+        input: Rpc.PayloadConstructor<AuthRpc<"EventLog.Changes">>,
+        options?: ChangesOptions<boolean>,
+      ):
+        | RpcClient.RpcClient.Result<
+            EventLogRpc<"EventLog.Changes">,
+            RpcClientError,
+            true,
+            false
+          >
+        | RpcClient.RpcClient.Result<
+            EventLogRpc<"EventLog.Changes">,
+            RpcClientError,
+            false,
+            false
+          > {
+        if (options?.asQueue === true) {
+          const queued = client["EventLog.Changes"](input, {
+            ...options,
+            asQueue: true,
+          })
+          return queued.pipe(
+            Effect.flatMap((queue) =>
+              // Preserve the native Dequeue interface while adapting middleware
+              // errors into the error channel EventLogRemoteClient exposes.
+              Stream.toQueue(
+                Stream.fromQueue(queue).pipe(
+                  Stream.mapError((cause) => normalizeError(serverUrl, cause)),
+                ),
+                { capacity: options.streamBufferSize ?? 16 },
+              ),
             ),
-          ),
+          )
+        }
+        const stream = client["EventLog.Changes"](input, {
+          ...options,
+          asQueue: false,
+        })
+        return stream.pipe(
+          Stream.mapError((cause) => normalizeError(serverUrl, cause)),
         )
       }
-      const stream = client["EventLog.Changes"](input, {
-        ...options,
-        asQueue: false,
-      })
-      return stream.pipe(Stream.mapError(normalizeError))
-    }
-    const service: EventLogRemote.EventLogRemoteClient["Service"] = {
-      ...client,
-      "EventLog.Hello": hello,
-      "EventLog.Authenticate": authenticate,
-      "EventLog.WriteChunked": writeChunked,
-      "EventLog.WriteSingle": writeSingle,
-      "EventLog.Changes": changes,
-    }
-    return EventLogRemote.EventLogRemoteClient.of(service)
-  }),
-)
+      const service: EventLogRemote.EventLogRemoteClient["Service"] = {
+        ...client,
+        "EventLog.Hello": hello,
+        "EventLog.Authenticate": authenticate,
+        "EventLog.WriteChunked": writeChunked,
+        "EventLog.WriteSingle": writeSingle,
+        "EventLog.Changes": changes,
+      }
+      return EventLogRemote.EventLogRemoteClient.of(service)
+    }),
+  )
 
 const discardKey = (database: string) => `eventlog-discard:${database}`
 
@@ -276,7 +296,14 @@ const decorateJournal = (
     }),
   ).pipe(Layer.provide(EventJournal.layerIndexedDb({ database })))
 
+/** Read-only directory access uses the same native stores without scheduled discard side effects. */
+export const localProjection = {
+  persistent: BrowserKeyValueStore.layerLocalStorage,
+  journal: (database: string) => EventJournal.layerIndexedDb({ database }),
+}
+
 export const make = (serverUrl: string): AccountReplicaPlatform => ({
+  directoryJournal: localProjection.journal,
   journal: (database) =>
     Layer.unwrap(
       Effect.gen(function* () {
@@ -297,7 +324,7 @@ export const make = (serverUrl: string): AccountReplicaPlatform => ({
     ),
   remote: (_hooks, protocol) => {
     const protocolLayer = Layer.succeed(RpcClient.Protocol, protocol)
-    const authenticatedClient = authenticatedEventLogClient.pipe(
+    const authenticatedClient = authenticatedEventLogClient(serverUrl).pipe(
       Layer.provide(protocolLayer),
     )
     return Layer.effect(
