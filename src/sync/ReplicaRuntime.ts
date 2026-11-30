@@ -1,15 +1,23 @@
-import { useAtom, useAtomSuspense, useAtomValue } from "@effect/atom-react"
+import {
+  useAtom,
+  useAtomSet,
+  useAtomSuspense,
+  useAtomValue,
+} from "@effect/atom-react"
 import * as Cause from "effect/Cause"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
 import { Atom } from "effect/reactivity"
 import * as AsyncResult from "effect/reactivity/AsyncResult"
 import { RpcClient } from "effect/rpc"
 import * as Schema from "effect/Schema"
 import * as SubscriptionRef from "effect/SubscriptionRef"
-import { use, useMemo } from "react"
+import { use, useEffect, useMemo } from "react"
 import { browser } from "react-dom"
+import type { PermissionStatus } from "../auth/PermissionStatus.ts"
+import * as DirectoryRuntime from "../directory/Runtime.ts"
 import type { UserPreferenceSetting } from "../preferences/Preferences.ts"
 import * as BrowserPlatform from "./BrowserPlatform.ts"
 import * as CharacterReplica from "./CharacterReplica.ts"
@@ -49,7 +57,9 @@ export class AccountRuntime extends Context.Service<
   AccountRuntime,
   {
     readonly account: AccountKey
-    readonly platform: CharacterReplica.ReplicaPlatform
+    readonly platform: CharacterReplica.ReplicaPlatform & {
+      readonly directoryJournal: CharacterReplica.ReplicaPlatform["journal"]
+    }
     readonly transport: SubscriptionRef.SubscriptionRef<CharacterReplica.TransportState>
     readonly protocol: Effect.Effect<RpcClient.Protocol["Service"]>
   }
@@ -110,13 +120,31 @@ export const makeReplicaAtoms = (
     ),
   )
 
-  const characterReplica = Atom.family((rawKey: string) => {
-    const key = decodeReplicaKey(rawKey)
-    return accountRuntime(accountKey(key))
+  const directory = Atom.family((rawKey: string) =>
+    accountRuntime(rawKey)
       .atom(
         Effect.gen(function* () {
           const runtime = yield* AccountRuntime
-          return yield* CharacterReplica.make(
+          return yield* DirectoryRuntime.makeDirectoryRuntime(runtime.account, {
+            persistent: runtime.platform.persistent,
+            journal: runtime.platform.directoryJournal,
+          })
+        }),
+      )
+      .pipe(Atom.withServerValueInitial),
+  )
+
+  const editorAuthority = Atom.family((_rawKey: string) =>
+    Atom.make<Option.Option<DirectoryRuntime.EditorAuthority>>(Option.none()),
+  )
+
+  const characterReplica = Atom.family((rawKey: string) => {
+    const key = decodeReplicaKey(rawKey)
+    return accountRuntime(accountKey(key))
+      .atom((get) =>
+        Effect.gen(function* () {
+          const runtime = yield* AccountRuntime
+          const replica = yield* CharacterReplica.make(
             {
               userId: runtime.account.userId,
               characterId: key.characterId,
@@ -124,10 +152,29 @@ export const makeReplicaAtoms = (
             runtime.platform,
             runtime.transport,
           )
+          const binding = yield* DirectoryRuntime.observeActiveCharacter({
+            replica,
+            characterId: key.characterId,
+            authority: get.stream(editorAuthority(rawKey)),
+            directories: get.stream(directory(accountKey(key))),
+          })
+          return {
+            ...replica,
+            editorAccess: Atom.subscriptionRef(binding.access),
+          }
         }),
       )
       .pipe(Atom.withServerValueInitial)
   })
+
+  const editorAccess = Atom.family((rawKey: string) =>
+    Atom.make((get) => {
+      const result = get(characterReplica(rawKey))
+      return AsyncResult.isSuccess(result)
+        ? get(result.value.editorAccess)
+        : Option.none()
+    }),
+  )
 
   const preferencesReplica = Atom.family((rawKey: string) => {
     const account = decodeAccountKey(rawKey)
@@ -162,7 +209,15 @@ export const makeReplicaAtoms = (
     )
   })
 
-  return { accountRuntime, characterReplica, preferencesReplica, setPreference }
+  return {
+    accountRuntime,
+    characterReplica,
+    preferencesReplica,
+    setPreference,
+    directory,
+    editorAuthority,
+    editorAccess,
+  }
 }
 
 /** The browser app's single atom graph. Each account registry gets its own values. */
@@ -176,7 +231,12 @@ const describeFailure = (cause: Cause.Cause<unknown>): string => {
 }
 
 export type ReplicaResult =
-  | { readonly _tag: "Ready"; readonly replica: CharacterReplica.Replica }
+  | {
+      readonly _tag: "Ready"
+      readonly replica: CharacterReplica.Replica
+      readonly permission: PermissionStatus
+      readonly accessAllowed: boolean
+    }
   | { readonly _tag: "Failed"; readonly error: string }
 
 /**
@@ -184,14 +244,31 @@ export type ReplicaResult =
  * starts in `Initial`; it can never observe a previous account's successful
  * replica or a previous character's mutation.
  */
-export const useReplica = (key: ReplicaKey): ReplicaResult => {
+export const useReplica = (
+  key: ReplicaKey,
+  authority: DirectoryRuntime.EditorAuthority,
+): ReplicaResult => {
   use(browser("The character replica is initialized in the browser."))
-  const result = useAtomSuspense(
-    replicaAtoms.characterReplica(replicaKey(key)),
-    { includeFailure: true },
-  )
+  const rawKey = replicaKey(key)
+  const setAuthority = useAtomSet(replicaAtoms.editorAuthority(rawKey))
+  useEffect(() => {
+    setAuthority(Option.some(authority))
+  }, [authority.permission, authority.sessionExpired, setAuthority])
+  const result = useAtomSuspense(replicaAtoms.characterReplica(rawKey), {
+    includeFailure: true,
+  })
+  const effective = useAtomValue(replicaAtoms.editorAccess(rawKey))
   if (AsyncResult.isSuccess(result)) {
-    return { _tag: "Ready", replica: result.value }
+    return {
+      _tag: "Ready",
+      replica: result.value,
+      permission: Option.isSome(effective)
+        ? effective.value.permission
+        : authority.permission,
+      accessAllowed: Option.isSome(effective)
+        ? effective.value.accessAllowed
+        : !authority.sessionExpired && authority.permission._tag !== "NoAccess",
+    }
   }
   return { _tag: "Failed", error: describeFailure(result.cause) }
 }
@@ -214,3 +291,8 @@ export const useAccountPreferences = (account: AccountKey) => {
 export const useSubscriptionRef = <A>(
   ref: SubscriptionRef.SubscriptionRef<A>,
 ): A => useAtomValue(useMemo(() => Atom.subscriptionRef(ref), [ref]))
+
+export const useDirectory = (account: AccountKey) => {
+  const result = useAtomValue(replicaAtoms.directory(accountKey(account)))
+  return result
+}

@@ -83,35 +83,40 @@ test("E: overlapping text edits converge deterministically", async ({
     )
     await page.keyboard.type(word)
   }
+  await alice.getByTestId("bio").blur()
+  await bob.getByTestId("bio").blur()
   await goOnline(alice)
   await goOnline(bob)
   await expect(alice.getByTestId("sync-label")).toHaveText("synchronized")
   await expect(bob.getByTestId("sync-label")).toHaveText("synchronized")
   await expect
-    .poll(async () => alice.getByTestId("bio").inputValue())
-    .toBe(await bob.getByTestId("bio").inputValue())
+    .poll(async () => {
+      const [aliceBio, bobBio] = await Promise.all([
+        alice.getByTestId("bio").inputValue(),
+        bob.getByTestId("bio").inputValue(),
+      ])
+      return aliceBio === bobBio ? aliceBio : ""
+    })
+    .toMatch(/^A fox with (redgrey|greyred) eyes\.$/)
   // Convergence, not intent: both words survive, in an order Yjs picks by client id.
   const merged = await alice.getByTestId("bio").inputValue()
   expect(merged).toMatch(/^A fox with (redgrey|greyred) eyes\.$/)
 })
 
-test("H: the server rejects Charlie's writes; shared state is unchanged", async ({
+test("H: Charlie's viewer controls are read-only; shared state is unchanged", async ({
   browser,
   server,
 }) => {
   const alice = await openAs(browser, server, "alice")
   const charlie = await openAs(browser, server, "charlie")
-  await charlie.getByTestId("name").fill("Charlie was here")
-  await expect(charlie.getByTestId("rejections")).toContainText("charlie", {
-    timeout: 15_000,
-  })
-  await expect(charlie.getByTestId("sync-label")).toHaveText(
-    /stuck|synchronizing/,
-    { timeout: 15_000 },
-  )
+  await expect(charlie.getByTestId("name")).toBeDisabled()
+  await expect(charlie.getByTestId("bio")).toBeDisabled()
+  await expect(charlie.getByTestId("status")).toBeDisabled()
   await expect(alice.getByTestId("name")).toHaveValue("Fox")
   expect(
-    await (await fetch(`${server.url}/characters/fox`)).json(),
+    await (
+      await alice.context().request.get(`${server.url}/characters/fox`)
+    ).json(),
   ).toMatchObject({ name: "Fox" })
 })
 
@@ -203,14 +208,19 @@ test("React Strict Mode (dev) keeps one sync socket per account", async ({
   page.on("websocket", (ws) => {
     if (ws.url().endsWith("/eventlog")) sockets.push(ws.url())
   })
-  await page.goto(
-    `/?user=alice&character=fox&server=${encodeURIComponent(server.url)}`,
-  )
+  await page.goto(`/?server=${encodeURIComponent(server.url)}`)
+  await page.getByLabel("Email").fill("alice@example.test")
+  await page.getByLabel("Password").fill("Demo-only-password-123!")
+  await page.getByRole("button", { name: "Sign in" }).click()
+  await expect(page.getByTestId("name")).toHaveValue("Fox")
   await expect(page.getByTestId("sync-label")).toHaveText("synchronized")
   await page.waitForTimeout(3000)
   expect(sockets).toHaveLength(1)
   // Switching characters replaces the store client but reuses the account socket.
-  await page.getByTestId("character").selectOption("wolf")
+  await page
+    .getByRole("region", { name: "Character directory" })
+    .getByRole("button", { name: "Wolf", exact: true })
+    .click()
   await expect(page.getByTestId("sync-label")).toHaveText("synchronized")
   await page.waitForTimeout(3000)
   expect(sockets).toHaveLength(1)

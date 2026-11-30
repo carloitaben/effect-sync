@@ -78,7 +78,13 @@ export const labelOf = (sync: SyncState, now: number): string => {
   return stuck ? "stuck: uploads not draining" : "synchronizing"
 }
 
-export function SyncStatus({ replica }: { replica: Replica }) {
+export function SyncStatus({
+  replica,
+  accessAllowed = true,
+}: {
+  replica: Replica
+  accessAllowed?: boolean
+}) {
   const sync = useSubscriptionRef(replica.sync)
   const now = useNow(1000)
   const navigatorOnline = useNavigatorOnline()
@@ -92,16 +98,20 @@ export function SyncStatus({ replica }: { replica: Replica }) {
       <span data-testid="last-sync">
         last sync: {ago(now, sync.lastSyncAt)}
       </span>
-      <button
-        data-testid="toggle-online"
-        onClick={() =>
-          Effect.runPromise(
-            sync.wantsOnline ? replica.disconnect : replica.connect,
-          )
-        }
-      >
-        {sync.wantsOnline ? "Go offline" : "Go online"}
-      </button>
+      {accessAllowed || sync.wantsOnline ? (
+        <button
+          data-testid="toggle-online"
+          onClick={() =>
+            Effect.runPromise(
+              sync.wantsOnline ? replica.disconnect : replica.connect,
+            )
+          }
+        >
+          {sync.wantsOnline ? "Go offline" : "Go online"}
+        </button>
+      ) : (
+        <span>Access required to sync</span>
+      )}
     </section>
   )
 }

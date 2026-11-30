@@ -11,6 +11,7 @@ import { AccessRole } from "../auth/AccessRole.ts"
 import * as Auth from "../auth/Auth.ts"
 import { CharacterStatus } from "../character/Character.ts"
 import { characterIdFromStoreId } from "../character/Character.ts"
+import { DirectoryQuery } from "../directory/Directory.ts"
 import { userIdFromPreferenceStoreId } from "../preferences/Preferences.ts"
 import { Database } from "./db/Database.ts"
 import {
@@ -20,6 +21,7 @@ import {
   syncRejections,
   users,
 } from "./db/schema.ts"
+import { queryDirectory } from "./directory/query.ts"
 import * as SessionRpc from "./SessionRpc.ts"
 
 export const SYNC_PATH = "/eventlog"
@@ -294,6 +296,51 @@ const CharacterProjection = Http.HttpRouter.add(
   }).pipe(unauthorized),
 )
 
+/**
+ * Authenticated directory read. The response tag distinguishes a complete membership
+ * snapshot from a query result; userId binds either result to its authenticated actor.
+ */
+const Directory = Http.HttpRouter.add(
+  "GET",
+  "/directory",
+  Effect.gen(function* () {
+    const session = yield* currentSession
+    const raw = yield* Http.HttpServerRequest.schemaSearchParams(
+      Schema.Struct({
+        search: Schema.optional(Schema.String),
+        status: Schema.optional(Schema.String),
+        isArchived: Schema.optional(Schema.String),
+        sort: Schema.optional(Schema.String),
+        direction: Schema.optional(Schema.String),
+      }),
+    )
+    if (
+      raw.isArchived !== undefined &&
+      raw.isArchived !== "true" &&
+      raw.isArchived !== "false"
+    ) {
+      return json({ error: "invalid directory query" }, 400)
+    }
+    const decoded = Schema.decodeUnknownOption(DirectoryQuery)({
+      ...raw,
+      ...(raw.isArchived === undefined
+        ? {}
+        : { isArchived: raw.isArchived === "true" }),
+    })
+    if (decoded._tag === "None") {
+      return json({ error: "invalid directory query" }, 400)
+    }
+    const query = decoded.value
+    const db = yield* Database
+    const rows = yield* queryDirectory(db, session.user.id, query)
+    return json(
+      Object.keys(raw).length === 0
+        ? { _tag: "Snapshot", userId: session.user.id, rows }
+        : { _tag: "Query", userId: session.user.id, rows },
+    )
+  }).pipe(unauthorized),
+)
+
 /** Only an owner of the character may change its access table. */
 const Permissions = Http.HttpRouter.add(
   "POST",
@@ -457,6 +504,7 @@ export const HttpRoutes = Layer.mergeAll(
   RegisterIdentity,
   Rejections,
   CharacterProjection,
+  Directory,
   Permissions,
   RemovePermission,
   RequireSessionForSync,

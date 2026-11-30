@@ -143,9 +143,15 @@ test("defaults, local persistence, shared offline tabs, and account isolation", 
       await expect(preference(peer, "blurSensitiveImages")).toBeChecked()
       await expect.poll(() => journalEntryCount(first, aliceJournal)).toBe(3)
 
-      await first.getByTestId("character").selectOption("wolf")
+      await first
+        .getByRole("region", { name: "Character directory" })
+        .getByRole("button", { name: "Wolf", exact: true })
+        .click()
       await expect(preference(first, "showMatureContent")).toBeChecked()
-      await first.getByTestId("character").selectOption("fox")
+      await first
+        .getByRole("region", { name: "Character directory" })
+        .getByRole("button", { name: "Fox", exact: true })
+        .click()
 
       await expect.poll(() => journalEntryCount(bob, bobJournal)).toBe(0)
       await expect(preference(bob, "showMatureContent")).not.toBeChecked()

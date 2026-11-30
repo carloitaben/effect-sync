@@ -15,6 +15,7 @@ import { demoAccounts } from "../src/auth/demoAccounts.ts"
 import * as Database from "../src/server/db/Database.ts"
 import {
   characterAccess,
+  characterProjection,
   sessions,
   syncRejections,
 } from "../src/server/db/schema.ts"
@@ -469,5 +470,140 @@ describe("server authentication", () => {
         expect(row.lastAt).toBe(expected)
       }),
     ),
+  )
+  it.live(
+    "queries the authenticated directory and never returns other memberships",
+    () =>
+      withHttpServer((server) =>
+        Effect.gen(function* () {
+          const alice = yield* Effect.tryPromise(() =>
+            signIn(server.baseURL, demoAccounts[0]),
+          )
+          const bob = yield* Effect.tryPromise(() =>
+            signIn(server.baseURL, demoAccounts[1]),
+          )
+          const charlie = yield* Effect.tryPromise(() =>
+            signIn(server.baseURL, demoAccounts[2]),
+          )
+          yield* server.db
+            .update(characterProjection)
+            .set({ name: "100%_Fox", species: "Arctic Fox", status: "active" })
+            .where(eq(characterProjection.id, "fox"))
+
+          const all = yield* Effect.tryPromise(() =>
+            fetch(`${server.baseURL}/directory`, {
+              headers: { cookie: alice },
+            }),
+          )
+          expect(all.status).toBe(200)
+          const rows = yield* Effect.tryPromise(() => all.json())
+          expect(rows).toMatchObject({
+            _tag: "Snapshot",
+            userId: "alice",
+            rows: [
+              { id: "fox", role: "owner" },
+              { id: "wolf", role: "owner" },
+            ],
+          })
+          expect(rows.rows).toHaveLength(2)
+
+          const bobSnapshot = yield* Effect.tryPromise(() =>
+            fetch(`${server.baseURL}/directory`, { headers: { cookie: bob } }),
+          )
+          expect(
+            yield* Effect.tryPromise(() => bobSnapshot.json()),
+          ).toMatchObject({
+            _tag: "Snapshot",
+            userId: "bob",
+            rows: [
+              { id: "fox", role: "editor" },
+              { id: "wolf", role: "editor" },
+            ],
+          })
+
+          const literalSearch = yield* Effect.tryPromise(() =>
+            fetch(`${server.baseURL}/directory?search=%25_`, {
+              headers: { cookie: alice },
+            }),
+          )
+          expect(
+            yield* Effect.tryPromise(() => literalSearch.json()),
+          ).toMatchObject({
+            _tag: "Query",
+            userId: "alice",
+            rows: [{ id: "fox" }],
+          })
+          const emptySearch = yield* Effect.tryPromise(() =>
+            fetch(`${server.baseURL}/directory?search=`, {
+              headers: { cookie: alice },
+            }),
+          )
+          expect(
+            yield* Effect.tryPromise(() => emptySearch.json()),
+          ).toMatchObject({
+            _tag: "Query",
+            userId: "alice",
+          })
+          const filtered = yield* Effect.tryPromise(() =>
+            fetch(`${server.baseURL}/directory?status=active&sort=species`, {
+              headers: { cookie: alice },
+            }),
+          )
+          expect(yield* Effect.tryPromise(() => filtered.json())).toMatchObject(
+            {
+              _tag: "Query",
+              userId: "alice",
+              rows: [{ id: "fox", species: "Arctic Fox", status: "active" }],
+            },
+          )
+
+          const viewerRows = yield* Effect.tryPromise(() =>
+            fetch(`${server.baseURL}/directory`, {
+              headers: { cookie: charlie },
+            }),
+          )
+          expect(
+            yield* Effect.tryPromise(() => viewerRows.json()),
+          ).toMatchObject({
+            _tag: "Snapshot",
+            userId: "charlie",
+            rows: [
+              { id: "fox", role: "viewer" },
+              { id: "wolf", role: "viewer" },
+            ],
+          })
+          yield* server.db
+            .delete(characterAccess)
+            .where(
+              and(
+                eq(characterAccess.characterId, "fox"),
+                eq(characterAccess.userId, "charlie"),
+              ),
+            )
+          const afterRemoval = yield* Effect.tryPromise(() =>
+            fetch(`${server.baseURL}/directory`, {
+              headers: { cookie: charlie },
+            }),
+          )
+          expect(
+            yield* Effect.tryPromise(() => afterRemoval.json()),
+          ).toMatchObject({
+            _tag: "Snapshot",
+            userId: "charlie",
+            rows: [{ id: "wolf", role: "viewer" }],
+          })
+          const invalid = yield* Effect.tryPromise(() =>
+            fetch(`${server.baseURL}/directory?status=bogus`, {
+              headers: { cookie: alice },
+            }),
+          )
+          expect(invalid.status).toBe(400)
+          expect(
+            yield* Effect.tryPromise(() =>
+              fetch(`${server.baseURL}/directory`),
+            ).pipe(Effect.map((response) => response.status)),
+          ).toBe(401)
+        }),
+      ),
   )
 })

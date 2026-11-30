@@ -1,28 +1,15 @@
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import { useEffect, useRef, useState } from "react"
+import type { PermissionStatus } from "../auth/PermissionStatus.ts"
 import {
   type Character,
   CharacterStatus,
   type DocumentField,
 } from "../character/Character.ts"
-import type { Role } from "../dev/fixtures.ts"
 import type { Replica } from "../sync/CharacterReplica.ts"
 import { useSubscriptionRef } from "../sync/ReplicaRuntime.ts"
 import { bindTextarea } from "../sync/textareaBinding.ts"
-
-export type PermissionStatus =
-  | { readonly _tag: "Checking" }
-  | {
-      readonly _tag: "Member"
-      readonly role: Role
-      readonly refreshError: string | undefined
-    }
-  | {
-      readonly _tag: "NoAccess"
-      readonly refreshError: string | undefined
-    }
-  | { readonly _tag: "Unavailable"; readonly error: string }
 
 const run = (effect: Effect.Effect<unknown, unknown>) =>
   Effect.runPromise(effect).catch((error) =>

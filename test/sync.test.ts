@@ -2,6 +2,7 @@ import { describe, expect, it } from "@effect/vitest"
 import { eq } from "drizzle-orm"
 import * as Effect from "effect/Effect"
 import { EventJournal } from "effect/eventlog"
+import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as Y from "yjs"
 import { characterProjection } from "../src/server/db/schema.ts"
 import {
@@ -97,6 +98,35 @@ describe("sync", () => {
         "Alice's name",
         "Bob's species",
       ])
+    }),
+  )
+
+  it.live("a local edit invalidates previously acknowledged sync status", () =>
+    Effect.gen(function* () {
+      const { open } = yield* setup
+      const alice = yield* open("alice")
+      yield* eventually(
+        Effect.flatMap(SubscriptionRef.get(alice.sync), (sync) =>
+          check(() => expect(sync.pending).toBe(0)),
+        ),
+      )
+
+      yield* alice.disconnect
+      yield* alice.patch({ name: "Offline edit" })
+
+      expect(
+        yield* Effect.map(
+          SubscriptionRef.get(alice.sync),
+          (sync) => sync.pending,
+        ),
+      ).toBe(1)
+      expect(yield* alice.countPending).toBe(1)
+      yield* alice.connect
+      yield* eventually(
+        Effect.flatMap(SubscriptionRef.get(alice.sync), (sync) =>
+          check(() => expect(sync.pending).toBe(0)),
+        ),
+      )
     }),
   )
 
