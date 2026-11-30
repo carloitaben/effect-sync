@@ -36,3 +36,5 @@ export const request = (
     }
     return yield* response.json
   }).pipe(Effect.provide(clientLayer), Effect.withTracerEnabled(false))
+export const devLogin = (serverUrl: string, userId: string) =>
+  request(`${serverUrl}/dev/login`, { method: "POST", body: { userId } })
