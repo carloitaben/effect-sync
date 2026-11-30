@@ -175,7 +175,6 @@ export function DebugPanel({
         <dd data-testid="yjs-stats">
           captured {docStats.captured}, durable {docStats.persisted}, in-memory
           only {docStats.pendingDurable}, applied from log {docStats.applied}
-          {docStats.lastError && <b> — {docStats.lastError}</b>}
         </dd>
       </dl>
       <h4>Recent events</h4>
