@@ -80,6 +80,19 @@ describe("directory query", () => {
       expect(result._tag).toBe("Failure")
       if (result._tag === "Failure")
         expect(result.failure._tag).toBe("SchemaError")
+
+      yield* server.current.db.run(
+        sql`UPDATE character_projection SET status = 'draft' WHERE id = 'fox'`,
+      )
+      yield* server.current.db.run(
+        sql`UPDATE character_access SET role = 'corrupt' WHERE characterId = 'fox' AND userId = 'alice'`,
+      )
+      const corruptRole = yield* Effect.result(
+        queryDirectory(server.current.db, "alice", query),
+      )
+      expect(corruptRole._tag).toBe("Failure")
+      if (corruptRole._tag === "Failure")
+        expect(corruptRole.failure._tag).toBe("SchemaError")
     }),
   )
 })
