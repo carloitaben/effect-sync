@@ -28,7 +28,6 @@ export interface BridgeStats {
   readonly pendingDurable: number
   /** Updates from the log that changed the doc (duplicates don't count: Yjs ignores them). */
   readonly applied: number
-  readonly lastError: string | undefined
 }
 
 export interface YjsEventLogBridge {
@@ -53,7 +52,6 @@ export const make = <E>(options: {
       persisted: 0,
       pendingDurable: 0,
       applied: 0,
-      lastError: undefined,
     })
     const queue = yield* Queue.unbounded<Uint8Array>()
 
@@ -87,23 +85,9 @@ export const make = <E>(options: {
             pendingDurable: s.pendingDurable - 1,
           })),
         ),
-        // Never silently drop: keep the error visible and retry the same update.
-        Effect.tapError((error) =>
-          SubscriptionRef.update(stats, (s) => ({
-            ...s,
-            lastError: String(error),
-          })),
-        ),
         Effect.retry({ times: 5 }),
         Effect.catchCause((cause) =>
-          Effect.logError("Yjs update could not be persisted", cause).pipe(
-            Effect.andThen(
-              SubscriptionRef.update(stats, (s) => ({
-                ...s,
-                lastError: "update lost after retries; see console",
-              })),
-            ),
-          ),
+          Effect.logError("Yjs update could not be persisted", cause),
         ),
       )
 
