@@ -1,4 +1,6 @@
 import { describe, expect, it } from "@effect/vitest"
+import { sql } from "drizzle-orm"
+import * as Effect from "effect/Effect"
 import * as Schema from "effect/Schema"
 import {
   DirectoryQuery,
@@ -6,6 +8,8 @@ import {
   normalizeDirectoryQuery,
   type DirectoryRow,
 } from "../src/directory/Directory.ts"
+import { queryDirectory } from "../src/server/directory/query.ts"
+import { setup } from "./setup.ts"
 
 const row = (id: string, name: string): DirectoryRow => ({
   id,
@@ -54,4 +58,28 @@ describe("directory query", () => {
       }).map((item) => item.id),
     ).toEqual(["bmp", "astral"])
   })
+
+  it.live("decodes SQLite values and rejects corrupt persisted statuses", () =>
+    Effect.gen(function* () {
+      const { server } = yield* setup
+      const query = normalizeDirectoryQuery({})
+      const rows = yield* queryDirectory(server.current.db, "alice", query)
+      expect(rows[0]).toMatchObject({
+        id: "fox",
+        status: "draft",
+        isArchived: false,
+        role: "owner",
+      })
+
+      yield* server.current.db.run(
+        sql`UPDATE character_projection SET status = 'corrupt' WHERE id = 'fox'`,
+      )
+      const result = yield* Effect.result(
+        queryDirectory(server.current.db, "alice", query),
+      )
+      expect(result._tag).toBe("Failure")
+      if (result._tag === "Failure")
+        expect(result.failure._tag).toBe("SchemaError")
+    }),
+  )
 })
