@@ -16,16 +16,22 @@ export const enableOfflineShell = async () => {
         .filter((url) => new URL(url).origin === location.origin),
     ),
   ]
-  await new Promise<void>((resolve) => {
-    navigator.serviceWorker.addEventListener(
-      "message",
-      function onMessage(event) {
-        if (event.data?.type !== "precached") return
-        navigator.serviceWorker.removeEventListener("message", onMessage)
-        resolve()
-      },
-    )
-    registration.active!.postMessage({ type: "precache", urls })
-  })
+  const precached = Stream.fromEventListener<MessageEvent>(
+    navigator.serviceWorker,
+    "message",
+    { capture: false, passive: false, bufferSize: 1 },
+  ).pipe(
+    Stream.filter((event) => event.data?.type === "precached"),
+    Stream.take(1),
+    Stream.runDrain,
+  )
+  const waiting = Effect.runPromise(precached)
+  if (registration.active === null) {
+    throw new Error("service worker has no active worker")
+  }
+  registration.active.postMessage({ type: "precache", urls })
+  await waiting
   document.documentElement.dataset.offlineShell = "ready"
 }
+import * as Effect from "effect/Effect"
+import * as Stream from "effect/Stream"

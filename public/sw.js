@@ -18,8 +18,30 @@ self.addEventListener("activate", (event) =>
 )
 
 const put = (request, response) => {
-  if (response.ok)
-    caches.open(CACHE).then((cache) => cache.put(request, response))
+  if (response.ok) {
+    return caches
+      .open(CACHE)
+      .then((cache) =>
+        cache.put(
+          request,
+          request === "/" ? navigationResponse(response) : response,
+        ),
+      )
+  }
+}
+
+// Cache Storage retains the final URL of a followed redirect. Returning that response
+// for a navigation whose redirect mode is "manual" becomes a network error.
+const navigationResponse = (response) => {
+  if (!response.redirected) return response
+  const headers = new Headers(response.headers)
+  headers.delete("content-encoding")
+  headers.delete("content-length")
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  })
 }
 
 // The page sends what it loaded before this worker controlled it (first visit only).
@@ -28,7 +50,14 @@ self.addEventListener("message", (event) => {
   event.waitUntil(
     caches.open(CACHE).then(async (cache) => {
       for (const url of event.data.urls)
-        if (!(await cache.match(url))) await cache.add(url)
+        if (!(await cache.match(url))) {
+          if (url === "/") {
+            const response = await fetch(url)
+            await cache.put(url, navigationResponse(response))
+          } else {
+            await cache.add(url)
+          }
+        }
       event.source?.postMessage({ type: "precached" })
     }),
   )
@@ -44,11 +73,15 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(
       fetch(request)
         .then((response) => {
-          put("/", response.clone())
+          if (response.ok) event.waitUntil(put("/", response.clone()))
           return response
         })
         .catch(() =>
-          caches.match("/").then((cached) => cached ?? Response.error()),
+          caches
+            .match("/")
+            .then((cached) =>
+              cached ? navigationResponse(cached) : Response.error(),
+            ),
         ),
     )
     return
@@ -60,7 +93,7 @@ self.addEventListener("fetch", (event) => {
       (cached) =>
         cached ??
         fetch(request).then((response) => {
-          put(request, response.clone())
+          if (response.ok) event.waitUntil(put(request, response.clone()))
           return response
         }),
     ),

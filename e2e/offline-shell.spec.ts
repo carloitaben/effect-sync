@@ -14,12 +14,27 @@ test("F (true offline): reload with the network down, edits restored, then synce
     "data-offline-shell",
     "ready",
   )
+  const search = new URL(alice.url()).searchParams
+  expect(search.get("search")).toBe("")
+  expect(search.get("sort")).toBe("name")
+  expect(search.get("direction")).toBe("asc")
+  const cachedShell = await alice.evaluate(async () => {
+    const response = await caches.match("/")
+    return response
+      ? { status: response.status, redirected: response.redirected }
+      : null
+  })
+  expect(cachedShell).toEqual({ status: 200, redirected: false })
 
   await alice.context().setOffline(true)
   await expect(alice.getByTestId("sync-label")).not.toHaveText("synchronized", {
     timeout: 20_000,
   })
   await alice.getByTestId("name").fill("Offline reload")
+  const directory = alice.getByRole("region", { name: "Character directory" })
+  await expect(
+    directory.getByRole("row", { name: /Offline reload/ }),
+  ).toContainText("Local changes pending")
   await alice.getByTestId("bio").click()
   await alice.keyboard.press("End")
   await alice.keyboard.type(" Typed offline.")
@@ -32,6 +47,12 @@ test("F (true offline): reload with the network down, edits restored, then synce
     "A fox with blue eyes. Typed offline.",
   )
   await expect(alice.getByTestId("pending")).not.toHaveText("pending: 0")
+  const reloadedDirectory = alice.getByRole("region", {
+    name: "Character directory",
+  })
+  await expect(
+    reloadedDirectory.getByRole("row", { name: /Offline reload/ }),
+  ).toContainText("Local changes pending")
 
   await alice.context().setOffline(false)
   await expect(bob.getByTestId("name")).toHaveValue("Offline reload", {
@@ -40,4 +61,7 @@ test("F (true offline): reload with the network down, edits restored, then synce
   await expect(bob.getByTestId("bio")).toHaveValue(
     "A fox with blue eyes. Typed offline.",
   )
+  await expect(
+    reloadedDirectory.getByRole("row", { name: /Offline reload/ }),
+  ).toContainText("—")
 })
