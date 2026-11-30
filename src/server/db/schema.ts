@@ -2,10 +2,55 @@ import { integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core"
 import { CharacterStatus } from "../../character/Character.ts"
 import { Roles } from "../../dev/fixtures.ts"
 
-/** Demo users. Server-authoritative, never replicated. */
+/** Better Auth users. The stable seeded IDs remain the app's foreign-key targets. */
 export const users = sqliteTable("users", {
   id: text().primaryKey(),
   name: text().notNull(),
+  email: text().notNull().unique(),
+  emailVerified: integer({ mode: "boolean" }).notNull(),
+  image: text(),
+  createdAt: text().notNull(),
+  updatedAt: text().notNull(),
+})
+
+export const sessions = sqliteTable("session", {
+  id: text().primaryKey(),
+  expiresAt: text().notNull(),
+  token: text().notNull().unique(),
+  createdAt: text().notNull(),
+  updatedAt: text().notNull(),
+  ipAddress: text(),
+  userAgent: text(),
+  userId: text()
+    .notNull()
+    .references(() => users.id, { onDelete: "cascade" }),
+})
+
+export const accounts = sqliteTable("account", {
+  id: text().primaryKey(),
+  accountId: text().notNull(),
+  providerId: text().notNull(),
+  userId: text()
+    .notNull()
+    .references(() => users.id, { onDelete: "cascade" }),
+  accessToken: text(),
+  refreshToken: text(),
+  idToken: text(),
+  accessTokenExpiresAt: text(),
+  refreshTokenExpiresAt: text(),
+  scope: text(),
+  password: text(),
+  createdAt: text().notNull(),
+  updatedAt: text().notNull(),
+})
+
+export const verifications = sqliteTable("verification", {
+  id: text().primaryKey(),
+  identifier: text().notNull(),
+  value: text().notNull(),
+  expiresAt: text().notNull(),
+  createdAt: text(),
+  updatedAt: text(),
 })
 
 /** Which characters exist (server-authoritative). StoreMapping only resolves these. */

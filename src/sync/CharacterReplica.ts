@@ -7,6 +7,7 @@ import {
   EventJournal,
   EventLog,
   EventLogEncryption,
+  EventLogMessage,
   EventLogRemote,
   EventRow,
 } from "effect/eventlog"
@@ -14,6 +15,7 @@ import * as FiberHandle from "effect/FiberHandle"
 import * as Layer from "effect/Layer"
 import * as Logger from "effect/Logger"
 import * as Option from "effect/Option"
+import * as KeyValueStore from "effect/persistence/KeyValueStore"
 import * as Queue from "effect/Queue"
 import { Reactivity } from "effect/reactivity"
 import * as References from "effect/References"
@@ -34,18 +36,12 @@ import {
   storeIdFor,
 } from "../character/Character.ts"
 import { makeJournalHintStream } from "./JournalHints.ts"
+import { ServerApiFailure } from "./serverApi.ts"
 import * as Bridge from "./YjsEventLogBridge.ts"
 
 export interface ReplicaConfig {
   readonly userId: string
   readonly characterId: string
-}
-
-/** Structurally satisfied by `localStorage` and `sessionStorage`. */
-export interface SyncStorage {
-  getItem(key: string): string | null
-  setItem(key: string, value: string): void
-  removeItem(key: string): void
 }
 
 /**
@@ -65,9 +61,9 @@ export interface ReplicaPlatform {
     identity: EventLog.Identity["Service"],
   ) => Effect.Effect<void, unknown>
   /** Survives restarts of the app (identity, server remote id). */
-  readonly persistent: SyncStorage
+  readonly persistent: Layer.Layer<KeyValueStore.KeyValueStore>
   /** Survives reloads of this tab only (the dev offline toggle). */
-  readonly session: SyncStorage
+  readonly session: Layer.Layer<KeyValueStore.KeyValueStore>
 }
 
 export interface AccountReplicaPlatform extends Omit<
@@ -97,10 +93,6 @@ export interface SyncState {
   readonly lastSyncAt: number | undefined
   /** When pending last went down (used to detect a stuck upload). */
   readonly lastProgressAt: number | undefined
-  /** Last error seen in EventLog's sync loops (they retry forever and only log). */
-  readonly lastError:
-    | { readonly message: string; readonly at: number }
-    | undefined
 }
 
 export interface LoggedEvent {
@@ -128,14 +120,17 @@ const offlineKey = (config: ReplicaConfig) =>
 const identityKey = (userId: string) => `eventlog-identity:${userId}`
 
 /** One EventLog identity per (user, installation), persisted so the server's key binding stays valid. */
-const loadOrCreateIdentity = (storage: SyncStorage, userId: string) =>
+const loadOrCreateIdentity = (
+  storage: KeyValueStore.KeyValueStore,
+  userId: string,
+) =>
   Effect.gen(function* () {
-    const stored = storage.getItem(identityKey(userId))
-    if (stored !== null) return EventLog.decodeIdentityString(stored)
+    const stored = yield* storage.get(identityKey(userId))
+    if (stored !== undefined) return EventLog.decodeIdentityString(stored)
     const identity = yield* EventLog.makeIdentity.pipe(
       Effect.provide(EventLogEncryption.layerSubtle),
     )
-    storage.setItem(
+    yield* storage.set(
       identityKey(userId),
       EventLog.encodeIdentityString(identity),
     )
@@ -149,15 +144,6 @@ const describe = (event: string, payload: unknown): string => {
   const op = payload as { _tag: string; fields?: object }
   return op._tag === "patch" ? `patch ${JSON.stringify(op.fields)}` : op._tag
 }
-
-const recordError = (
-  sync: SubscriptionRef.SubscriptionRef<SyncState>,
-  message: string,
-) =>
-  SubscriptionRef.update(sync, (s) => ({
-    ...s,
-    lastError: { message: message.slice(0, 600), at: Date.now() },
-  }))
 
 /** Which path is running a handler; only used to label the debug feed. */
 class Source extends Context.Reference<LoggedEvent["source"]>(
@@ -174,6 +160,35 @@ class PendingCount extends Data.TaggedError("PendingCount")<{
 const pushLimited = <A>(list: ReadonlyArray<A>, item: A) =>
   [item, ...list].slice(0, 40)
 
+const isAuthenticationFailure = (error: unknown): boolean => {
+  if (EventLogMessage.EventLogProtocolError.is(error)) {
+    return error.code === "Unauthorized"
+  }
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (("cause" in error && isAuthenticationFailure(error.cause)) ||
+      ("reason" in error && isAuthenticationFailure(error.reason)))
+  )
+}
+
+const isAuthenticationUnavailable = (error: unknown): boolean => {
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "_tag" in error &&
+    error._tag === "SessionRpcAuthUnavailable"
+  ) {
+    return true
+  }
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (("cause" in error && isAuthenticationUnavailable(error.cause)) ||
+      ("reason" in error && isAuthenticationUnavailable(error.reason)))
+  )
+}
+
 /**
  * A local-first replica of one character, for one user, on one installation.
  *
@@ -186,14 +201,20 @@ export const make = Effect.fn("CharacterReplica.make")(function* (
   platform: ReplicaPlatform,
   transport: SubscriptionRef.SubscriptionRef<TransportState>,
 ) {
-  const identity = yield* loadOrCreateIdentity(
-    platform.persistent,
-    config.userId,
+  const scope = yield* Scope.Scope
+  const persistent = Context.get(
+    yield* Layer.buildWithScope(platform.persistent, scope),
+    KeyValueStore.KeyValueStore,
   )
+  const session = Context.get(
+    yield* Layer.buildWithScope(platform.session, scope),
+    KeyValueStore.KeyValueStore,
+  )
+  const identity = yield* loadOrCreateIdentity(persistent, config.userId)
   const debug = yield* SubscriptionRef.make<DebugState>({
     identityPublicKey: identity.publicKey,
     remoteId:
-      platform.persistent.getItem(remoteIdKey(journalDatabase(config))) ??
+      (yield* persistent.get(remoteIdKey(journalDatabase(config)))) ??
       undefined,
     journalEntries: 0,
     recentEvents: [],
@@ -205,11 +226,10 @@ export const make = Effect.fn("CharacterReplica.make")(function* (
     pending: undefined,
     lastSyncAt: undefined,
     lastProgressAt: undefined,
-    lastError: undefined,
   })
 
-  // EventLog's sync loops never surface failures to the caller: they log (often at
-  // Debug) and retry. Capturing its logs is the only way to show sync errors in the UI.
+  // Sync failures are diagnostics, not replica state. Keep EventLog logs in the
+  // developer feed and send failures to the console.
   const captureLogger = Logger.make<unknown, void>(
     ({ message, logLevel, cause, date }) => {
       const hasCause = cause.reasons.length > 0
@@ -229,12 +249,38 @@ export const make = Effect.fn("CharacterReplica.make")(function* (
         })),
       )
       if (hasCause) {
-        Effect.runSync(recordError(sync, text))
+        if (logLevel !== "Debug" && logLevel !== "Trace") {
+          Effect.runSync(Effect.logError(text, cause))
+        }
+        const failure = Cause.findErrorOption(cause)
+        if (
+          Option.isSome(failure) &&
+          isAuthenticationFailure(failure.value) &&
+          typeof window !== "undefined"
+        ) {
+          window.dispatchEvent(new CustomEvent("effect-sync:auth-required"))
+        }
+        if (
+          Option.isSome(failure) &&
+          isAuthenticationUnavailable(failure.value) &&
+          typeof window !== "undefined"
+        ) {
+          window.dispatchEvent(new CustomEvent("effect-sync:auth-unavailable"))
+        }
       }
     },
   )
 
-  return yield* build(config, platform, identity, sync, debug, transport).pipe(
+  return yield* build(
+    config,
+    platform,
+    identity,
+    persistent,
+    session,
+    sync,
+    debug,
+    transport,
+  ).pipe(
     Effect.provideService(Logger.CurrentLoggers, new Set([captureLogger])),
     Effect.provideService(References.MinimumLogLevel, "Debug"),
   )
@@ -244,6 +290,8 @@ const build = Effect.fnUntraced(function* (
   config: ReplicaConfig,
   platform: ReplicaPlatform,
   identity: EventLog.Identity["Service"],
+  persistent: KeyValueStore.KeyValueStore,
+  session: KeyValueStore.KeyValueStore,
   sync: SubscriptionRef.SubscriptionRef<SyncState>,
   debug: SubscriptionRef.SubscriptionRef<DebugState>,
   transport: SubscriptionRef.SubscriptionRef<TransportState>,
@@ -496,7 +544,7 @@ const build = Effect.fnUntraced(function* (
       EventLogRemote.EventLogRemote,
     )
     const remoteId = Base64.encode(remote.id)
-    platform.persistent.setItem(remoteIdKey(journalDatabase(config)), remoteId)
+    yield* persistent.set(remoteIdKey(journalDatabase(config)), remoteId)
     yield* SubscriptionRef.update(debug, (d) => ({ ...d, remoteId }))
     remoteActive = true
     const transportState = yield* SubscriptionRef.get(transport)
@@ -506,10 +554,19 @@ const build = Effect.fnUntraced(function* (
     return yield* Effect.never
   }).pipe(
     Effect.scoped,
+    Effect.catchIf(
+      (error) => error instanceof ServerApiFailure && error.status === 401,
+      (error) =>
+        Effect.logError(
+          `Session required: ${
+            error instanceof ServerApiFailure ? error.url : "authentication"
+          }`,
+        ),
+    ),
     Effect.tapCause((cause) =>
       Cause.hasInterruptsOnly(cause)
         ? Effect.void
-        : recordError(sync, Cause.pretty(cause)),
+        : Effect.logError("replica connection failed", cause),
     ),
     Effect.retry(
       Schedule.min([
@@ -535,12 +592,12 @@ const build = Effect.fnUntraced(function* (
 
   const connection = yield* FiberHandle.make()
   const connect = Effect.gen(function* () {
-    platform.session.removeItem(offlineKey(config))
+    yield* session.remove(offlineKey(config))
     yield* SubscriptionRef.update(sync, (s) => ({ ...s, wantsOnline: true }))
     yield* FiberHandle.run(connection, runConnection, { onlyIfMissing: true })
   })
   const disconnect = Effect.gen(function* () {
-    platform.session.setItem(offlineKey(config), "1")
+    yield* session.set(offlineKey(config), "1")
     yield* SubscriptionRef.update(sync, (s) => ({ ...s, wantsOnline: false }))
     yield* FiberHandle.clear(connection)
   })
@@ -605,7 +662,7 @@ const build = Effect.fnUntraced(function* (
     Effect.forkScoped,
   )
 
-  if (platform.session.getItem(offlineKey(config)) === null) yield* connect
+  if ((yield* session.get(offlineKey(config))) === undefined) yield* connect
   else
     yield* SubscriptionRef.update(sync, (s) => ({ ...s, wantsOnline: false }))
 

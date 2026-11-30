@@ -1,8 +1,14 @@
 import { describe, expect, it } from "@effect/vitest"
-import { and, eq } from "drizzle-orm"
+import { and, eq, sql } from "drizzle-orm"
+import * as Cause from "effect/Cause"
 import * as Effect from "effect/Effect"
 import * as SchemaBinary from "effect/encoding/SchemaBinary"
-import { EventJournal, EventLogServerUnencrypted } from "effect/eventlog"
+import {
+  EventJournal,
+  EventLogMessage,
+  EventLogServerUnencrypted,
+} from "effect/eventlog"
+import * as Exit from "effect/Exit"
 import * as Result from "effect/Result"
 import * as Schema from "effect/Schema"
 import { TestClock } from "effect/testing"
@@ -81,24 +87,69 @@ const expectAuthFailure = (
   })
 
 describe("authorization", () => {
-  it.live("records rejected-write timestamps from the Effect clock", () =>
-    Effect.gen(function* () {
-      const timestamp = Date.UTC(2025, 0, 2, 3, 4, 5)
-      yield* TestClock.setTime(timestamp)
-      const { server } = yield* setup
+  it.live(
+    "validates access-query role rows without converting schema errors to auth failures",
+    () =>
+      Effect.gen(function* () {
+        const { server } = yield* setup
+        yield* server.current.db
+          .insert(identities)
+          .values(testIdentity("alice-device-a", "alice"))
+        yield* server.current.db.run(
+          sql`UPDATE character_access SET role = 'corrupt' WHERE characterId = 'fox' AND userId = 'alice'`,
+        )
 
-      yield* Effect.result(
-        server.current.authorization.authorizeWrite({
-          publicKey: "unknown-device",
-          storeId: storeIdFor("fox"),
-          entries: [],
-        }),
-      )
+        const exit = yield* Effect.exit(
+          server.current.authorization.authorizeRead({
+            publicKey: "alice-device-a",
+            storeId: storeIdFor("fox"),
+          }),
+        )
+        expect(Exit.isFailure(exit)).toBe(true)
+        if (Exit.isFailure(exit)) {
+          const die = exit.cause.reasons.find(Cause.isDieReason)
+          expect(die !== undefined && Schema.isSchemaError(die.defect)).toBe(
+            true,
+          )
+        }
+      }),
+  )
 
-      const [rejection] = yield* server.current.db.select().from(syncRejections)
-      expect(rejection?.firstAt).toEqual(new Date(timestamp))
-      expect(rejection?.lastAt).toEqual(new Date(timestamp))
-    }).pipe(Effect.provide(TestClock.layer())),
+  it.live(
+    "denies malformed store IDs without treating them as valid targets",
+    () =>
+      Effect.gen(function* () {
+        const { current } = yield* preferenceAuthorization
+        const malformedStoreIds = [
+          EventLogMessage.StoreId.make(""),
+          EventLogMessage.StoreId.make("unknown:fox"),
+          EventLogMessage.StoreId.make("character:"),
+          EventLogMessage.StoreId.make("preferences:"),
+        ]
+
+        for (const storeId of malformedStoreIds) {
+          yield* expectAuthFailure(
+            current.authorization.authorizeRead({
+              publicKey: "alice-device-a",
+              storeId,
+            }),
+          )
+          yield* expectAuthFailure(
+            current.authorization.authorizeWrite({
+              publicKey: "alice-device-a",
+              storeId,
+              entries: [],
+            }),
+          )
+        }
+
+        yield* expectAuthFailure(
+          current.authorization.authorizeRead({
+            publicKey: "bob-device",
+            storeId: preferenceStoreIdFor("alice"),
+          }),
+        )
+      }),
   )
 
   it.live(
@@ -184,6 +235,26 @@ describe("authorization", () => {
           showUnlistedCharacters: false,
         })
       }),
+  )
+
+  it.live("records rejected-write timestamps from the Effect clock", () =>
+    Effect.gen(function* () {
+      const timestamp = Date.UTC(2025, 0, 2, 3, 4, 5)
+      yield* TestClock.setTime(timestamp)
+      const { server } = yield* setup
+
+      yield* Effect.result(
+        server.current.authorization.authorizeWrite({
+          publicKey: "unknown-device",
+          storeId: storeIdFor("fox"),
+          entries: [],
+        }),
+      )
+
+      const [rejection] = yield* server.current.db.select().from(syncRejections)
+      expect(rejection?.firstAt).toEqual(new Date(timestamp))
+      expect(rejection?.lastAt).toEqual(new Date(timestamp))
+    }).pipe(Effect.provide(TestClock.layer())),
   )
 
   it.live(

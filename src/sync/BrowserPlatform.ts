@@ -1,31 +1,248 @@
 import { BrowserSocket } from "@effect/platform-browser"
+import * as BrowserKeyValueStore from "@effect/platform-browser/BrowserKeyValueStore"
 import * as Effect from "effect/Effect"
 import { Base64 } from "effect/encoding"
 import {
   EventJournal,
   EventLog,
+  EventLogMessage,
   EventLogRemote,
   EventLogSessionAuth,
 } from "effect/eventlog"
 import * as Layer from "effect/Layer"
-import { RpcClient, RpcSerialization } from "effect/rpc"
+import * as KeyValueStore from "effect/persistence/KeyValueStore"
+import * as Rpc from "effect/rpc/Rpc"
+import * as RpcClient from "effect/rpc/RpcClient"
+import { RpcClientDefect, RpcClientError } from "effect/rpc/RpcClientError"
+import * as RpcGroup from "effect/rpc/RpcGroup"
+import * as RpcSerialization from "effect/rpc/RpcSerialization"
+import * as Stream from "effect/Stream"
+import * as AuthClient from "../auth/Client.ts"
+import * as SessionRpc from "../auth/SessionRpc.ts"
 import type {
   AccountReplicaPlatform,
   ReplicaConfig,
 } from "./CharacterReplica.ts"
 import { journalDatabase, remoteIdKey } from "./CharacterReplica.ts"
 import { makeJournalHintPoster } from "./JournalHints.ts"
-import { devLogin, request } from "./serverApi.ts"
+import { ServerApiFailure, request } from "./serverApi.ts"
+
+const toRpcClientError = (cause: unknown) =>
+  cause instanceof RpcClientError
+    ? cause
+    : new RpcClientError({
+        reason: new RpcClientDefect({
+          message: "Authenticated EventLog RPC failed",
+          cause,
+        }),
+      })
+
+// EventLogRemoteClient's service type predates session middleware failures.
+// Keep non-protocol auth errors nested so the replica can classify them.
+const normalizeError = (
+  cause: unknown,
+): RpcClientError | EventLogMessage.EventLogProtocolError =>
+  EventLogMessage.EventLogProtocolError.is(cause)
+    ? cause
+    : toRpcClientError(cause)
+
+type EventLogRpcs = RpcGroup.Rpcs<typeof EventLogMessage.EventLogRemoteRpcs>
+type AuthenticatedRpcs = RpcGroup.Rpcs<
+  typeof SessionRpc.authenticatedEventLogRpcs
+>
+type AuthRpc<Tag extends string> = Rpc.ExtractTag<AuthenticatedRpcs, Tag>
+type EventLogRpc<Tag extends string> = Rpc.ExtractTag<EventLogRpcs, Tag>
+type BaseRemoteClient = RpcClient.RpcClient<EventLogRpcs, RpcClientError>
+type ChangesOptions<
+  AsQueue extends boolean,
+  Discard = false,
+> = RpcClient.RpcClient.Options<AuthRpc<"EventLog.Changes">, AsQueue, Discard>
+
+const authenticatedEventLogClient = Layer.effect(
+  EventLogRemote.EventLogRemoteClient,
+  Effect.gen(function* () {
+    const client = yield* RpcClient.make(SessionRpc.authenticatedEventLogRpcs)
+    const hello: BaseRemoteClient["EventLog.Hello"] = <
+      const AsQueue extends boolean = false,
+      const Discard = false,
+    >(
+      input: Rpc.PayloadConstructor<AuthRpc<"EventLog.Hello">>,
+      options?: RpcClient.RpcClient.Options<
+        AuthRpc<"EventLog.Hello">,
+        AsQueue,
+        Discard
+      >,
+    ): RpcClient.RpcClient.Result<
+      EventLogRpc<"EventLog.Hello">,
+      RpcClientError,
+      AsQueue,
+      Discard
+    > =>
+      client["EventLog.Hello"](input, options).pipe(
+        Effect.mapError(toRpcClientError),
+      )
+    function authenticate(
+      input: Rpc.PayloadConstructor<AuthRpc<"EventLog.Authenticate">>,
+      options: RpcClient.RpcClient.Options<
+        AuthRpc<"EventLog.Authenticate">,
+        false,
+        true
+      >,
+    ): RpcClient.RpcClient.Result<
+      EventLogRpc<"EventLog.Authenticate">,
+      RpcClientError,
+      false,
+      true
+    >
+    function authenticate(
+      input: Rpc.PayloadConstructor<AuthRpc<"EventLog.Authenticate">>,
+      options?: RpcClient.RpcClient.Options<
+        AuthRpc<"EventLog.Authenticate">,
+        false,
+        false
+      >,
+    ): RpcClient.RpcClient.Result<
+      EventLogRpc<"EventLog.Authenticate">,
+      RpcClientError,
+      false,
+      false
+    >
+    function authenticate(
+      input: Rpc.PayloadConstructor<AuthRpc<"EventLog.Authenticate">>,
+      options?: RpcClient.RpcClient.Options<
+        AuthRpc<"EventLog.Authenticate">,
+        false,
+        boolean
+      >,
+    ) {
+      const request = client["EventLog.Authenticate"](input, options)
+      return options?.discard === true
+        ? request.pipe(Effect.mapError(toRpcClientError))
+        : request.pipe(Effect.mapError(normalizeError))
+    }
+    const writeChunked: BaseRemoteClient["EventLog.WriteChunked"] = <
+      const AsQueue extends boolean = false,
+      const Discard = false,
+    >(
+      input: Rpc.PayloadConstructor<AuthRpc<"EventLog.WriteChunked">>,
+      options?: RpcClient.RpcClient.Options<
+        AuthRpc<"EventLog.WriteChunked">,
+        AsQueue,
+        Discard
+      >,
+    ): RpcClient.RpcClient.Result<
+      EventLogRpc<"EventLog.WriteChunked">,
+      RpcClientError,
+      AsQueue,
+      Discard
+    > =>
+      client["EventLog.WriteChunked"](input, options).pipe(
+        Effect.mapError(normalizeError),
+      )
+    const writeSingle: BaseRemoteClient["EventLog.WriteSingle"] = <
+      const AsQueue extends boolean = false,
+      const Discard = false,
+    >(
+      input: Rpc.PayloadConstructor<AuthRpc<"EventLog.WriteSingle">>,
+      options?: RpcClient.RpcClient.Options<
+        AuthRpc<"EventLog.WriteSingle">,
+        AsQueue,
+        Discard
+      >,
+    ): RpcClient.RpcClient.Result<
+      EventLogRpc<"EventLog.WriteSingle">,
+      RpcClientError,
+      AsQueue,
+      Discard
+    > =>
+      client["EventLog.WriteSingle"](input, options).pipe(
+        Effect.mapError(normalizeError),
+      )
+    function changes(
+      input: Rpc.PayloadConstructor<AuthRpc<"EventLog.Changes">>,
+      options: ChangesOptions<true>,
+    ): RpcClient.RpcClient.Result<
+      EventLogRpc<"EventLog.Changes">,
+      RpcClientError,
+      true,
+      false
+    >
+    function changes(
+      input: Rpc.PayloadConstructor<AuthRpc<"EventLog.Changes">>,
+      options?: ChangesOptions<false>,
+    ): RpcClient.RpcClient.Result<
+      EventLogRpc<"EventLog.Changes">,
+      RpcClientError,
+      false,
+      false
+    >
+    function changes(
+      input: Rpc.PayloadConstructor<AuthRpc<"EventLog.Changes">>,
+      options?: ChangesOptions<boolean>,
+    ):
+      | RpcClient.RpcClient.Result<
+          EventLogRpc<"EventLog.Changes">,
+          RpcClientError,
+          true,
+          false
+        >
+      | RpcClient.RpcClient.Result<
+          EventLogRpc<"EventLog.Changes">,
+          RpcClientError,
+          false,
+          false
+        > {
+      if (options?.asQueue === true) {
+        const queued = client["EventLog.Changes"](input, {
+          ...options,
+          asQueue: true,
+        })
+        return queued.pipe(
+          Effect.flatMap((queue) =>
+            // Preserve the native Dequeue interface while adapting middleware
+            // errors into the error channel EventLogRemoteClient exposes.
+            Stream.toQueue(
+              Stream.fromQueue(queue).pipe(Stream.mapError(normalizeError)),
+              { capacity: options.streamBufferSize ?? 16 },
+            ),
+          ),
+        )
+      }
+      const stream = client["EventLog.Changes"](input, {
+        ...options,
+        asQueue: false,
+      })
+      return stream.pipe(Stream.mapError(normalizeError))
+    }
+    const service: EventLogRemote.EventLogRemoteClient["Service"] = {
+      ...client,
+      "EventLog.Hello": hello,
+      "EventLog.Authenticate": authenticate,
+      "EventLog.WriteChunked": writeChunked,
+      "EventLog.WriteSingle": writeSingle,
+      "EventLog.Changes": changes,
+    }
+    return EventLogRemote.EventLogRemoteClient.of(service)
+  }),
+)
 
 const discardKey = (database: string) => `eventlog-discard:${database}`
 
 /** DEV ONLY crude recovery: drop this replica's journal on next boot and re-sync from the server. */
 export const scheduleDiscard = (config: ReplicaConfig) =>
-  localStorage.setItem(discardKey(journalDatabase(config)), "1")
+  KeyValueStore.KeyValueStore.pipe(
+    Effect.flatMap((storage) =>
+      storage.set(discardKey(journalDatabase(config)), "1"),
+    ),
+    Effect.provide(BrowserKeyValueStore.layerLocalStorage),
+  )
 
-const discardIfScheduled = (database: string) =>
+const discardIfScheduled = (
+  database: string,
+  storage: KeyValueStore.KeyValueStore,
+) =>
   Effect.gen(function* () {
-    if (localStorage.getItem(discardKey(database)) === null) return
+    if ((yield* storage.get(discardKey(database))) === undefined) return
     yield* Effect.callback<void, Error>((resume) => {
       const request = indexedDB.deleteDatabase(database)
       request.onsuccess = () => resume(Effect.void)
@@ -34,8 +251,8 @@ const discardIfScheduled = (database: string) =>
       request.onblocked = () =>
         resume(Effect.fail(new Error(`${database} is open elsewhere`)))
     })
-    localStorage.removeItem(discardKey(database))
-    localStorage.removeItem(remoteIdKey(database))
+    yield* storage.remove(discardKey(database))
+    yield* storage.remove(remoteIdKey(database))
   })
 
 const decorateJournal = (
@@ -62,8 +279,12 @@ const decorateJournal = (
 export const make = (serverUrl: string): AccountReplicaPlatform => ({
   journal: (database) =>
     Layer.unwrap(
-      Effect.as(discardIfScheduled(database), decorateJournal(database)),
-    ),
+      Effect.gen(function* () {
+        const storage = yield* KeyValueStore.KeyValueStore
+        yield* discardIfScheduled(database, storage)
+        return decorateJournal(database)
+      }),
+    ).pipe(Layer.provide(BrowserKeyValueStore.layerLocalStorage)),
   protocol: (hooks) =>
     RpcClient.layerProtocolSocket({ retryTransientErrors: true }).pipe(
       Layer.provide([
@@ -74,15 +295,39 @@ export const make = (serverUrl: string): AccountReplicaPlatform => ({
         Layer.succeed(RpcClient.ConnectionHooks, hooks),
       ]),
     ),
-  remote: (_hooks, protocol) =>
-    EventLogRemote.layerUnencrypted.pipe(
-      Layer.provide(Layer.succeed(RpcClient.Protocol, protocol)),
-    ),
-  // Logs in first (DEV ONLY, insecure) so another tab of this browser logged in as someone
-  // else can't make us bind our identity to the wrong user through the shared cookie.
+  remote: (_hooks, protocol) => {
+    const protocolLayer = Layer.succeed(RpcClient.Protocol, protocol)
+    const authenticatedClient = authenticatedEventLogClient.pipe(
+      Layer.provide(protocolLayer),
+    )
+    return Layer.effect(
+      EventLogRemote.EventLogRemote,
+      EventLogRemote.makeUnencrypted,
+    ).pipe(Layer.provide(Layer.merge(protocolLayer, authenticatedClient)))
+  },
   registerIdentity: (userId: string, identity: EventLog.Identity["Service"]) =>
     Effect.gen(function* () {
-      yield* devLogin(serverUrl, userId)
+      const session = yield* AuthClient.session(serverUrl)
+      if (session === null || session.user.id !== userId) {
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(
+            new CustomEvent("effect-sync:auth-required", {
+              detail: { serverUrl },
+            }),
+          )
+        }
+        return yield* new ServerApiFailure({
+          url: `${serverUrl}/api/auth/get-session`,
+          status: 401,
+        })
+      }
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("effect-sync:auth-restored", {
+            detail: { serverUrl },
+          }),
+        )
+      }
       const signingPublicKey =
         yield* EventLogSessionAuth.deriveSigningPublicKey(identity)
       yield* request(`${serverUrl}/identities`, {
@@ -91,8 +336,23 @@ export const make = (serverUrl: string): AccountReplicaPlatform => ({
           publicKey: identity.publicKey,
           signingPublicKey: Base64.encode(signingPublicKey),
         },
-      })
+      }).pipe(
+        Effect.asVoid,
+        Effect.tapError((error) =>
+          error instanceof ServerApiFailure && error.status === 401
+            ? Effect.sync(() => {
+                if (typeof window !== "undefined") {
+                  window.dispatchEvent(
+                    new CustomEvent("effect-sync:auth-required", {
+                      detail: { serverUrl },
+                    }),
+                  )
+                }
+              })
+            : Effect.void,
+        ),
+      )
     }),
-  persistent: localStorage,
-  session: sessionStorage,
+  persistent: BrowserKeyValueStore.layerLocalStorage,
+  session: BrowserKeyValueStore.layerSessionStorage,
 })

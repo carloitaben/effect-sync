@@ -7,12 +7,12 @@ export const DEV_CHARACTERS = [
   { id: "wolf", name: "Wolf", species: "Wolf", bio: "A lone wolf." },
 ] as const
 
-export const Roles = ["owner", "viewer"] as const
+export const Roles = ["owner", "editor", "viewer"] as const
 export type Role = (typeof Roles)[number]
 
-/** Alice and Bob co-own every character; Charlie can only read. */
+/** Alice owns both characters, Bob can edit them, and Charlie can only read. */
 export const DEV_ROLES: Record<DevUser, Role> = {
   alice: "owner",
-  bob: "owner",
+  bob: "editor",
   charlie: "viewer",
 }

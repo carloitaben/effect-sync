@@ -1,6 +1,8 @@
 import * as Effect from "effect/Effect"
-import { useEffect, useState } from "react"
-import { DEV_USERS, type Role } from "../dev/fixtures.ts"
+import * as Fiber from "effect/Fiber"
+import * as Schema from "effect/Schema"
+import * as Stream from "effect/Stream"
+import { useCallback, useEffect, useState } from "react"
 import { scheduleDiscard } from "../sync/BrowserPlatform.ts"
 import type { Replica, SyncState } from "../sync/CharacterReplica.ts"
 import { useSubscriptionRef } from "../sync/ReplicaRuntime.ts"
@@ -30,12 +32,25 @@ const useNow = (ms: number) => {
 const useNavigatorOnline = () => {
   const [online, setOnline] = useState(navigator.onLine)
   useEffect(() => {
-    const update = () => setOnline(navigator.onLine)
-    window.addEventListener("online", update)
-    window.addEventListener("offline", update)
+    const events = Stream.merge(
+      Stream.fromEventListener<Event>(window, "online", {
+        capture: false,
+        passive: false,
+        bufferSize: 1,
+      }),
+      Stream.fromEventListener<Event>(window, "offline", {
+        capture: false,
+        passive: false,
+        bufferSize: 1,
+      }),
+    )
+    const fiber = Effect.runFork(
+      events.pipe(
+        Stream.runForEach(() => Effect.sync(() => setOnline(navigator.onLine))),
+      ),
+    )
     return () => {
-      window.removeEventListener("online", update)
-      window.removeEventListener("offline", update)
+      void Effect.runPromise(Fiber.interrupt(fiber))
     }
   }, [])
   return online
@@ -77,12 +92,6 @@ export function SyncStatus({ replica }: { replica: Replica }) {
       <span data-testid="last-sync">
         last sync: {ago(now, sync.lastSyncAt)}
       </span>
-      {sync.lastError && (
-        <details className="error">
-          <summary>last sync error {ago(now, sync.lastError.at)}</summary>
-          <pre data-testid="last-error">{sync.lastError.message}</pre>
-        </details>
-      )}
       <button
         data-testid="toggle-online"
         onClick={() =>
@@ -114,28 +123,39 @@ export function DebugPanel({
 }) {
   const debug = useSubscriptionRef(replica.debug)
   const docStats = useSubscriptionRef(replica.docStats)
-  const [rejections, setRejections] = useState<Array<Rejection> | string>([])
-  usePolling(
+  const [rejections, setRejections] = useState<
+    ReadonlyArray<Rejection> | string
+  >([])
+  const refreshRejections = useCallback(
     () =>
       Effect.runPromise(
         request(
           `${serverUrl}/sync/rejections?storeId=${encodeURIComponent(replica.storeId)}`,
+        ).pipe(
+          Effect.flatMap(
+            Schema.decodeUnknownEffect(
+              Schema.Array(
+                Schema.Struct({
+                  publicKey: Schema.String,
+                  userId: Schema.NullOr(Schema.String),
+                  entryCount: Schema.Finite,
+                  reason: Schema.String,
+                  attempts: Schema.Finite,
+                }),
+              ),
+            ),
+          ),
         ),
       ).then(
-        (rows) => setRejections(rows as Array<Rejection>),
+        (rows) => setRejections(rows),
         (e) => setRejections(`unavailable: ${e}`),
       ),
-    3000,
     [serverUrl, replica.storeId],
   )
 
-  const setRole = (userId: string, role: Role) =>
-    Effect.runPromise(
-      request(`${serverUrl}/dev/permissions`, {
-        method: "POST",
-        body: { characterId: replica.config.characterId, userId, role },
-      }),
-    ).catch((e) => alert(String(e)))
+  useEffect(() => {
+    void refreshRejections()
+  }, [refreshRejections])
 
   return (
     <details className="debug" open>
@@ -182,21 +202,17 @@ export function DebugPanel({
       )}
       <h4>EventLog logs</h4>
       <pre className="logs">{debug.logs.join("\n")}</pre>
-      <h4>Dev controls</h4>
-      <div className="row">
-        {DEV_USERS.map((user) => (
-          <span key={user}>
-            {user}:{" "}
-            <button onClick={() => setRole(user, "owner")}>owner</button>{" "}
-            <button onClick={() => setRole(user, "viewer")}>viewer</button>
-          </span>
-        ))}
-      </div>
+      <button onClick={() => void refreshRejections()}>
+        Refresh server rejections
+      </button>
       <button
         data-testid="discard-replica"
         onClick={() => {
-          scheduleDiscard(replica.config)
-          location.reload()
+          void Effect.runPromise(scheduleDiscard(replica.config)).then(
+            () => location.reload(),
+            (error) =>
+              console.error("could not schedule replica discard", error),
+          )
         }}
       >
         Discard local replica and reload

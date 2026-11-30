@@ -1,6 +1,6 @@
 import { defineConfig } from "@playwright/test"
 
-const APP_PORT = Number(process.env.APP_PORT ?? 3000)
+const APP_PORT = Number(process.env.APP_PORT ?? 3200)
 
 export default defineConfig({
   testDir: "e2e",
@@ -12,9 +12,9 @@ export default defineConfig({
     // E2E_PROD=1 runs against the production build (needed for the offline-shell test).
     command: process.env.E2E_PROD
       ? `pnpm build && PORT=${APP_PORT} pnpm start`
-      : `pnpm dev:app --port ${APP_PORT}`,
+      : `pnpm exec vite dev --port ${APP_PORT}`,
     url: `http://localhost:${APP_PORT}`,
-    reuseExistingServer: !process.env.CI,
+    reuseExistingServer: false,
     timeout: 180_000,
   },
 })

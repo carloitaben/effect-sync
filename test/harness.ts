@@ -15,10 +15,12 @@ import {
 } from "effect/eventlog"
 import * as Exit from "effect/Exit"
 import * as Layer from "effect/Layer"
+import * as KeyValueStore from "effect/persistence/KeyValueStore"
 import { RpcTest } from "effect/rpc"
 import * as Schedule from "effect/Schedule"
 import * as Scope from "effect/Scope"
 import * as SubscriptionRef from "effect/SubscriptionRef"
+import * as Auth from "../src/auth/Auth.ts"
 import { ApplicationLog } from "../src/EventLog.ts"
 import * as Database from "../src/server/db/Database.ts"
 import { identities } from "../src/server/db/schema.ts"
@@ -34,6 +36,12 @@ import * as CharacterReplica from "../src/sync/CharacterReplica.ts"
 export const tempDbFile = () =>
   join(mkdtempSync(join(tmpdir(), "sync-spike-")), "server.db")
 
+export const testAuthConfig: Auth.AuthConfig = {
+  secret: "test-only-not-a-production-secret-0123456789abcdef0123456789abcdef",
+  baseURL: "http://localhost:3001",
+  trustedOrigins: ["http://localhost:3000"],
+}
+
 /** Migrate with drizzle's Effect migrator, then seed through EventLog (like `pnpm db:reset`). */
 export const prepareDatabase = (filename: string) =>
   Effect.gen(function* () {
@@ -41,7 +49,7 @@ export const prepareDatabase = (filename: string) =>
       const db = yield* Database.Database
       yield* migrate(db, { migrationsFolder: "drizzle" })
     }).pipe(Effect.provide(Database.layerFile(filename)))
-    yield* runSeed(filename)
+    yield* runSeed(filename, testAuthConfig)
   })
 
 /**
@@ -120,13 +128,17 @@ export const startServer = (filename: string) =>
 
 export type TestServer = Effect.Success<ReturnType<typeof startServer>>
 
-const memoryStorage = (): CharacterReplica.SyncStorage => {
+const memoryStorage = () => {
   const map = new Map<string, string>()
-  return {
-    getItem: (k) => map.get(k) ?? null,
-    setItem: (k, v) => void map.set(k, v),
-    removeItem: (k) => void map.delete(k),
-  }
+  const storage = KeyValueStore.makeStringOnly({
+    get: (key) => Effect.sync(() => map.get(key)),
+    set: (key, value) => Effect.sync(() => void map.set(key, value)),
+    remove: (key) => Effect.sync(() => void map.delete(key)),
+    clear: Effect.sync(() => map.clear()),
+    size: Effect.sync(() => map.size),
+    keys: Effect.sync(() => [...map.keys()]),
+  })
+  return Layer.succeed(KeyValueStore.KeyValueStore, storage)
 }
 
 /**

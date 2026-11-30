@@ -51,14 +51,14 @@ export function CharacterEditor({
       : permission._tag === "Member" && permission.role !== "owner"
         ? permission.role
         : undefined
+  const readOnly = permission._tag !== "Member" || permission.role === "viewer"
   const patch = (fields: Partial<Omit<Character, "id">>) =>
-    run(replica.patch(fields))
+    !readOnly && run(replica.patch(fields))
   return (
     <form className="editor" onSubmit={(e) => e.preventDefault()}>
       {warning !== undefined && (
         <p className="warn">
-          You are <b>{warning}</b> here. Inputs stay enabled on purpose: your
-          edits apply locally, and the server should reject them.
+          You are <b>{warning}</b> here. This replica is read-only.
         </p>
       )}
       <label>
@@ -66,6 +66,7 @@ export function CharacterEditor({
         <LwwInput
           testId="name"
           value={c.name}
+          disabled={readOnly}
           onChange={(name) => patch({ name })}
         />
       </label>
@@ -74,6 +75,7 @@ export function CharacterEditor({
         <LwwInput
           testId="species"
           value={c.species}
+          disabled={readOnly}
           onChange={(species) => patch({ species })}
         />
       </label>
@@ -82,6 +84,7 @@ export function CharacterEditor({
         <select
           data-testid="status"
           value={c.status}
+          disabled={readOnly}
           onChange={(e) =>
             patch({ status: e.target.value as Character["status"] })
           }
@@ -96,6 +99,7 @@ export function CharacterEditor({
           data-testid="archived"
           type="checkbox"
           checked={c.isArchived}
+          disabled={readOnly}
           onChange={(e) => patch({ isArchived: e.target.checked })}
         />
         Archived
@@ -105,12 +109,14 @@ export function CharacterEditor({
         field="bio"
         label="Biography"
         rows={3}
+        disabled={readOnly}
       />
       <CollaborativeTextarea
         replica={replica}
         field="backstory"
         label="Backstory"
         rows={8}
+        disabled={readOnly}
       />
     </form>
   )
@@ -123,6 +129,7 @@ export function CharacterEditor({
 function LwwInput(props: {
   testId: string
   value: string
+  disabled: boolean
   onChange: (value: string) => void
 }) {
   const [draft, setDraft] = useState(props.value)
@@ -134,6 +141,7 @@ function LwwInput(props: {
     <input
       data-testid={props.testId}
       value={draft}
+      disabled={props.disabled}
       onFocus={() => (focused.current = true)}
       onBlur={() => {
         focused.current = false
@@ -152,6 +160,7 @@ function CollaborativeTextarea(props: {
   field: DocumentField
   label: string
   rows: number
+  disabled: boolean
 }) {
   const ref = useRef<HTMLTextAreaElement>(null)
   useEffect(
@@ -161,7 +170,12 @@ function CollaborativeTextarea(props: {
   return (
     <label>
       {props.label} <small>(Yjs)</small>
-      <textarea ref={ref} data-testid={props.field} rows={props.rows} />
+      <textarea
+        ref={ref}
+        data-testid={props.field}
+        rows={props.rows}
+        disabled={props.disabled}
+      />
     </label>
   )
 }
