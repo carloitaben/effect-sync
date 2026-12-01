@@ -1,5 +1,5 @@
 import { type ChildProcess, execFileSync, spawn } from "node:child_process"
-import { mkdtempSync } from "node:fs"
+import { closeSync, mkdtempSync, openSync } from "node:fs"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -29,15 +29,17 @@ const reservePort = () =>
 /** A real sync server process with its own SQLite file and port. */
 export class SyncServer {
   private process: ChildProcess | undefined
+  private logFd: number | undefined
   constructor(
     readonly port: number,
     readonly filename: string,
     private readonly authEnvironment: Record<string, string>,
+    private readonly logPath?: string,
   ) {}
   get url() {
     return `http://localhost:${this.port}`
   }
-  static async create() {
+  static async create(logPath?: string) {
     const port = await reservePort()
     const filename = join(mkdtempSync(join(tmpdir(), "sync-e2e-")), "server.db")
     const appPort = Number(process.env.APP_PORT ?? 3200)
@@ -49,11 +51,17 @@ export class SyncServer {
     const env = { ...process.env, ...authEnvironment, SQLITE_FILE: filename }
     execFileSync("npx", ["drizzle-kit", "migrate"], { env, stdio: "ignore" })
     execFileSync("node", ["src/server/seed.ts"], { env, stdio: "ignore" })
-    const server = new SyncServer(port, filename, authEnvironment)
-    await server.start()
-    return server
+    const server = new SyncServer(port, filename, authEnvironment, logPath)
+    try {
+      await server.start()
+      return server
+    } catch (error) {
+      await server.stop()
+      throw error
+    }
   }
   async start() {
+    if (this.logPath !== undefined) this.logFd = openSync(this.logPath, "a")
     this.process = spawn("node", ["src/server/main.ts"], {
       env: {
         ...process.env,
@@ -61,7 +69,10 @@ export class SyncServer {
         SQLITE_FILE: this.filename,
         PORT: String(this.port),
       },
-      stdio: "ignore",
+      stdio:
+        this.logFd === undefined
+          ? "ignore"
+          : ["ignore", this.logFd, this.logFd],
     })
     await expect
       .poll(
@@ -76,11 +87,20 @@ export class SyncServer {
   }
   async stop() {
     const p = this.process
-    if (!p || p.exitCode !== null) return
-    await new Promise<void>((resolve) => {
-      p.once("exit", () => resolve())
-      p.kill("SIGTERM")
-    })
+    try {
+      if (p && p.exitCode === null) {
+        await new Promise<void>((resolve) => {
+          p.once("exit", () => resolve())
+          p.kill("SIGTERM")
+        })
+      }
+    } finally {
+      this.process = undefined
+      if (this.logFd !== undefined) {
+        closeSync(this.logFd)
+        this.logFd = undefined
+      }
+    }
   }
   async restart() {
     await this.stop()
@@ -130,11 +150,33 @@ export const goOffline = (page: Page) =>
 export const goOnline = goOffline
 
 export const test = base.extend<{ server: SyncServer }>({
-  server: async ({ browser }, use) => {
-    void browser
-    const server = await SyncServer.create()
-    await use(server)
-    await server.stop()
+  server: async ({ browser, context }, use, testInfo) => {
+    // Each worker has its own Browser and runs one test at a time. Preserve
+    // contexts owned by worker fixtures or earlier tests.
+    const existingContexts = new Set(browser.contexts())
+    const server = await SyncServer.create(
+      process.env.E2E_CAPTURE_SERVER_LOGS === "1"
+        ? testInfo.outputPath("sync-server.log")
+        : undefined,
+    )
+    try {
+      await use(server)
+    } finally {
+      const testContexts = new Set(
+        browser
+          .contexts()
+          .filter((candidate) => !existingContexts.has(candidate)),
+      )
+      // Include Playwright's test-scoped context; it may have been in the snapshot.
+      testContexts.add(context)
+      try {
+        await Promise.all(
+          [...testContexts].map((testContext) => testContext.close()),
+        )
+      } finally {
+        await server.stop()
+      }
+    }
   },
 })
 export { expect }
