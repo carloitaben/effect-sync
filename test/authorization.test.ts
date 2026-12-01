@@ -95,6 +95,12 @@ describe("authorization", () => {
         yield* server.current.db
           .insert(identities)
           .values(testIdentity("alice-device-a", "alice"))
+        yield* expectAuthFailure(
+          server.current.authorization.authorizeRead({
+            publicKey: "alice-device-a",
+            storeId: storeIdFor("not-a-member"),
+          }),
+        )
         yield* server.current.db.run(
           sql`UPDATE character_access SET role = 'corrupt' WHERE characterId = 'fox' AND userId = 'alice'`,
         )
