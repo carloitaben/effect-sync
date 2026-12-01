@@ -2,6 +2,7 @@ import { createServer as createTcpServer } from "node:net"
 import { describe, expect, it } from "@effect/vitest"
 import { and, eq } from "drizzle-orm"
 import * as Context from "effect/Context"
+import * as DateTime from "effect/DateTime"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Layer from "effect/Layer"
@@ -12,7 +13,11 @@ import * as Stream from "effect/Stream"
 import * as Auth from "../src/auth/Auth.ts"
 import { demoAccounts } from "../src/auth/demoAccounts.ts"
 import * as Database from "../src/server/db/Database.ts"
-import { characterAccess, sessions } from "../src/server/db/schema.ts"
+import {
+  characterAccess,
+  sessions,
+  syncRejections,
+} from "../src/server/db/schema.ts"
 import * as Server from "../src/server/Server.ts"
 import { prepareDatabase, tempDbFile, testAuthConfig } from "./harness.ts"
 
@@ -430,5 +435,39 @@ describe("server authentication", () => {
           expect(charlieAccess?.role).toBe("editor")
         }),
       ),
+  )
+
+  it.live("decodes persisted rejection timestamps through the HTTP query", () =>
+    withHttpServer((server) =>
+      Effect.gen(function* () {
+        const cookie = yield* Effect.tryPromise(() =>
+          signIn(server.baseURL, demoAccounts[0]),
+        )
+        const timestamp = Date.UTC(2026, 0, 2, 3, 4, 5)
+        yield* server.db.insert(syncRejections).values({
+          publicKey: "test-device",
+          storeId: "character:fox",
+          userId: "alice",
+          entryCount: 1,
+          reason: "test",
+          attempts: 1,
+          firstAt: DateTime.toDateUtc(DateTime.makeUnsafe(timestamp)),
+          lastAt: DateTime.toDateUtc(DateTime.makeUnsafe(timestamp)),
+        })
+
+        const response = yield* Effect.tryPromise(() =>
+          fetch(`${server.baseURL}/sync/rejections?storeId=character%3Afox`, {
+            headers: { cookie },
+          }),
+        )
+        expect(response.status).toBe(200)
+        const [row] = yield* Effect.tryPromise(() => response.json())
+        const expected = DateTime.toDateUtc(
+          DateTime.makeUnsafe(timestamp),
+        ).toISOString()
+        expect(row.firstAt).toBe(expected)
+        expect(row.lastAt).toBe(expected)
+      }),
+    ),
   )
 })
