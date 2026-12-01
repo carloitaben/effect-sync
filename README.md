@@ -293,6 +293,18 @@ Drizzle (`drizzle-orm`/`drizzle-kit` 1.0.0-rc.5, Effect SQLite binding) owns the
 | Seed users, characters, access               | `pnpm db:seed`     |
 | Browse the tables                            | `pnpm db:studio`   |
 
+### Application query convention
+
+Every application-owned database query helper uses `Effect SqlSchema` for both its inputs and results, for reads and writes. Build and execute Drizzle queries inside the `SqlSchema` `execute` callback; use its native cardinality helper (`findAll`, `findOneOption`, `findOne`, or `void`) for the result shape.
+
+```text
+typed inputs ──> SqlSchema ──> execute(Drizzle query) ──> typed results
+```
+
+Reuse an existing domain codec when it describes the same contract; use simple schemas such as `Schema.String` when appropriate. A query does not need a new named type just because it is a query. An `execute` callback may run multiple statements when they belong to the same existing transaction.
+
+Do not bypass this boundary with plain SQL at your discretion. The specific exceptions are EventLog's native event-log internals, Better Auth's native adapter, migrations, and seeds.
+
 `SQLITE_FILE` and `PORT` override the database file and server port.
 
 With a custom `SQLITE_FILE`, create its parent directory and run `pnpm db:migrate && pnpm db:seed` against a fresh file. `pnpm db:reset` always removes the default `data/server.db` and its sidecars; it does not remove a custom database path.
