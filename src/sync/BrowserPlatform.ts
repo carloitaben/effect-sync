@@ -19,11 +19,12 @@ import * as RpcSerialization from "effect/rpc/RpcSerialization"
 import * as Stream from "effect/Stream"
 import * as AuthClient from "../auth/Client.ts"
 import * as SessionRpc from "../auth/SessionRpc.ts"
-import type {
-  AccountReplicaPlatform,
-  ReplicaConfig,
-} from "./CharacterReplica.ts"
-import { journalDatabase, remoteIdKey } from "./CharacterReplica.ts"
+import {
+  IdentityLockUnavailable,
+  replicaAddressForDatabase,
+  type ReplicaAddress,
+} from "../replication/ReplicaPlatform.ts"
+import type { AccountReplicaPlatform } from "../replication/ReplicaPlatform.ts"
 import { makeJournalHintPoster } from "./JournalHints.ts"
 import { ServerApiFailure, request } from "./serverApi.ts"
 
@@ -246,23 +247,86 @@ const authenticatedEventLogClient = (serverUrl: string) =>
     }),
   )
 
-const discardKey = (database: string) => `eventlog-discard:${database}`
+const withIdentityLock = <A, E>(
+  account: string,
+  effect: Effect.Effect<A, E>,
+): Effect.Effect<A, E | IdentityLockUnavailable> =>
+  Effect.callback((resume) => {
+    if (typeof navigator === "undefined" || navigator.locks === undefined) {
+      resume(
+        Effect.fail(
+          new IdentityLockUnavailable({
+            account,
+            cause: new Error("Web Locks API is unavailable"),
+          }),
+        ),
+      )
+      return Effect.void
+    }
+
+    const controller = new AbortController()
+    void navigator.locks
+      .request(
+        `effect-sync:eventlog-identity:${encodeURIComponent(account)}`,
+        { mode: "exclusive", signal: controller.signal },
+        async () => {
+          const exit = await Effect.runPromiseExit(effect, {
+            signal: controller.signal,
+          })
+          resume(
+            exit._tag === "Success"
+              ? Effect.succeed(exit.value)
+              : Effect.failCause(exit.cause),
+          )
+        },
+      )
+      .catch((cause: unknown) => {
+        if (!controller.signal.aborted) {
+          resume(Effect.fail(new IdentityLockUnavailable({ account, cause })))
+        }
+      })
+
+    return Effect.sync(() => controller.abort())
+  })
+
+const recoveryHints: Stream.Stream<void> =
+  typeof window === "undefined"
+    ? Stream.empty
+    : Stream.mergeAll(
+        [
+          Stream.fromEventListener<Event>(window, "focus", {
+            capture: false,
+            passive: false,
+            bufferSize: 1,
+          }),
+          Stream.fromEventListener<Event>(window, "pageshow", {
+            capture: false,
+            passive: false,
+            bufferSize: 1,
+          }),
+          Stream.fromEventListener<Event>(document, "visibilitychange", {
+            capture: false,
+            passive: false,
+            bufferSize: 1,
+          }).pipe(Stream.filter(() => document.visibilityState === "visible")),
+        ],
+        { concurrency: 3, bufferSize: 1 },
+      ).pipe(Stream.map(() => undefined))
 
 /** DEV ONLY crude recovery: drop this replica's journal on next boot and re-sync from the server. */
-export const scheduleDiscard = (config: ReplicaConfig) =>
+export const scheduleDiscard = (address: ReplicaAddress) =>
   KeyValueStore.KeyValueStore.pipe(
-    Effect.flatMap((storage) =>
-      storage.set(discardKey(journalDatabase(config)), "1"),
-    ),
+    Effect.flatMap((storage) => storage.set(address.discardKey, "1")),
     Effect.provide(BrowserKeyValueStore.layerLocalStorage),
   )
 
-const discardIfScheduled = (
+export const discardIfScheduled = (
   database: string,
   storage: KeyValueStore.KeyValueStore,
 ) =>
   Effect.gen(function* () {
-    if ((yield* storage.get(discardKey(database))) === undefined) return
+    const address = replicaAddressForDatabase(database)
+    if ((yield* storage.get(address.discardKey)) === undefined) return
     yield* Effect.callback<void, Error>((resume) => {
       const request = indexedDB.deleteDatabase(database)
       request.onsuccess = () => resume(Effect.void)
@@ -271,8 +335,8 @@ const discardIfScheduled = (
       request.onblocked = () =>
         resume(Effect.fail(new Error(`${database} is open elsewhere`)))
     })
-    yield* storage.remove(discardKey(database))
-    yield* storage.remove(remoteIdKey(database))
+    yield* storage.remove(address.discardKey)
+    yield* storage.remove(address.remoteIdKey)
   })
 
 const decorateJournal = (
@@ -303,6 +367,9 @@ export const localProjection = {
 }
 
 export const make = (serverUrl: string): AccountReplicaPlatform => ({
+  resolveAddress: replicaAddressForDatabase,
+  recoveryHints,
+  withIdentityLock,
   directoryJournal: localProjection.journal,
   journal: (database) =>
     Layer.unwrap(

@@ -44,6 +44,86 @@ describe("YjsEventLogBridge", () => {
       }).pipe(Effect.scoped),
   )
 
+  it.live("bounds close and exposes updates that could not be saved", () =>
+    Effect.gen(function* () {
+      const scope = yield* Scope.make()
+      const doc = new Y.Doc()
+      let failedWrites = 0
+      const bridge = yield* Bridge.make({
+        doc,
+        write: () =>
+          Effect.sync(() => failedWrites++).pipe(
+            Effect.andThen(Effect.fail("disk full")),
+          ),
+      }).pipe(Scope.provide(scope))
+      doc.getText("t").insert(0, "unsaved")
+      yield* eventually(check(() => expect(failedWrites).toBeGreaterThan(0)))
+      const beforeClose = yield* SubscriptionRef.get(bridge.stats)
+      expect(beforeClose.persistenceError).toBe("disk full")
+      expect(beforeClose.pendingDurable).toBe(1)
+      yield* Scope.close(scope, Exit.void)
+      const state = yield* SubscriptionRef.get(bridge.stats)
+      expect(state.pendingDurable).toBe(1)
+      expect(state.persistenceError).toContain("disk full")
+      expect(doc.isDestroyed).toBe(true)
+    }),
+  )
+
+  it.live(
+    "interrupts a pending write and flushes before destroying the doc",
+    () =>
+      Effect.gen(function* () {
+        const scope = yield* Scope.make()
+        const doc = new Y.Doc()
+        let interrupted = false
+        const bridge = yield* Bridge.make({
+          doc,
+          write: () =>
+            Effect.never.pipe(
+              Effect.onInterrupt(() => Effect.sync(() => (interrupted = true))),
+            ),
+        }).pipe(Scope.provide(scope))
+        doc.getText("t").insert(0, "pending")
+        yield* eventually(
+          check(() =>
+            expect(
+              Effect.runSync(SubscriptionRef.get(bridge.stats)).pendingDurable,
+            ).toBe(1),
+          ),
+        )
+        yield* Scope.close(scope, Exit.void)
+        expect(interrupted).toBe(true)
+        expect(doc.isDestroyed).toBe(true)
+        expect(Effect.runSync(SubscriptionRef.get(bridge.stats))).toMatchObject(
+          {
+            persisted: 0,
+            pendingDurable: 1,
+          },
+        )
+      }),
+  )
+
+  it.live("exposes writer defects and preserves the unsaved update", () =>
+    Effect.gen(function* () {
+      const scope = yield* Scope.make()
+      const doc = new Y.Doc()
+      const bridge = yield* Bridge.make({
+        doc,
+        write: () => Effect.die("unexpected writer defect"),
+      }).pipe(Scope.provide(scope))
+      doc.getText("t").insert(0, "still in memory")
+      yield* eventually(
+        check(() =>
+          expect(
+            Effect.runSync(SubscriptionRef.get(bridge.stats)).persistenceError,
+          ).toContain("unexpected writer defect"),
+        ),
+      )
+      expect((yield* SubscriptionRef.get(bridge.stats)).pendingDurable).toBe(1)
+      yield* Scope.close(scope, Exit.void)
+    }),
+  )
+
   it.live("flushes queued updates and destroys the doc on scope close", () =>
     Effect.gen(function* () {
       const written: Array<Uint8Array> = []
@@ -62,6 +142,84 @@ describe("YjsEventLogBridge", () => {
       doc.getText("t").insert(0, "after close")
       expect(written.length).toBe(5)
     }),
+  )
+
+  it.live(
+    "does not flush an update again after its success is acknowledged",
+    () =>
+      Effect.gen(function* () {
+        const written: Array<Uint8Array> = []
+        const scope = yield* Scope.make()
+        const doc = new Y.Doc()
+        const bridge = yield* Bridge.make({
+          doc,
+          write: (update) => Effect.sync(() => void written.push(update)),
+        }).pipe(Scope.provide(scope))
+
+        doc.getText("t").insert(0, "durable")
+        yield* eventually(
+          check(() =>
+            expect(
+              Effect.runSync(SubscriptionRef.get(bridge.stats)).persisted,
+            ).toBe(1),
+          ),
+        )
+        yield* Scope.close(scope, Exit.void)
+
+        expect(written).toHaveLength(1)
+        expect(Effect.runSync(SubscriptionRef.get(bridge.stats))).toMatchObject(
+          {
+            persisted: 1,
+            pendingDurable: 0,
+          },
+        )
+      }),
+  )
+
+  it.live(
+    "retains failed updates in order and retries without another edit",
+    () =>
+      Effect.gen(function* () {
+        let recovered = false
+        let attempts = 0
+        const written: Array<Uint8Array> = []
+        const scope = yield* Scope.make()
+        const doc = new Y.Doc()
+        const bridge = yield* Bridge.make({
+          doc,
+          write: (update) =>
+            Effect.suspend(() => {
+              attempts++
+              return recovered
+                ? Effect.sync(() => void written.push(update))
+                : Effect.fail("storage unavailable")
+            }),
+        }).pipe(Scope.provide(scope))
+
+        doc.getText("t").insert(0, "first")
+        yield* eventually(check(() => expect(attempts).toBe(6)))
+        expect(
+          (yield* SubscriptionRef.get(bridge.stats)).persistenceError,
+        ).toBe("storage unavailable")
+        doc.getText("t").insert(5, " second")
+        expect((yield* SubscriptionRef.get(bridge.stats)).pendingDurable).toBe(
+          2,
+        )
+        recovered = true
+        yield* eventually(check(() => expect(written).toHaveLength(2)))
+        yield* Scope.close(scope, Exit.void)
+        expect(written).toHaveLength(2)
+        const durable = new Y.Doc()
+        for (const update of written) Y.applyUpdate(durable, update)
+        expect(durable.getText("t").toString()).toBe("first second")
+        expect(attempts).toBe(8)
+        expect(yield* SubscriptionRef.get(bridge.stats)).toMatchObject({
+          captured: 2,
+          persisted: 2,
+          pendingDurable: 0,
+          persistenceError: undefined,
+        })
+      }),
   )
 
   // Scenario K (CRDT part): any delivery order, with duplicates, converges and never duplicates text.

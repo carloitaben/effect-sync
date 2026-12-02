@@ -1,47 +1,39 @@
+import * as Cause from "effect/Cause"
+import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
+import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
+import * as Schedule from "effect/Schedule"
 import * as Scope from "effect/Scope"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as Y from "yjs"
 
-/**
- * Transaction origin for updates that came *from* the event log (remote replay, boot
- * rehydration, or the echo of our own write). The bridge never writes these back,
- * which is what prevents feedback loops.
- */
 const EVENTLOG_ORIGIN = Symbol.for("YjsEventLogBridge/eventlog")
 
-/**
- * Applies an update read from the log. Call it from the update event's handler.
- * Yjs makes duplicate and out-of-order delivery safe: duplicates are no-ops and updates
- * with missing dependencies stay pending inside the doc until those arrive.
- */
 export const applyFromLog = (doc: Y.Doc, update: Uint8Array) =>
   Y.applyUpdate(doc, update, EVENTLOG_ORIGIN)
 
 export interface BridgeStats {
-  /** Local Y updates captured from the doc. */
   readonly captured: number
-  /** Local updates committed to the durable journal. */
   readonly persisted: number
-  /** Captured but not yet durable (in-memory only, lost if the tab dies now). */
   readonly pendingDurable: number
-  /** Updates from the log that changed the doc (duplicates don't count: Yjs ignores them). */
   readonly applied: number
+  readonly persistenceError: string | undefined
 }
 
 export interface YjsEventLogBridge {
   readonly stats: SubscriptionRef.SubscriptionRef<BridgeStats>
 }
 
-/**
- * Binds a Y.Doc to an event log, without knowing anything about the log itself.
- *
- * Every local Y transaction becomes one incremental update, written in order by a
- * single fiber (no batching, so nothing waits in memory longer than one write).
- * On scope close the listener is removed, queued updates are flushed, and the doc is
- * destroyed.
- */
+const retrySchedule = Schedule.exponential("100 millis").pipe(
+  Schedule.modifyDelay(({ duration }) =>
+    Effect.succeed(
+      Duration.millis(Math.min(Duration.toMillis(duration), 10_000)),
+    ),
+  ),
+)
+
 export const make = <E>(options: {
   readonly doc: Y.Doc
   readonly write: (update: Uint8Array) => Effect.Effect<void, E>
@@ -52,10 +44,11 @@ export const make = <E>(options: {
       persisted: 0,
       pendingDurable: 0,
       applied: 0,
+      persistenceError: undefined,
     })
     const queue = yield* Queue.unbounded<Uint8Array>()
+    let active: Uint8Array | undefined
 
-    // Yjs calls back synchronously, outside any fiber; these updates are pure and sync.
     const onUpdate = (update: Uint8Array, origin: unknown) => {
       if (origin === EVENTLOG_ORIGIN) {
         Effect.runSync(
@@ -76,24 +69,48 @@ export const make = <E>(options: {
       )
     }
 
-    const persistOne = (update: Uint8Array) =>
-      options.write(update).pipe(
-        Effect.andThen(
-          SubscriptionRef.update(stats, (s) => ({
-            ...s,
-            persisted: s.persisted + 1,
-            pendingDurable: s.pendingDurable - 1,
-          })),
-        ),
-        Effect.retry({ times: 5 }),
-        Effect.catchCause((cause) =>
-          Effect.logError("Yjs update could not be persisted", cause),
+    const acknowledge = () =>
+      Effect.uninterruptible(
+        Effect.sync(() => {
+          active = undefined
+        }).pipe(
+          Effect.andThen(
+            SubscriptionRef.update(stats, (s) => ({
+              ...s,
+              persisted: s.persisted + 1,
+              pendingDurable: s.pendingDurable - 1,
+              persistenceError: undefined,
+            })),
+          ),
         ),
       )
 
-    yield* Queue.take(queue).pipe(
-      Effect.flatMap(persistOne),
-      Effect.forever,
+    const persistOne = (update: Uint8Array) =>
+      options.write(update).pipe(
+        Effect.tapError((error) =>
+          SubscriptionRef.update(stats, (s) => ({
+            ...s,
+            persistenceError: String(error),
+          })),
+        ),
+        Effect.tap(acknowledge),
+      )
+
+    const worker = yield* Effect.gen(function* () {
+      while (true) {
+        const update = yield* Queue.take(queue)
+        active = update
+        yield* persistOne(update).pipe(Effect.retry(retrySchedule))
+      }
+    }).pipe(
+      Effect.catchCauseIf(
+        (cause) => !Cause.hasInterrupts(cause),
+        (cause) =>
+          SubscriptionRef.update(stats, (s) => ({
+            ...s,
+            persistenceError: Cause.pretty(cause),
+          })).pipe(Effect.andThen(Effect.failCause(cause))),
+      ),
       Effect.forkScoped,
     )
 
@@ -101,8 +118,34 @@ export const make = <E>(options: {
     yield* Effect.addFinalizer(() =>
       Effect.gen(function* () {
         options.doc.off("update", onUpdate)
-        const rest = yield* Queue.clear(queue)
-        yield* Effect.forEach(rest, persistOne, { discard: true })
+        const flush = Effect.gen(function* () {
+          while (true) {
+            const update =
+              active ?? Option.getOrUndefined(yield* Queue.poll(queue))
+            if (update === undefined) return
+            active = update
+            yield* persistOne(update)
+          }
+        }).pipe(Effect.retry(retrySchedule))
+        // The deadline covers interruption of the active write and the final flush.
+        // Writes must be interruptible; no Effect can bound an uninterruptible write.
+        yield* Fiber.interrupt(worker)
+          .pipe(Effect.andThen(flush), Effect.timeout("2 seconds"))
+          .pipe(
+            Effect.catchCause((cause) =>
+              Effect.logError(
+                "Yjs updates remain unsaved when the bridge closes",
+                cause,
+              ).pipe(
+                Effect.andThen(
+                  SubscriptionRef.update(stats, (s) => ({
+                    ...s,
+                    persistenceError: s.persistenceError ?? Cause.pretty(cause),
+                  })),
+                ),
+              ),
+            ),
+          )
         options.doc.destroy()
       }),
     )

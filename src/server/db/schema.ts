@@ -72,6 +72,19 @@ export const characterProjection = sqliteTable("character_projection", {
   isArchived: integer({ mode: "boolean" }).notNull(),
 })
 
+/** Rebuildable projection of native OutfitRow events. */
+export const outfitProjection = sqliteTable(
+  "outfit_projection",
+  {
+    characterId: text()
+      .notNull()
+      .references(() => characters.id),
+    id: text().notNull(),
+    name: text().notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.characterId, t.id] })],
+)
+
 /** owner = read + write, viewer = read only. Server-authoritative. */
 export const characterAccess = sqliteTable(
   "character_access",

@@ -2,8 +2,12 @@ import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import { EventJournal } from "effect/eventlog"
 import * as Layer from "effect/Layer"
+import {
+  replicaAddressForDatabase,
+  resolveReplicaAddress,
+} from "../src/replication/ReplicaPlatform.ts"
 import * as BrowserPlatform from "../src/sync/BrowserPlatform.ts"
-import { journalDatabase, remoteIdKey } from "../src/sync/CharacterReplica.ts"
+import { journalDatabase } from "../src/sync/CharacterReplica.ts"
 
 const readOrWrite = (
   layer: Layer.Layer<EventJournal.EventJournal, unknown>,
@@ -30,15 +34,18 @@ export const prepareDirectoryRead = async (
   characterId: string,
 ) => {
   const config = { userId, characterId }
-  const database = journalDatabase(config)
+  const logicalDatabase = journalDatabase(config)
+  const scope = { serverUrl: "http://localhost", userId }
+  const address = resolveReplicaAddress(logicalDatabase, scope)
+  const database = address.database
   const platform = BrowserPlatform.make("http://localhost")
-  const marker = `eventlog-discard:${database}`
+  const marker = address.discardKey
   localStorage.removeItem(marker)
-  localStorage.removeItem(remoteIdKey(database))
+  localStorage.removeItem(address.remoteIdKey)
   const seedEntries = await Effect.runPromise(
     readOrWrite(platform.directoryJournal(database), true),
   )
-  await Effect.runPromise(BrowserPlatform.scheduleDiscard(config))
+  await Effect.runPromise(BrowserPlatform.scheduleDiscard(address))
   const retainedEntries = await Effect.runPromise(
     readOrWrite(platform.directoryJournal(database), false),
   )
@@ -58,7 +65,7 @@ export const consumeScheduledDiscard = async (database: string) => {
   return {
     entriesAfterReplicaStartup,
     markerAfterReplicaStartup: localStorage.getItem(
-      `eventlog-discard:${database}`,
+      replicaAddressForDatabase(database).discardKey,
     ),
   }
 }

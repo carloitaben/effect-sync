@@ -1,4 +1,4 @@
-import { RegistryProvider } from "@effect/atom-react"
+import { RegistryProvider, useAtomValue } from "@effect/atom-react"
 import { describe, expect, it, vi } from "@effect/vitest"
 import * as Cause from "effect/Cause"
 import * as Context from "effect/Context"
@@ -14,23 +14,40 @@ import { AtomRegistry } from "effect/reactivity"
 import * as AsyncResult from "effect/reactivity/AsyncResult"
 import { RpcClient, RpcSerialization } from "effect/rpc"
 import * as Schema from "effect/Schema"
-import * as SubscriptionRef from "effect/SubscriptionRef"
+import * as Semaphore from "effect/Semaphore"
+import * as Stream from "effect/Stream"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
+import type { Bookmark } from "../src/bookmarks/Bookmarks.ts"
 import { CharacterRow } from "../src/character/Character.ts"
+import * as Replica from "../src/replication/Replica.ts"
+import {
+  replicaAddressForDatabase,
+  resolveReplicaAddress,
+} from "../src/replication/ReplicaPlatform.ts"
 import * as CharacterReplica from "../src/sync/CharacterReplica.ts"
+import type { CharacterRuntime } from "../src/sync/CharacterRuntime.ts"
 import * as PreferencesReplica from "../src/sync/PreferencesReplica.ts"
 import {
   type AccountKey,
   AccountRuntime,
   accountKey,
+  accountJournalDatabase,
   makeReplicaAtoms,
+  replicaAtoms,
   replicaKey,
   useReplicaState,
 } from "../src/sync/ReplicaRuntime.ts"
+
+const aliceFoxConfig = { userId: "alice", characterId: "fox" }
+const aliceFoxDatabase = CharacterReplica.journalDatabase(aliceFoxConfig)
 import { check, eventually } from "./harness.ts"
 
 const serverUrl = "http://localhost:1"
+const aliceAccount = { serverUrl, userId: "alice" }
+const aliceFoxAddress = resolveReplicaAddress(aliceFoxDatabase, aliceAccount)
+const aliceFoxOfflineKey = aliceFoxAddress.offlineKey
+const aliceFoxRemoteIdKey = aliceFoxAddress.remoteIdKey
 const testRemoteId = Schema.decodeUnknownSync(EventJournal.RemoteId)(
   new Uint8Array(16),
 )
@@ -127,6 +144,7 @@ const localPlatform = (options?: {
   let remoteStarts = 0
   let remoteStops = 0
   const journals = new Map<string, EventJournal.EventJournal["Service"]>()
+  const identityLocks = new Map<string, Semaphore.Semaphore>()
   const journalFor = (database: string) => {
     const existing = journals.get(database)
     if (existing !== undefined) return existing
@@ -135,6 +153,16 @@ const localPlatform = (options?: {
     return created
   }
   const platform: CharacterReplica.ReplicaPlatform = {
+    resolveAddress: replicaAddressForDatabase,
+    recoveryHints: Stream.empty,
+    withIdentityLock: (account, effect) => {
+      let lock = identityLocks.get(account)
+      if (lock === undefined) {
+        lock = Effect.runSync(Semaphore.make(1))
+        identityLocks.set(account, lock)
+      }
+      return lock.withPermit(effect)
+    },
     journal: (database) =>
       Layer.succeed(EventJournal.EventJournal, journalFor(database)),
     remote: () =>
@@ -182,7 +210,12 @@ const localPlatform = (options?: {
     ...platform,
     directoryJournal,
     seedCharacter: (userId: string, characterId: string) =>
-      journalFor(`journal:${userId}:${characterId}`).write({
+      journalFor(
+        accountJournalDatabase(
+          { serverUrl, userId },
+          CharacterReplica.journalDatabase({ userId, characterId }),
+        ),
+      ).write({
         event: CharacterRow.tag,
         primaryKey: characterId,
         payload: encodeCharacter(
@@ -196,8 +229,25 @@ const localPlatform = (options?: {
         ),
         effect: () => Effect.void,
       }),
+    removeCharacter: (userId: string, characterId: string) =>
+      journalFor(
+        accountJournalDatabase(
+          { serverUrl, userId },
+          CharacterReplica.journalDatabase({ userId, characterId }),
+        ),
+      ).write({
+        event: CharacterRow.tag,
+        primaryKey: characterId,
+        payload: encodeCharacter(CharacterRow.remove(characterId).payload),
+        effect: () => Effect.void,
+      }),
     acknowledgeCharacter: (userId: string, characterId: string) =>
-      journalFor(`journal:${userId}:${characterId}`)
+      journalFor(
+        accountJournalDatabase(
+          { serverUrl, userId },
+          CharacterReplica.journalDatabase({ userId, characterId }),
+        ),
+      )
         .withRemoteUncommited(testRemoteId, () => Effect.succeed(undefined))
         .pipe(Effect.asVoid),
     persistentValues: persistent.values,
@@ -229,8 +279,28 @@ const waitReplica = <A>(
     }),
   )
 
-const entryCount = (replica: CharacterReplica.Replica) =>
-  Effect.map(replica.entries, (entries) => entries.length)
+const entryCount = (
+  registry: AtomRegistry.AtomRegistry,
+  replica: CharacterRuntime,
+) =>
+  Effect.gen(function* () {
+    const result = registry.get(replica.debug)
+    if (!AsyncResult.isSuccess(result)) {
+      return yield* Effect.fail(new Error("debug state is not ready"))
+    }
+    return result.value.journalEntries
+  })
+
+const atomValue = <A, E>(
+  registry: AtomRegistry.AtomRegistry,
+  atom: Atom.Atom<AsyncResult.AsyncResult<A, E>>,
+) => {
+  const result = registry.get(atom)
+  if (!AsyncResult.isSuccess(result)) {
+    throw new Error("atom value is not ready")
+  }
+  return result.value
+}
 
 const waitDestroyed = (doc: import("yjs").Doc) =>
   eventually(
@@ -247,6 +317,18 @@ const directoryCacheKey = (userId: string) =>
 const seedDirectoryCache = (
   platform: ReturnType<typeof localPlatform>,
   userId: string,
+  overlays: ReadonlyArray<{
+    readonly id: string
+    readonly row: {
+      readonly id: string
+      readonly name: string
+      readonly species: string
+      readonly status: "active" | "draft" | "retired"
+      readonly isArchived: boolean
+    } | null
+    readonly pending: boolean
+    readonly awaitingCanonicalRevision: number | null
+  }> = [],
 ) =>
   platform.persistentValues.set(
     directoryCacheKey(userId),
@@ -262,7 +344,7 @@ const seedDirectoryCache = (
         },
       ],
       snapshotKnown: true,
-      overlays: [],
+      overlays,
     }),
   )
 
@@ -272,6 +354,13 @@ function ReplicaStateProbe() {
     userId: "alice",
     characterId: "fox",
   })
+  return createElement("span", null, result._tag)
+}
+
+function BookmarksStateProbe() {
+  const result = useAtomValue(
+    replicaAtoms.bookmarks.rows({ serverUrl, userId: "alice" }),
+  )
   return createElement("span", null, result._tag)
 }
 
@@ -300,6 +389,88 @@ describe("account-keyed replica atoms", () => {
           }
         }),
       )
+      yield* disposeRegistry(registry)
+    }),
+  )
+
+  it.live(
+    "generic definitions reuse stable account and resource activations",
+    () =>
+      Effect.gen(function* () {
+        const platform = localPlatform()
+        const atoms = makeReplicaAtoms(() => platform)
+        const account = { serverUrl, userId: "bookmark-user" }
+        const registry = AtomRegistry.make()
+        const bookmarkAtom = atoms.bookmarks.rows(account)
+        expect(atoms.bookmarks.rows(account)).toBe(bookmarkAtom)
+        expect(atoms.bookmarks.rows(account, "other-resource")).not.toBe(
+          bookmarkAtom,
+        )
+        expect(
+          atoms.bookmarks.rows({ ...account, serverUrl: `${serverUrl}/other` }),
+        ).not.toBe(bookmarkAtom)
+
+        const unmountAccount = registry.mount(
+          atoms.accountRuntime(accountKey(account)),
+        )
+        const unmountBookmarks = registry.mount(bookmarkAtom)
+        yield* eventually(
+          check(() =>
+            expect(AsyncResult.isSuccess(registry.get(bookmarkAtom))).toBe(
+              true,
+            ),
+          ),
+        )
+        const bookmark: Bookmark = {
+          characterId: "fox",
+          createdAt: new Date("2025-01-01T00:00:00.000Z"),
+        }
+        registry.set(atoms.bookmarks.set(account), bookmark)
+        yield* eventually(
+          check(() => {
+            const result = registry.get(bookmarkAtom)
+            expect(AsyncResult.isSuccess(result)).toBe(true)
+            if (AsyncResult.isSuccess(result)) {
+              expect(result.value.get("fox")).toEqual(bookmark)
+            }
+          }),
+        )
+        yield* eventually(check(() => expect(platform.remoteStarts).toBe(1)))
+        unmountBookmarks()
+        unmountAccount()
+        yield* eventually(check(() => expect(platform.remoteStops).toBe(1)))
+        yield* disposeRegistry(registry)
+      }),
+  )
+
+  it.live("preferences are read and written through native atoms", () =>
+    Effect.gen(function* () {
+      const platform = localPlatform()
+      const atoms = makeReplicaAtoms(() => platform)
+      const account = { serverUrl, userId: "preferences-user" }
+      const registry = AtomRegistry.make()
+      const preferences = atoms.preferences(account)
+      expect(atoms.preferences(account)).toBe(preferences)
+      const unmount = registry.mount(preferences)
+      yield* eventually(
+        check(() =>
+          expect(AsyncResult.isSuccess(registry.get(preferences))).toBe(true),
+        ),
+      )
+      registry.set(atoms.setPreference(account), {
+        setting: "showMatureContent",
+        value: false,
+      })
+      yield* eventually(
+        check(() => {
+          const result = registry.get(preferences)
+          expect(AsyncResult.isSuccess(result)).toBe(true)
+          if (AsyncResult.isSuccess(result)) {
+            expect(result.value.showMatureContent).toBe(false)
+          }
+        }),
+      )
+      unmount()
       yield* disposeRegistry(registry)
     }),
   )
@@ -343,7 +514,7 @@ describe("account-keyed replica atoms", () => {
           value: { doc: replica.doc },
         })
         expect(replica.doc.isDestroyed).toBe(false)
-        expect(yield* entryCount(replica)).toBeGreaterThan(0)
+        expect(yield* entryCount(registry, replica)).toBeGreaterThan(0)
         const runtimeResult = registry.get(atoms.accountRuntime(account))
         expect(AsyncResult.isSuccess(runtimeResult)).toBe(true)
         if (AsyncResult.isSuccess(runtimeResult)) {
@@ -392,7 +563,7 @@ describe("account-keyed replica atoms", () => {
         const replica = yield* waitReplica(registry, characterAtom)
         yield* replica.patch({ name: "Projected from local journal" })
         expect(AsyncResult.isSuccess(registry.get(directoryAtom))).toBe(false)
-        expect(yield* entryCount(replica)).toBeGreaterThan(0)
+        expect(yield* entryCount(registry, replica)).toBeGreaterThan(0)
 
         yield* Deferred.succeed(directoryCacheGate, undefined)
         const directory = yield* eventually(
@@ -415,7 +586,7 @@ describe("account-keyed replica atoms", () => {
         expect(result).toMatchObject([
           { id: "fox", name: "Projected from local journal" },
         ])
-        expect(yield* entryCount(replica)).toBeGreaterThan(0)
+        expect(yield* entryCount(registry, replica)).toBeGreaterThan(0)
         expect(platform.persistentWrites).toBeGreaterThan(0)
 
         unmountCharacter()
@@ -484,7 +655,7 @@ describe("account-keyed replica atoms", () => {
     return Effect.gen(function* () {
       const platform = localPlatform()
       yield* platform.seedCharacter("alice", "fox")
-      platform.sessionValues.set("eventlog-offline:journal:alice:fox", "1")
+      platform.sessionValues.set(aliceFoxOfflineKey, "1")
       seedDirectoryCache(platform, "alice")
       const atoms = makeReplicaAtoms(() => platform)
       const registry = AtomRegistry.make({
@@ -516,9 +687,7 @@ describe("account-keyed replica atoms", () => {
           }),
         )
         yield* replica.patch({ name: "Local pending edit" })
-        expect(
-          yield* SubscriptionRef.get(replica.scalarCommits),
-        ).toBeGreaterThan(0)
+        expect(yield* replica.scalarCommits).toBeGreaterThan(0)
         yield* eventually(
           check(() => {
             expect(channels.length).toBeGreaterThan(0)
@@ -553,19 +722,11 @@ describe("account-keyed replica atoms", () => {
           ),
         )
 
-        const remoteIdKey = CharacterReplica.remoteIdKey(
-          CharacterReplica.journalDatabase({
-            userId: "alice",
-            characterId: "fox",
-          }),
-        )
+        const remoteIdKey = aliceFoxAddress.remoteIdKey
         platform.persistentValues.set(remoteIdKey, Base64.encode(testRemoteId))
         online = true
+        yield* replica.connect
         yield* platform.acknowledgeCharacter("alice", "fox")
-        yield* SubscriptionRef.update(replica.sync, (state) => ({
-          ...state,
-          pending: 0,
-        }))
         yield* eventually(
           check(() => expect(fetchStub).toHaveBeenCalledTimes(1)),
         )
@@ -615,10 +776,6 @@ describe("account-keyed replica atoms", () => {
 
         yield* replica.patch({ name: "Native write after binding close" })
         yield* platform.acknowledgeCharacter("alice", "fox")
-        yield* SubscriptionRef.update(replica.sync, (state) => ({
-          ...state,
-          pending: 0,
-        }))
         // A bounded negative observation catches stale projection and deferred refresh workers.
         yield* Effect.sleep("350 millis")
         expect(platform.persistentWrites).toBe(writesBeforeClose)
@@ -653,6 +810,13 @@ describe("account-keyed replica atoms", () => {
     expect(html).toBe("<span>Initial</span>")
   })
 
+  it("keeps generic bookmark activation lazy during SSR", () => {
+    const html = renderToStaticMarkup(
+      createElement(RegistryProvider, {}, createElement(BookmarksStateProbe)),
+    )
+    expect(html).toBe("<span>Initial</span>")
+  })
+
   it("encodes atom keys in stable schema field order", () => {
     expect(accountKey({ serverUrl, userId: "alice" })).toBe(
       `{"serverUrl":"${serverUrl}","userId":"alice"}`,
@@ -681,17 +845,13 @@ describe("account-keyed replica atoms", () => {
         expect(platform.persistentValues.has("eventlog-identity:alice")).toBe(
           true,
         )
-        expect(
-          platform.persistentValues.has("eventlog-remote-id:journal:alice:fox"),
-        ).toBe(false)
-        const before = yield* entryCount(replica)
+        expect(platform.persistentValues.has(aliceFoxRemoteIdKey)).toBe(false)
+        const before = yield* entryCount(registry, replica)
         yield* replica.patch({ name: "Durable after disposal" })
-        const written = yield* entryCount(replica)
+        const written = yield* entryCount(registry, replica)
         expect(written).toBeGreaterThan(before)
         yield* replica.disconnect
-        expect(
-          platform.sessionValues.has("eventlog-offline:journal:alice:fox"),
-        ).toBe(true)
+        expect(platform.sessionValues.has(aliceFoxOfflineKey)).toBe(true)
         unmount()
         yield* disposeRegistry(registry)
         yield* waitDestroyed(replica.doc)
@@ -704,15 +864,13 @@ describe("account-keyed replica atoms", () => {
         expect(reopenedReplica.identity.publicKey).toBe(
           replica.identity.publicKey,
         )
-        expect(
-          platform.sessionValues.has("eventlog-offline:journal:alice:fox"),
-        ).toBe(true)
-        expect(yield* SubscriptionRef.get(reopenedReplica.sync)).toMatchObject({
+        expect(platform.sessionValues.has(aliceFoxOfflineKey)).toBe(true)
+        expect(atomValue(reopened, reopenedReplica.sync)).toMatchObject({
           wantsOnline: false,
         })
-        expect(yield* entryCount(reopenedReplica)).toBeGreaterThanOrEqual(
-          written,
-        )
+        expect(
+          yield* entryCount(reopened, reopenedReplica),
+        ).toBeGreaterThanOrEqual(written)
         yield* disposeRegistry(reopened)
       }),
   )
@@ -720,7 +878,7 @@ describe("account-keyed replica atoms", () => {
   it.live("access revocation preserves a user's manual offline choice", () =>
     Effect.gen(function* () {
       const platform = localPlatform()
-      const key = "eventlog-offline:journal:alice:fox"
+      const key = aliceFoxOfflineKey
       platform.sessionValues.set(key, "1")
       const atoms = makeReplicaAtoms(() => platform)
       const registry = AtomRegistry.make()
@@ -732,7 +890,7 @@ describe("account-keyed replica atoms", () => {
       yield* replica.setAccessAllowed(true)
       expect(platform.sessionValues.get(key)).toBe("1")
       expect(platform.remoteStarts).toBe(0)
-      expect(yield* SubscriptionRef.get(replica.sync)).toMatchObject({
+      expect(atomValue(registry, replica.sync)).toMatchObject({
         wantsOnline: false,
       })
 
@@ -743,12 +901,112 @@ describe("account-keyed replica atoms", () => {
     }),
   )
 
+  it.live("character journals are isolated by account", () =>
+    Effect.gen(function* () {
+      const platform = localPlatform()
+      yield* platform.seedCharacter("alice", "fox")
+      yield* platform.seedCharacter("bob", "fox")
+      const atoms = makeReplicaAtoms(() => platform)
+      const registry = AtomRegistry.make()
+      const aliceAtom = atoms.characterReplica(
+        replicaKey({ serverUrl, userId: "alice", characterId: "fox" }),
+      )
+      const bobAtom = atoms.characterReplica(
+        replicaKey({ serverUrl, userId: "bob", characterId: "fox" }),
+      )
+      const unmountAlice = registry.mount(aliceAtom)
+      const unmountBob = registry.mount(bobAtom)
+
+      try {
+        const [aliceReplica, bobReplica] = yield* Effect.all([
+          waitReplica(registry, aliceAtom),
+          waitReplica(registry, bobAtom),
+        ])
+        yield* aliceReplica.patch({ name: "Alice private edit" })
+
+        const aliceCharacter = atomValue(registry, aliceReplica.character)
+        const bobCharacter = atomValue(registry, bobReplica.character)
+        expect(Option.isSome(aliceCharacter) && aliceCharacter.value.name).toBe(
+          "Alice private edit",
+        )
+        expect(Option.isSome(bobCharacter) && bobCharacter.value.name).toBe(
+          "Cached name",
+        )
+      } finally {
+        unmountAlice()
+        unmountBob()
+        yield* disposeRegistry(registry)
+      }
+    }),
+  )
+
+  it.live(
+    "hydrates an empty replica from a durable pending directory overlay without replaying it twice",
+    () =>
+      Effect.gen(function* () {
+        const platform = localPlatform()
+        seedDirectoryCache(platform, "bob", [
+          {
+            id: "fox",
+            row: {
+              id: "fox",
+              name: "Pending offline value",
+              species: "fox",
+              status: "active",
+              isArchived: false,
+            },
+            pending: true,
+            awaitingCanonicalRevision: null,
+          },
+        ])
+        const atoms = makeReplicaAtoms(() => platform)
+        const registry = AtomRegistry.make()
+        const account = { serverUrl, userId: "bob" }
+        const characterAtom = atoms.characterReplica(
+          replicaKey({ ...account, characterId: "fox" }),
+        )
+        const unmount = registry.mount(characterAtom)
+
+        try {
+          const replica = yield* waitReplica(registry, characterAtom)
+          yield* eventually(
+            check(() =>
+              expect(registry.get(characterAtom)).toMatchObject({
+                _tag: "Success",
+              }),
+            ),
+          )
+          const character = yield* eventually(
+            Effect.gen(function* () {
+              const value = atomValue(registry, replica.character)
+              if (Option.isNone(value)) {
+                return yield* Effect.fail(
+                  new Error("pending directory overlay was not hydrated"),
+                )
+              }
+              return value.value
+            }),
+          )
+          expect(character.name).toBe("Pending offline value")
+          expect(yield* entryCount(registry, replica)).toBe(0)
+          const durableCache = platform.persistentValues.get(
+            directoryCacheKey("bob"),
+          )
+          expect(durableCache).toContain("Pending offline value")
+          expect(durableCache).toContain('"pending":true')
+        } finally {
+          unmount()
+          yield* disposeRegistry(registry)
+        }
+      }),
+  )
+
   it.live(
     "authority updates gate the same character activation without changing offline intent",
     () =>
       Effect.gen(function* () {
         const platform = localPlatform()
-        const offlineKey = "eventlog-offline:journal:alice:fox"
+        const offlineKey = aliceFoxOfflineKey
         platform.sessionValues.set(offlineKey, "1")
         const atoms = makeReplicaAtoms(() => platform)
         const registry = AtomRegistry.make()
@@ -842,10 +1100,8 @@ describe("account-keyed replica atoms", () => {
 
         yield* replica.setAccessAllowed(false)
         yield* eventually(check(() => expect(platform.remoteStops).toBe(1)))
-        expect(
-          platform.sessionValues.has("eventlog-offline:journal:alice:fox"),
-        ).toBe(false)
-        expect(yield* SubscriptionRef.get(replica.sync)).toMatchObject({
+        expect(platform.sessionValues.has(aliceFoxOfflineKey)).toBe(false)
+        expect(atomValue(registry, replica.sync)).toMatchObject({
           wantsOnline: true,
           connection: "disconnected",
         })
@@ -861,7 +1117,7 @@ describe("account-keyed replica atoms", () => {
     () =>
       Effect.gen(function* () {
         const platform = localPlatform()
-        const key = "eventlog-offline:journal:alice:fox"
+        const key = aliceFoxOfflineKey
         platform.sessionValues.set(key, "1")
         const atoms = makeReplicaAtoms(() => platform)
         const registry = AtomRegistry.make()
@@ -874,7 +1130,7 @@ describe("account-keyed replica atoms", () => {
         yield* replica.connect
         expect(platform.sessionValues.has(key)).toBe(false)
         expect(platform.remoteStarts).toBe(0)
-        expect(yield* SubscriptionRef.get(replica.sync)).toMatchObject({
+        expect(atomValue(registry, replica.sync)).toMatchObject({
           wantsOnline: true,
         })
 
@@ -902,22 +1158,96 @@ describe("account-keyed replica atoms", () => {
 
       const alice = yield* waitReplica(aliceRegistry, aliceAtom)
       yield* alice.patch({ name: "Alice only" })
-      expect(yield* entryCount(alice)).toBeGreaterThan(0)
+      expect(yield* entryCount(aliceRegistry, alice)).toBeGreaterThan(0)
 
       const bob = yield* waitReplica(bobRegistry, bobAtom)
       expect(bob).not.toBe(alice)
       expect(bob.config.userId).toBe("bob")
-      expect(yield* entryCount(bob)).toBe(0)
+      expect(yield* entryCount(bobRegistry, bob)).toBe(0)
 
       // The old account's replica cannot become the new account's value or
       // receive the new account's edits.
       yield* alice.patch({ name: "Still Alice" })
-      expect(yield* entryCount(alice)).toBeGreaterThan(1)
-      expect(yield* entryCount(bob)).toBe(0)
+      expect(yield* entryCount(aliceRegistry, alice)).toBeGreaterThan(1)
+      expect(yield* entryCount(bobRegistry, bob)).toBe(0)
 
       yield* disposeRegistry(aliceRegistry)
       yield* disposeRegistry(bobRegistry)
     }),
+  )
+
+  it.live("hydrates an empty replica from the trusted directory snapshot", () =>
+    Effect.gen(function* () {
+      const platform = localPlatform()
+      seedDirectoryCache(platform, "bob")
+      const atoms = makeReplicaAtoms(() => platform)
+      const registry = AtomRegistry.make()
+      const atom = atoms.characterReplica(
+        replicaKey({ serverUrl, userId: "bob", characterId: "fox" }),
+      )
+      const unmount = registry.mount(atom)
+
+      try {
+        const replica = yield* waitReplica(registry, atom)
+        const character = yield* eventually(
+          Effect.gen(function* () {
+            const value = atomValue(registry, replica.character)
+            if (Option.isNone(value)) {
+              return yield* Effect.fail(
+                new Error("trusted directory snapshot was not hydrated"),
+              )
+            }
+            return value.value
+          }),
+        )
+        expect(character.name).toBe("Cached name")
+        expect(yield* entryCount(registry, replica)).toBe(0)
+      } finally {
+        unmount()
+        yield* disposeRegistry(registry)
+      }
+    }),
+  )
+
+  it.live(
+    "does not resurrect a journaled character removal from stale directory cache",
+    () =>
+      Effect.gen(function* () {
+        const platform = localPlatform()
+        yield* platform.removeCharacter("bob", "fox")
+        seedDirectoryCache(platform, "bob", [
+          {
+            id: "fox",
+            row: null,
+            pending: false,
+            awaitingCanonicalRevision: null,
+          },
+        ])
+        const atoms = makeReplicaAtoms(() => platform)
+        const registry = AtomRegistry.make()
+        const atom = atoms.characterReplica(
+          replicaKey({ serverUrl, userId: "bob", characterId: "fox" }),
+        )
+        const unmount = registry.mount(atom)
+
+        try {
+          const replica = yield* waitReplica(registry, atom)
+          yield* eventually(
+            Effect.gen(function* () {
+              const character = atomValue(registry, replica.character)
+              if (Option.isSome(character)) {
+                return yield* Effect.fail(
+                  new Error("journaled removal was resurrected from cache"),
+                )
+              }
+            }),
+          )
+          expect(yield* entryCount(registry, replica)).toBe(1)
+        } finally {
+          unmount()
+          yield* disposeRegistry(registry)
+        }
+      }),
   )
 
   it.live(
@@ -953,7 +1283,7 @@ describe("account-keyed replica atoms", () => {
       const replica = yield* waitReplica(registry, atom)
 
       yield* replica.patch({ name: "Local despite expiry" })
-      expect(yield* entryCount(replica)).toBeGreaterThan(0)
+      expect(yield* entryCount(registry, replica)).toBeGreaterThan(0)
       expect(replica.doc.isDestroyed).toBe(false)
       yield* disposeRegistry(registry)
     }),
@@ -985,12 +1315,16 @@ describe("account-keyed replica atoms", () => {
   it.live("preferences identity remains in persistent native storage", () =>
     Effect.gen(function* () {
       const platform = localPlatform()
-      yield* Effect.scoped(PreferencesReplica.make("alice", platform))
+      yield* Effect.scoped(
+        Replica.open(PreferencesReplica.definition, "alice", platform),
+      )
       const key = "preferences-eventlog-identity:alice"
       const storedIdentity = platform.persistentValues.get(key)
       expect(storedIdentity).toBeDefined()
 
-      yield* Effect.scoped(PreferencesReplica.make("alice", platform))
+      yield* Effect.scoped(
+        Replica.open(PreferencesReplica.definition, "alice", platform),
+      )
       expect(platform.persistentValues.get(key)).toBe(storedIdentity)
     }),
   )

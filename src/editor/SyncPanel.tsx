@@ -1,11 +1,15 @@
+import { useAtomValue } from "@effect/atom-react"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
+import * as AsyncResult from "effect/reactivity/AsyncResult"
 import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import { useCallback, useEffect, useState } from "react"
+import { CharacterDescriptor } from "../character/CharacterDescriptor.ts"
+import { resolveReplicaAddress } from "../replication/ReplicaPlatform.ts"
 import { scheduleDiscard } from "../sync/BrowserPlatform.ts"
-import type { Replica, SyncState } from "../sync/CharacterReplica.ts"
-import { useSubscriptionRef } from "../sync/ReplicaRuntime.ts"
+import type { SyncState } from "../sync/CharacterReplica.ts"
+import type { CharacterRuntime as Replica } from "../sync/CharacterRuntime.ts"
 import { request } from "../sync/serverApi.ts"
 
 const STUCK_AFTER_MS = 10_000
@@ -85,7 +89,30 @@ export function SyncStatus({
   replica: Replica
   accessAllowed?: boolean
 }) {
-  const sync = useSubscriptionRef(replica.sync)
+  const syncResult = useAtomValue(replica.sync)
+  const docStatsResult = useAtomValue(replica.docStats)
+  if (
+    !AsyncResult.isSuccess(syncResult) ||
+    !AsyncResult.isSuccess(docStatsResult)
+  ) {
+    return (
+      <p
+        role={
+          AsyncResult.isFailure(syncResult) ||
+          AsyncResult.isFailure(docStatsResult)
+            ? "alert"
+            : "status"
+        }
+      >
+        {AsyncResult.isFailure(syncResult) ||
+        AsyncResult.isFailure(docStatsResult)
+          ? "Sync status unavailable."
+          : "Loading sync status…"}
+      </p>
+    )
+  }
+  const sync = syncResult.value
+  const docStats = docStatsResult.value
   const now = useNow(1000)
   const navigatorOnline = useNavigatorOnline()
   const label = labelOf(sync, now)
@@ -95,6 +122,14 @@ export function SyncStatus({
       <span>navigator.onLine: {String(navigatorOnline)}</span>
       <span>transport: {sync.connection}</span>
       <span data-testid="pending">pending: {sync.pending ?? "?"}</span>
+      {docStats.persistenceError !== undefined ||
+      docStats.pendingDurable > 0 ? (
+        <strong role="alert" data-testid="local-save-status">
+          {docStats.persistenceError
+            ? `NOT LOCALLY SAVED: ${docStats.persistenceError}`
+            : `${docStats.pendingDurable} local update(s) not yet saved`}
+        </strong>
+      ) : null}
       <span data-testid="last-sync">
         last sync: {ago(now, sync.lastSyncAt)}
       </span>
@@ -131,8 +166,30 @@ export function DebugPanel({
   replica: Replica
   serverUrl: string
 }) {
-  const debug = useSubscriptionRef(replica.debug)
-  const docStats = useSubscriptionRef(replica.docStats)
+  const debugResult = useAtomValue(replica.debug)
+  const docStatsResult = useAtomValue(replica.docStats)
+  if (
+    !AsyncResult.isSuccess(debugResult) ||
+    !AsyncResult.isSuccess(docStatsResult)
+  ) {
+    return (
+      <p
+        role={
+          AsyncResult.isFailure(debugResult) ||
+          AsyncResult.isFailure(docStatsResult)
+            ? "alert"
+            : "status"
+        }
+      >
+        {AsyncResult.isFailure(debugResult) ||
+        AsyncResult.isFailure(docStatsResult)
+          ? "Debug state unavailable."
+          : "Loading debug state…"}
+      </p>
+    )
+  }
+  const debug = debugResult.value
+  const docStats = docStatsResult.value
   const [rejections, setRejections] = useState<
     ReadonlyArray<Rejection> | string
   >([])
@@ -185,6 +242,11 @@ export function DebugPanel({
         <dd data-testid="yjs-stats">
           captured {docStats.captured}, durable {docStats.persisted}, in-memory
           only {docStats.pendingDurable}, applied from log {docStats.applied}
+          {docStats.persistenceError
+            ? ` — NOT LOCALLY SAVED: ${docStats.persistenceError}`
+            : docStats.pendingDurable > 0
+              ? " — local save pending"
+              : ""}
         </dd>
       </dl>
       <h4>Recent events</h4>
@@ -217,7 +279,16 @@ export function DebugPanel({
       <button
         data-testid="discard-replica"
         onClick={() => {
-          void Effect.runPromise(scheduleDiscard(replica.config)).then(
+          void Effect.runPromise(
+            scheduleDiscard(
+              resolveReplicaAddress(
+                CharacterDescriptor.resource.journalDatabase(
+                  replica.config.characterId,
+                ),
+                { serverUrl, userId: replica.config.userId },
+              ),
+            ),
+          ).then(
             () => location.reload(),
             (error) =>
               console.error("could not schedule replica discard", error),

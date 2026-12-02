@@ -15,21 +15,35 @@ import {
 } from "effect/eventlog"
 import * as Exit from "effect/Exit"
 import * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
 import * as KeyValueStore from "effect/persistence/KeyValueStore"
 import { RpcTest } from "effect/rpc"
 import * as Schedule from "effect/Schedule"
 import * as Scope from "effect/Scope"
-import * as SubscriptionRef from "effect/SubscriptionRef"
+import * as Semaphore from "effect/Semaphore"
+import * as Stream from "effect/Stream"
 import * as Auth from "../src/auth/Auth.ts"
+import {
+  CharacterRow,
+  OutfitRow,
+  type Character,
+} from "../src/character/Character.ts"
+import type { Outfit } from "../src/character/Outfit.ts"
 import { ApplicationLog } from "../src/EventLog.ts"
+import * as Replica from "../src/replication/Replica.ts"
+import { replicaAddressForDatabase } from "../src/replication/ReplicaPlatform.ts"
+import {
+  ApplicationReplicaImplementationLayer,
+  makeApplicationReplicaServerForDatabase,
+} from "../src/server/ApplicationReplicaServer.ts"
 import * as Database from "../src/server/db/Database.ts"
 import { identities } from "../src/server/db/schema.ts"
 import { runSeed } from "../src/server/seed.ts"
 import { EventLogStorage } from "../src/server/Server.ts"
 import { ServerHandlers } from "../src/server/ServerHandlers.ts"
 import {
-  StoreMappingLayer,
-  SyncAuthorizationLayer,
+  makeStoreMappingLayer,
+  makeSyncAuthorizationLayer,
 } from "../src/server/SyncAuthorization.ts"
 import * as CharacterReplica from "../src/sync/CharacterReplica.ts"
 
@@ -59,11 +73,16 @@ export const prepareDatabase = (filename: string) =>
 export const startServer = (filename: string) =>
   Effect.gen(function* () {
     const scope = yield* Scope.make()
+    const replicaServer = Effect.map(
+      Database.Database,
+      makeApplicationReplicaServerForDatabase,
+    )
     const shared = yield* Layer.buildWithScope(
       Layer.mergeAll(
         EventLogStorage,
-        SyncAuthorizationLayer,
-        StoreMappingLayer,
+        ApplicationReplicaImplementationLayer,
+        makeSyncAuthorizationLayer(replicaServer),
+        makeStoreMappingLayer(replicaServer),
       ).pipe(Layer.provideMerge(Database.layerFile(filename))),
       scope,
     )
@@ -150,7 +169,18 @@ export const makeDevice = (server: { current: TestServer }) =>
     const journal = yield* EventJournal.makeMemory
     const persistent = memoryStorage()
     const session = memoryStorage()
+    const identityLocks = new Map<string, Semaphore.Semaphore>()
     const platform: CharacterReplica.ReplicaPlatform = {
+      resolveAddress: replicaAddressForDatabase,
+      recoveryHints: Stream.empty,
+      withIdentityLock: (account, effect) => {
+        let lock = identityLocks.get(account)
+        if (lock === undefined) {
+          lock = Effect.runSync(Semaphore.make(1))
+          identityLocks.set(account, lock)
+        }
+        return lock.withPermit(effect)
+      },
       journal: () => Layer.succeed(EventJournal.EventJournal, journal),
       remote: (hooks) =>
         Layer.effect(
@@ -178,20 +208,46 @@ export const openReplica = (
 ) =>
   Effect.gen(function* () {
     const scope = yield* Scope.make()
-    const transport =
-      yield* SubscriptionRef.make<CharacterReplica.TransportState>("connected")
-    const replica = yield* CharacterReplica.make(
-      config,
-      platform,
-      transport,
-    ).pipe(Scope.provide(scope))
-    return Object.assign(replica, { close: Scope.close(scope, Exit.void) })
+    const replica = yield* Replica.open<
+      CharacterReplica.ReplicaConfig,
+      typeof CharacterReplica.definition.descriptor.events,
+      | CharacterReplica.CharacterReplicaService
+      | CharacterReplica.CharacterReplicaBootstrap,
+      never,
+      EventLog.EventLog | EventLog.Registry
+    >(CharacterReplica.definition, config, platform).pipe(Scope.provide(scope))
+    const character = Context.get(
+      replica.context,
+      CharacterReplica.CharacterReplicaService,
+    )
+    return {
+      ...replica,
+      character: character.character,
+      characterInitialized: character.characterInitialized,
+      outfit: character.outfit,
+      outfits: character.outfit,
+      doc: character.doc,
+      docStats: character.docStats,
+      docStatsChanges: character.docStatsChanges,
+      entries: replica.journal.entries,
+      patch: (fields: Partial<Character>) =>
+        replica.client(CharacterRow.patch(config.characterId, fields)),
+      setOutfit: (outfit: Outfit) => replica.client(OutfitRow.set(outfit)),
+      patchOutfit: (id: Outfit["id"], fields: Partial<Outfit>) =>
+        replica.client(
+          OutfitRow.patch({ characterId: config.characterId, id }, fields),
+        ),
+      removeOutfit: (id: Outfit["id"]) =>
+        replica.client(
+          OutfitRow.remove({ characterId: config.characterId, id }),
+        ),
+      close: Scope.close(scope, Exit.void),
+    }
   })
 
-export const characterOf = (replica: CharacterReplica.Replica) =>
-  Effect.map(SubscriptionRef.get(replica.character), (o) =>
-    o._tag === "Some" ? o.value : undefined,
-  )
+export const characterOf = (replica: {
+  readonly character: Effect.Effect<Option.Option<Character>>
+}) => Effect.map(replica.character, Option.getOrUndefined)
 
 /** Retries an assertion until it passes (sync is asynchronous by nature). */
 export const eventually = <A, E, R>(

@@ -1,0 +1,123 @@
+import * as Data from "effect/Data"
+import * as Effect from "effect/Effect"
+import { EventJournal } from "effect/eventlog"
+import * as Queue from "effect/Queue"
+import * as Stream from "effect/Stream"
+import { makeJournalHintStream } from "../sync/JournalHints.ts"
+
+/**
+ * Replays durable journal entries into an in-memory projection. Journal hints
+ * are lossy invalidations, so every hint rereads the journal and applies entries
+ * not yet observed by this projection.
+ */
+export const makeAppliedEntries = () => {
+  const entries = new Set<string>()
+  return {
+    has: (entry: EventJournal.Entry) => entries.has(entry.idString),
+    mark: (entry: EventJournal.Entry) =>
+      Effect.sync(() => entries.add(entry.idString)),
+  }
+}
+
+export const makeJournalReplay = <ReplayError>(
+  database: string,
+  journal: EventJournal.EventJournal["Service"],
+  applied: ReturnType<typeof makeAppliedEntries>,
+  replay: (
+    entry: EventJournal.Entry,
+    conflicts: ReadonlyArray<EventJournal.Entry>,
+  ) => Effect.Effect<unknown, ReplayError, never>,
+  serialize: <A, E, R>(
+    effect: Effect.Effect<A, E, R>,
+  ) => Effect.Effect<A, E, R>,
+  additionalHints?: Stream.Stream<void>,
+  onRefresh?: (
+    entries: ReadonlyArray<EventJournal.Entry>,
+  ) => Effect.Effect<void>,
+  refreshFailureLabel = "journal refresh failed",
+) =>
+  Effect.gen(function* () {
+    const hintStream = yield* makeJournalHintStream(database)
+    const wake = yield* Queue.dropping<void>(1)
+    let dirty = false
+    const signal = () => {
+      dirty = true
+      Queue.offerUnsafe(wake, undefined)
+    }
+    const hints =
+      additionalHints === undefined
+        ? hintStream
+        : Stream.merge(hintStream, additionalHints)
+    yield* hints.pipe(
+      Stream.runForEach(() => Effect.sync(signal)),
+      Effect.forkScoped,
+    )
+
+    const read = Effect.map(journal.entries, (entries) =>
+      [...entries].sort((a, b) => EventJournal.EntryIdOrder(a.id, b.id)),
+    )
+    const applyMissing = Effect.gen(function* () {
+      const entries = yield* read
+      const missing = entries.filter((entry) => !applied.has(entry))
+      yield* Effect.forEach(
+        missing,
+        (entry) =>
+          replay(
+            entry,
+            entries.filter(
+              (candidate) =>
+                candidate.event === entry.event &&
+                candidate.primaryKey === entry.primaryKey &&
+                EventJournal.Entry.Order(candidate, entry) > 0,
+            ),
+          ),
+        { discard: true },
+      )
+      if (onRefresh !== undefined) yield* onRefresh(entries)
+    }).pipe(serialize)
+
+    const initialEntries = yield* read
+    yield* Effect.forEach(initialEntries, (entry) => replay(entry, []), {
+      discard: true,
+    })
+    yield* Effect.gen(function* () {
+      while (true) {
+        yield* Queue.take(wake)
+        while (dirty) {
+          dirty = false
+          yield* applyMissing.pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning(refreshFailureLabel, cause),
+            ),
+          )
+        }
+      }
+    }).pipe(Effect.forkScoped)
+    return { initialEntries, signal }
+  })
+
+class PendingInspection extends Data.TaggedError("PendingInspection")<{
+  readonly entries: ReadonlyArray<EventJournal.Entry>
+}> {}
+
+/**
+ * `withRemoteUncommited` advances the upload checkpoint on callback success.
+ * Fail with a private sentinel to inspect without acknowledging; only that
+ * sentinel is recovered, leaving journal/storage failures visible.
+ */
+export const inspectPendingEntries = (
+  journal: EventJournal.EventJournal["Service"],
+  remoteId: EventJournal.RemoteId,
+) =>
+  journal
+    .withRemoteUncommited(remoteId, (entries) =>
+      Effect.fail(new PendingInspection({ entries })),
+    )
+    .pipe(
+      Effect.as([] as ReadonlyArray<EventJournal.Entry>),
+      Effect.catchIf(
+        (error): error is PendingInspection =>
+          error instanceof PendingInspection,
+        (error) => Effect.succeed(error.entries),
+      ),
+    )

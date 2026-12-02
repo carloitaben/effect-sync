@@ -1,0 +1,305 @@
+import * as Context from "effect/Context"
+import * as Data from "effect/Data"
+import * as Effect from "effect/Effect"
+import { EventJournal, EventLog, EventLogEncryption } from "effect/eventlog"
+import * as Layer from "effect/Layer"
+import * as KeyValueStore from "effect/persistence/KeyValueStore"
+import { Reactivity } from "effect/reactivity"
+import * as Schema from "effect/Schema"
+import * as Scope from "effect/Scope"
+import * as Semaphore from "effect/Semaphore"
+import * as SubscriptionRef from "effect/SubscriptionRef"
+import { makeAppliedEntries, makeJournalReplay } from "./JournalReplay.ts"
+import type { ReplicaDefinition } from "./ReplicaDefinition.ts"
+import type { ReplicaPlatform } from "./ReplicaPlatform.ts"
+import * as SyncStatus from "./SyncStatus.ts"
+
+const loadIdentity = (
+  storage: KeyValueStore.KeyValueStore,
+  storageKey: string,
+) =>
+  Effect.gen(function* () {
+    const stored = yield* storage.get(storageKey)
+    if (stored !== undefined) return EventLog.decodeIdentityString(stored)
+    const identity = yield* EventLog.makeIdentity.pipe(
+      Effect.provide(EventLogEncryption.layerSubtle),
+    )
+    yield* storage.set(storageKey, EventLog.encodeIdentityString(identity))
+    return identity
+  })
+
+export class StoredIdentityDecodeError extends Data.TaggedError(
+  "StoredIdentityDecodeError",
+)<{
+  readonly cause: unknown
+}> {}
+
+export class ReplicaJournalError extends Data.TaggedError(
+  "ReplicaJournalError",
+)<{
+  readonly cause: unknown
+}> {}
+
+export class ReplicaReplayError extends Data.TaggedError("ReplicaReplayError")<{
+  readonly cause: unknown
+}> {}
+
+export class ReplicaInfrastructureError extends Data.TaggedError(
+  "ReplicaInfrastructureError",
+)<{
+  readonly operation: "identity" | "metadata" | "sync-start"
+  readonly cause: unknown
+}> {}
+
+export const readExistingIdentity = (
+  storage: KeyValueStore.KeyValueStore,
+  storageKey: string,
+) =>
+  Effect.gen(function* () {
+    const stored = yield* storage.get(storageKey)
+    if (stored === undefined) return undefined
+    return yield* Effect.try({
+      try: () => EventLog.decodeIdentityString(stored),
+      catch: (cause) => new StoredIdentityDecodeError({ cause }),
+    })
+  })
+
+type ReplaySourceValue = "local" | "remote" | "rehydrate"
+
+class ReplaySource extends Context.Reference<ReplaySourceValue>(
+  "Replica/ReplaySource",
+  { defaultValue: () => "remote" },
+) {}
+
+/** Opens one scoped instance and builds its definition-owned service layer. */
+export const open = <
+  Args,
+  Group extends import("effect/eventlog").EventGroup.AnyWithProps,
+  Services,
+  E,
+  R,
+>(
+  definition: ReplicaDefinition<Args, Group, Services, E, R>,
+  args: Args,
+  platform: ReplicaPlatform,
+  options: ReplicaOpenOptions = { _tag: "Default" },
+) =>
+  Effect.gen(function* () {
+    const scope = yield* Scope.Scope
+    const resourceKey = yield* Schema.decodeEffect(
+      definition.descriptor.resource.keySchema,
+    )(definition.resourceKey(args))
+    const logicalDatabase =
+      definition.descriptor.resource.journalDatabase(resourceKey)
+    const address = platform.resolveAddress(logicalDatabase)
+    const database = address.database
+    const storeId = definition.descriptor.resource.make(resourceKey)
+    const userId = definition.userId(args)
+    const storageLayer = yield* Layer.buildWithScope(platform.persistent, scope)
+    const storage = Context.get(storageLayer, KeyValueStore.KeyValueStore)
+    const identity = yield* platform
+      .withIdentityLock(
+        userId,
+        loadIdentity(storage, definition.identityStorageKey(args)),
+      )
+      .pipe(
+        Effect.mapError(
+          (cause) =>
+            new ReplicaInfrastructureError({ operation: "identity", cause }),
+        ),
+      )
+    const remoteId = yield* storage
+      .get(address.remoteIdKey)
+      .pipe(
+        Effect.mapError(
+          (cause) =>
+            new ReplicaInfrastructureError({ operation: "metadata", cause }),
+        ),
+      )
+    const diagnostics = yield* SubscriptionRef.make<SyncStatus.Diagnostics>({
+      identityPublicKey: identity.publicKey,
+      remoteId: remoteId ?? undefined,
+      journalEntries: 0,
+      recentEvents: [],
+      logs: [],
+    })
+    const applied = makeAppliedEntries()
+    const projection = yield* Semaphore.make(1)
+    const handle = <A, E, R>(
+      entry: EventJournal.Entry,
+      effect: Effect.Effect<A, E, R>,
+      event?: { readonly event: string; readonly summary: string },
+    ) =>
+      Effect.flatMap(ReplaySource, (source) =>
+        (source === "rehydrate" ? effect : projection.withPermit(effect)).pipe(
+          Effect.tap(() =>
+            Effect.gen(function* () {
+              yield* applied.mark(entry)
+              if (source !== "rehydrate" && event !== undefined) {
+                yield* SubscriptionRef.update(diagnostics, (value) => ({
+                  ...value,
+                  recentEvents: [
+                    {
+                      at: Date.now(),
+                      source,
+                      event: event.event,
+                      summary: event.summary,
+                    },
+                    ...value.recentEvents,
+                  ].slice(0, 40),
+                }))
+              }
+            }),
+          ),
+        ),
+      )
+    const implementation = definition.layer(args, {
+      handle,
+      identity,
+      database,
+      storeId,
+    })
+    const journalContext = yield* Layer.buildWithScope(
+      // Platform journal failures are converted to a tagged boundary error here.
+      // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context
+      platform.journal(database),
+      scope,
+    ).pipe(Effect.mapError((cause) => new ReplicaJournalError({ cause })))
+    const eventLogLayer: Layer.Layer<
+      | import("effect/eventlog").EventGroup.ToService<Group>
+      | Services
+      | EventLog.EventLog
+      | EventLog.Registry,
+      E,
+      | Exclude<R | EventLog.Registry, EventLog.EventLog | EventLog.Registry>
+      | EventJournal.EventJournal
+      | EventLog.Identity
+    > = Layer.merge(implementation, definition.compaction).pipe(
+      Layer.provideMerge(EventLog.layerEventLog),
+    )
+    const context = yield* Layer.buildWithScope(
+      eventLogLayer.pipe(
+        Layer.provideMerge(
+          Layer.succeed(
+            EventJournal.EventJournal,
+            Context.get(journalContext, EventJournal.EventJournal),
+          ),
+        ),
+        Layer.provide(Layer.succeed(EventLog.Identity, identity)),
+        Layer.provide(Layer.succeed(EventLog.CurrentStoreId, storeId)),
+      ),
+      scope,
+    )
+    const registry = Context.get(context, EventLog.Registry)
+    const journal = Context.get(context, EventJournal.EventJournal)
+    const reactivity = yield* Reactivity.make
+    const replay = EventLog.makeReplayFromRemote({
+      handlers: registry.handlers,
+      storeId,
+      identity,
+      reactivity,
+      reactivityKeys: registry.reactivityKeys,
+      logAnnotations: { service: "Replica", effect: "replay" },
+    })
+    const replayCoordinator = yield* makeJournalReplay(
+      database,
+      journal,
+      applied,
+      (entry, conflicts) =>
+        // EventLog's dynamic replay registry erases handler errors to `unknown`;
+        // keep that at this boundary as a tagged error with the original cause.
+        // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context
+        replay({ entry, conflicts }).pipe(
+          Effect.mapError((cause) => new ReplicaReplayError({ cause })),
+          Effect.provideService(ReplaySource, "rehydrate"),
+        ),
+      (effect) => projection.withPermit(effect),
+      platform.recoveryHints,
+      (entries) =>
+        SubscriptionRef.update(diagnostics, (value) => ({
+          ...value,
+          journalEntries: entries.length,
+        })),
+      "replica journal refresh failed",
+    )
+    yield* SubscriptionRef.update(diagnostics, (value) => ({
+      ...value,
+      journalEntries: replayCoordinator.initialEntries.length,
+      recentEvents: [
+        {
+          at: Date.now(),
+          source: "rehydrate" as const,
+          event: "boot",
+          summary: `rebuilt from ${replayCoordinator.initialEntries.length} journal entries`,
+        },
+        ...value.recentEvents,
+      ].slice(0, 40),
+    }))
+    const client = yield* EventLog.makeClient(
+      EventLog.schema(definition.descriptor.events),
+    ).pipe(Effect.provideContext(context))
+    const status = yield* SyncStatus.make({
+      platform,
+      userId,
+      identity,
+      registry,
+      journal,
+      address,
+      database,
+      diagnostics,
+      ...(options._tag === "AccountTransport"
+        ? { transport: options.transport }
+        : {}),
+      ...(definition.syncPolicy._tag === "Controlled"
+        ? {
+            policy: {
+              ...definition.syncPolicy.policy(args),
+              offlineKey: address.offlineKey,
+            },
+          }
+        : {}),
+    }).pipe(
+      Effect.mapError(
+        (cause) =>
+          new ReplicaInfrastructureError({ operation: "sync-start", cause }),
+      ),
+    )
+    const write = (item: Parameters<typeof client>[0]) =>
+      status.invalidatePending.pipe(
+        Effect.andThen(
+          client(item).pipe(Effect.provideService(ReplaySource, "local")),
+        ),
+        Effect.andThen(status.refreshPending),
+      )
+    return {
+      context,
+      client: write,
+      identity,
+      storeId,
+      journal,
+      registry,
+      sync: status.sync,
+      diagnostics: status.diagnostics,
+      connect: status.connect,
+      disconnect: status.disconnect,
+      setAccessAllowed: status.setAccessAllowed,
+      countPending: status.countPending,
+    }
+  })
+
+export type ReplicaHandle<
+  Args,
+  Group extends import("effect/eventlog").EventGroup.AnyWithProps,
+  Services,
+  E = never,
+  R = never,
+> = Effect.Success<ReturnType<typeof open<Args, Group, Services, E, R>>>
+
+export type ReplicaOpenOptions =
+  | { readonly _tag: "Default" }
+  | {
+      readonly _tag: "AccountTransport"
+      readonly transport: SubscriptionRef.SubscriptionRef<
+        "connected" | "disconnected"
+      >
+    }

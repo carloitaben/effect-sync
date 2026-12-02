@@ -11,6 +11,7 @@ import {
   CharacterEvents,
   CharacterLog,
   CharacterRow,
+  OutfitRow,
   storeIdFor,
 } from "./Character.ts"
 
@@ -38,7 +39,15 @@ export const makeCharacterScalarProjector = Effect.fn(
           remove: () => SubscriptionRef.set(character, Option.none()),
         })(options),
       )
-      .handle("CharacterDocumentUpdated.v1", () => Effect.void),
+      .handle("CharacterDocumentUpdated.v1", () => Effect.void)
+      .handle(
+        OutfitRow.tag,
+        EventRow.handler(OutfitRow, {
+          set: () => Effect.void,
+          patch: () => Effect.void,
+          remove: () => Effect.void,
+        }),
+      ),
   )
   const context = yield* Layer.build(
     EventLog.layer(

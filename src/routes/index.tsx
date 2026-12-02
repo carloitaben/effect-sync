@@ -7,12 +7,12 @@ import * as Fiber from "effect/Fiber"
 import * as AsyncResult from "effect/reactivity/AsyncResult"
 import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
-import * as SubscriptionRef from "effect/SubscriptionRef"
 import { Suspense, use, useEffect, useRef, useState } from "react"
 import { browser } from "react-dom"
 import { AccessManager } from "../auth/AccessManager.tsx"
 import type { PermissionStatus } from "../auth/PermissionStatus.ts"
 import * as AuthState from "../auth/State.ts"
+import { BookmarksPanel } from "../bookmarks/BookmarksPanel.tsx"
 import { DirectoryQuery } from "../directory/Directory.ts"
 import { DirectoryPanel } from "../directory/DirectoryPanel.tsx"
 import { CharacterEditor } from "../editor/CharacterEditor.tsx"
@@ -20,6 +20,7 @@ import { PreferencesSettings } from "../editor/PreferencesSettings.tsx"
 import { DebugPanel, SyncStatus } from "../editor/SyncPanel.tsx"
 import {
   accountKey,
+  replicaAtoms,
   useDirectory,
   useReplica,
   useSubscriptionRef,
@@ -347,16 +348,127 @@ function LoadedDirectory(props: {
         ? { _tag: "Error" as const, message: directory.error._tag }
         : { _tag: "Online" as const }
   return (
-    <DirectoryPanel
+    <LoadedDirectoryBookmarks
+      {...props}
       rows={directory.rows}
       query={query}
-      onQueryChange={(next) => props.navigate(next)}
-      onSelect={props.select}
-      onRefresh={() => Effect.runFork(props.runtime.refresh())}
-      selectedCharacterId={props.selectedCharacterId}
+      status={status}
       pendingIDs={new Set(directory.pendingIds)}
-      viewStatus={status}
+      refresh={() => Effect.runFork(props.runtime.refresh())}
     />
+  )
+}
+
+function LoadedDirectoryBookmarks(props: {
+  account: { serverUrl: string; userId: string }
+  selectedCharacterId: string
+  query: typeof Route.useSearch extends (...args: never[]) => infer A
+    ? A
+    : never
+  navigate: (query: Record<string, unknown>) => void
+  select: (id: string) => void
+  rows: ReadonlyArray<import("../directory/Directory.ts").DirectoryRow>
+  status: import("../directory/DirectoryPanel.tsx").DirectoryViewStatus
+  pendingIDs: ReadonlySet<string>
+  refresh: () => void
+}) {
+  const rows = useAtomValue(replicaAtoms.bookmarks.rows(props.account))
+  const [setResult, set] = useAtom(replicaAtoms.bookmarks.set(props.account))
+  const [removeResult, remove] = useAtom(
+    replicaAtoms.bookmarks.remove(props.account),
+  )
+  if (!AsyncResult.isSuccess(rows)) {
+    return (
+      <>
+        {AsyncResult.isFailure(rows) ? (
+          <p role="alert">
+            Could not open bookmarks: {describeCause(rows.cause)}
+          </p>
+        ) : (
+          <p role="status">Loading bookmarks…</p>
+        )}
+        <DirectoryPanel
+          rows={props.rows}
+          query={props.query}
+          onQueryChange={props.navigate}
+          onSelect={props.select}
+          selectedCharacterId={props.selectedCharacterId}
+          pendingIDs={props.pendingIDs}
+          viewStatus={props.status}
+          onRefresh={props.refresh}
+        />
+      </>
+    )
+  }
+  return (
+    <LoadedDirectoryBookmarksReady
+      {...props}
+      bookmarks={rows.value}
+      setBookmark={set}
+      removeBookmark={remove}
+      setResult={setResult}
+      removeResult={removeResult}
+    />
+  )
+}
+
+function LoadedDirectoryBookmarksReady(props: {
+  account: { serverUrl: string; userId: string }
+  selectedCharacterId: string
+  query: typeof Route.useSearch extends (...args: never[]) => infer A
+    ? A
+    : never
+  navigate: (query: Record<string, unknown>) => void
+  select: (id: string) => void
+  rows: ReadonlyArray<import("../directory/Directory.ts").DirectoryRow>
+  status: import("../directory/DirectoryPanel.tsx").DirectoryViewStatus
+  pendingIDs: ReadonlySet<string>
+  refresh: () => void
+  bookmarks: ReadonlyMap<string, import("../bookmarks/Bookmarks.ts").Bookmark>
+  setBookmark: (bookmark: import("../bookmarks/Bookmarks.ts").Bookmark) => void
+  removeBookmark: (characterId: string) => void
+  setResult: import("effect/reactivity/AsyncResult").AsyncResult<void, unknown>
+  removeResult: import("effect/reactivity/AsyncResult").AsyncResult<
+    void,
+    unknown
+  >
+}) {
+  return (
+    <>
+      {AsyncResult.isFailure(props.setResult) && (
+        <p role="alert">
+          Could not save bookmark: {describeCause(props.setResult.cause)}
+        </p>
+      )}
+      {AsyncResult.isFailure(props.removeResult) && (
+        <p role="alert">
+          Could not remove bookmark: {describeCause(props.removeResult.cause)}
+        </p>
+      )}
+      <DirectoryPanel
+        rows={props.rows}
+        query={props.query}
+        onQueryChange={(next) => props.navigate(next)}
+        onSelect={props.select}
+        onRefresh={props.refresh}
+        selectedCharacterId={props.selectedCharacterId}
+        pendingIDs={props.pendingIDs}
+        viewStatus={props.status}
+        bookmarkedIDs={new Set(props.bookmarks.keys())}
+        onBookmark={(characterId) => {
+          if (props.bookmarks.has(characterId)) {
+            props.removeBookmark(characterId)
+          } else {
+            props.setBookmark({ characterId, createdAt: new Date() })
+          }
+        }}
+      />
+      <BookmarksPanel
+        account={props.account}
+        rows={props.rows}
+        onSelect={props.select}
+      />
+    </>
   )
 }
 
@@ -462,7 +574,7 @@ function Replica(props: {
             if (pending === undefined || pending === 0) return
             yield* result.replica.connect
             yield* Stream.runHead(
-              SubscriptionRef.changes(result.replica.sync).pipe(
+              result.replica.syncChanges.pipe(
                 Stream.filter((sync) => sync.pending === 0),
               ),
             ).pipe(Effect.timeout("2 seconds"))
@@ -506,6 +618,7 @@ function Replica(props: {
         <CharacterEditor
           replica={result.replica}
           permission={effectivePermission}
+          account={{ serverUrl, userId }}
         />
         {props.ownerAccess &&
           effectivePermission._tag === "Member" &&

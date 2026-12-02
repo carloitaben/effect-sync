@@ -8,7 +8,9 @@ import * as Semaphore from "effect/Semaphore"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import type { PermissionStatus } from "../auth/PermissionStatus.ts"
-import type { Replica, ReplicaPlatform } from "../sync/CharacterReplica.ts"
+import type { ReplicaPlatform } from "../replication/ReplicaPlatform.ts"
+import type { SyncState } from "../sync/CharacterReplica.ts"
+import type { CharacterRuntime } from "../sync/CharacterRuntime.ts"
 import type { AccountKey } from "../sync/ReplicaRuntime.ts"
 import * as DirectoryClient from "./Client.ts"
 import * as LocalProjection from "./LocalProjection.ts"
@@ -189,7 +191,7 @@ export type ResolvedEditorAccess = {
 
 /** Owns binding workers in the character-replica atom's acquisition scope. */
 export const observeActiveCharacter = (options: {
-  readonly replica: Replica
+  readonly replica: CharacterRuntime
   readonly characterId: string
   readonly directories: Stream.Stream<
     AsyncResult.AsyncResult<DirectoryRuntime, unknown>
@@ -280,7 +282,12 @@ type ActiveCharacterBindingDirectory = Pick<
   DirectoryRuntime,
   "reader" | "service" | "reportFailure" | "publishProjection" | "refresh"
 >
-type ActiveCharacterBindingReplica = Pick<Replica, "scalarCommits" | "sync">
+type ActiveCharacterBindingReplica = Pick<
+  CharacterRuntime,
+  "scalarCommits" | "scalarCommitChanges"
+> & {
+  readonly syncChanges: Stream.Stream<SyncState>
+}
 
 export const bindActiveCharacter = (
   directory: ActiveCharacterBindingDirectory,
@@ -299,7 +306,7 @@ export const bindActiveCharacter = (
     const reconcile = () =>
       reconcileLock.withPermits(1)(
         Effect.gen(function* () {
-          const commits = yield* SubscriptionRef.get(replica.scalarCommits)
+          const commits = yield* replica.scalarCommits
           const projection = yield* directory.reader
             .read(characterId)
             .pipe(Effect.tapError(directory.reportFailure))
@@ -350,12 +357,8 @@ export const bindActiveCharacter = (
         // Subscribe before the initial read so commits during initialization wake
         // a subsequent reconciliation instead of being lost.
         const changes = Stream.merge(
-          SubscriptionRef.changes(replica.scalarCommits).pipe(
-            Stream.map(() => undefined),
-          ),
-          SubscriptionRef.changes(replica.sync).pipe(
-            Stream.map(() => undefined),
-          ),
+          replica.scalarCommitChanges.pipe(Stream.map(() => undefined)),
+          replica.syncChanges.pipe(Stream.map(() => undefined)),
         )
         yield* Effect.forkScoped(Stream.runForEach(changes, reconcile))
         yield* Effect.forkScoped(

@@ -1,9 +1,24 @@
 import type { BrowserContext, Page } from "@playwright/test"
+import * as SchemaBinary from "effect/encoding/SchemaBinary"
+import * as Schema from "effect/Schema"
 import {
   type UserPreferenceSetting,
+  UserPreferenceAssignment,
   preferencesJournalDatabaseFor,
 } from "../src/preferences/Preferences.ts"
+import { accountJournalDatabase } from "../src/sync/ReplicaRuntime.ts"
 import { expect, openInContext, test, type SyncServer } from "./fixtures.ts"
+
+declare global {
+  interface Window {
+    __armJournalHintDrop: () => void
+    __droppedJournalHint: boolean
+    __holdJournalRecovery: boolean
+    __journalRecoveryListeners: Record<string, number>
+    __journalRecoveryEvents: Record<string, number>
+    __journalRecoveryCallbacks: Record<string, number>
+  }
+}
 
 const openPreferences = async (
   context: BrowserContext,
@@ -31,24 +46,52 @@ const setPreference = async (
   )
 }
 
-const journalEntryCount = (page: Page, database: string) =>
+const journalEntries = (page: Page, database: string) =>
   page.evaluate(async (name) => {
     const db = await new Promise<IDBDatabase>((resolve, reject) => {
       const request = indexedDB.open(name)
       request.onsuccess = () => resolve(request.result)
       request.onerror = () => reject(request.error)
     })
-    const count = await new Promise<number>((resolve, reject) => {
+    const entries = await new Promise<
+      Array<{ event: string; primaryKey: string; payload: Array<number> }>
+    >((resolve, reject) => {
       const request = db
         .transaction("entries", "readonly")
         .objectStore("entries")
-        .count()
-      request.onsuccess = () => resolve(request.result)
+        .getAll()
+      request.onsuccess = () =>
+        resolve(
+          request.result.map(
+            (entry: {
+              event: string
+              primaryKey: string
+              payload: Uint8Array
+            }) => ({
+              event: entry.event,
+              primaryKey: entry.primaryKey,
+              payload: Array.from(entry.payload),
+            }),
+          ),
+        )
       request.onerror = () => reject(request.error)
     })
     db.close()
-    return count
+    return entries
   }, database)
+
+const journalEntryCount = async (page: Page, database: string) =>
+  (await journalEntries(page, database)).length
+
+const decodePreferencePayload = Schema.decodeUnknownSync(
+  SchemaBinary.toCodec(UserPreferenceAssignment.payload),
+)
+
+const preferenceJournalFor = (server: SyncServer, userId: string) =>
+  accountJournalDatabase(
+    { serverUrl: server.url, userId },
+    preferencesJournalDatabaseFor(userId),
+  )
 
 type EventLogSocketStats = {
   readonly created: number
@@ -114,8 +157,8 @@ test("defaults, local persistence, shared offline tabs, and account isolation", 
     const second = await openPreferences(device, server)
     const peer = await openPreferences(peerDevice, server)
     const bob = await openPreferences(bobDevice, server, "bob")
-    const aliceJournal = preferencesJournalDatabaseFor("alice")
-    const bobJournal = preferencesJournalDatabaseFor("bob")
+    const aliceJournal = preferenceJournalFor(server, "alice")
+    const bobJournal = preferenceJournalFor(server, "bob")
 
     await expect(preference(first, "showMatureContent")).not.toBeChecked()
     await expect(preference(first, "blurSensitiveImages")).toBeChecked()
@@ -166,6 +209,191 @@ test("defaults, local persistence, shared offline tabs, and account isolation", 
     await peerDevice.close()
     await bobDevice.close()
   }
+})
+
+test("preferences recover from IndexedDB on focus after a cross-tab journal hint is lost", async ({
+  browser,
+  server,
+}) => {
+  const context = await browser.newContext()
+  await context.addInitScript(
+    (preferenceHintChannel) => {
+      const NativeBroadcastChannel = window.BroadcastChannel
+      let armed = false
+      let dropped = false
+      window.BroadcastChannel = class extends NativeBroadcastChannel {
+        postMessage(message: unknown) {
+          if (armed && this.name === preferenceHintChannel) {
+            armed = false
+            dropped = true
+            return
+          }
+          super.postMessage(message)
+        }
+      }
+      Object.defineProperty(window, "__droppedJournalHint", {
+        get: () => dropped,
+      })
+      window.__armJournalHintDrop = () => {
+        armed = true
+      }
+
+      // Keep recovery callbacks from running on this peer until the test
+      // explicitly dispatches a focus event. The journal write still commits.
+      const recoveryEvents = new Set(["focus", "pageshow", "visibilitychange"])
+      const recoveryListeners: Record<string, number> = {}
+      const observedEvents: Record<string, number> = {}
+      const invokedCallbacks: Record<string, number> = {}
+      window.__journalRecoveryListeners = recoveryListeners
+      window.__journalRecoveryEvents = observedEvents
+      window.__journalRecoveryCallbacks = invokedCallbacks
+      const add = EventTarget.prototype.addEventListener
+      EventTarget.prototype.addEventListener = function (
+        type,
+        listener,
+        options,
+      ) {
+        if (
+          (this === window || this === document) &&
+          recoveryEvents.has(type) &&
+          listener !== null
+        ) {
+          recoveryListeners[type] = (recoveryListeners[type] ?? 0) + 1
+          const wrapped: EventListener = (event) => {
+            observedEvents[type] = (observedEvents[type] ?? 0) + 1
+            if (window.__holdJournalRecovery) {
+              return
+            }
+            invokedCallbacks[type] = (invokedCallbacks[type] ?? 0) + 1
+            if (typeof listener === "function") listener.call(this, event)
+            else listener.handleEvent(event)
+          }
+          return add.call(this, type, wrapped, options)
+        }
+        return add.call(this, type, listener, options)
+      }
+      window.__holdJournalRecovery = true
+    },
+    `effect-eventlog-hints:${preferenceJournalFor(server, "alice")}`,
+  )
+
+  const first = await openPreferences(context, server)
+  const second = await openPreferences(context, server)
+  const setting = preference(first, "showMatureContent")
+  await expect(preference(second, "showMatureContent")).not.toBeChecked()
+  for (const event of ["focus", "pageshow", "visibilitychange"]) {
+    await expect
+      .poll(() =>
+        second.evaluate(
+          (type) => window.__journalRecoveryListeners[type] ?? 0,
+          event,
+        ),
+      )
+      .toBeGreaterThan(0)
+  }
+  await second.bringToFront()
+
+  await withServerStopped(server, async () => {
+    await first.evaluate(() => {
+      window.__armJournalHintDrop()
+    })
+
+    await setting.evaluate((element: HTMLInputElement) => element.click())
+    await expect(setting).toBeChecked()
+    await expect(first.getByTestId("preferences-save-status")).toContainText(
+      "Saved on this device",
+    )
+    await expect
+      .poll(() => first.evaluate(() => window.__droppedJournalHint))
+      .toBe(true)
+    await expect
+      .poll(() =>
+        journalEntryCount(first, preferenceJournalFor(server, "alice")),
+      )
+      .toBe(1)
+    const [committedEntry] = await journalEntries(
+      first,
+      preferenceJournalFor(server, "alice"),
+    )
+    expect(committedEntry).toBeDefined()
+    if (committedEntry === undefined) {
+      throw new Error("expected a committed preference journal entry")
+    }
+    const intendedAssignment = UserPreferenceAssignment.set({
+      setting: "showMatureContent",
+      value: true,
+    })
+    expect(committedEntry.event).toBe(UserPreferenceAssignment.tag)
+    expect(committedEntry.primaryKey).toBe(
+      UserPreferenceAssignment.primaryKey(intendedAssignment.payload),
+    )
+    expect(
+      decodePreferencePayload(new Uint8Array(committedEntry.payload)),
+    ).toEqual(intendedAssignment.payload)
+    // The peer has not received a hint and remains stale while its recovery
+    // callbacks are held.
+    await expect(preference(second, "showMatureContent")).not.toBeChecked()
+    const callbacksBeforeSuppression = await second.evaluate(() => ({
+      events: { ...window.__journalRecoveryEvents },
+      callbacks: { ...window.__journalRecoveryCallbacks },
+    }))
+    await second.evaluate(() => {
+      window.dispatchEvent(new Event("focus"))
+    })
+    await expect
+      .poll(() =>
+        second.evaluate(
+          (before) =>
+            (window.__journalRecoveryEvents.focus ?? 0) >
+            (before.events.focus ?? 0),
+          callbacksBeforeSuppression,
+        ),
+      )
+      .toBe(true)
+    await expect
+      .poll(() =>
+        second.evaluate(
+          (before) =>
+            (window.__journalRecoveryCallbacks.focus ?? 0) ===
+            (before.callbacks.focus ?? 0),
+          callbacksBeforeSuppression,
+        ),
+      )
+      .toBe(true)
+    await expect(preference(second, "showMatureContent")).not.toBeChecked()
+    const callbacksBeforeFocus = await second.evaluate(() => ({
+      events: { ...window.__journalRecoveryEvents },
+      callbacks: { ...window.__journalRecoveryCallbacks },
+    }))
+    await second.evaluate(() => {
+      window.__holdJournalRecovery = false
+      // Dispatch a synthetic focus DOM event in this browser page. This reaches
+      // the real BrowserPlatform listener, without claiming OS-level focus.
+      window.dispatchEvent(new Event("focus"))
+    })
+    await expect
+      .poll(() =>
+        second.evaluate(
+          (before) =>
+            (window.__journalRecoveryEvents.focus ?? 0) >
+            (before.events.focus ?? 0),
+          callbacksBeforeFocus,
+        ),
+      )
+      .toBe(true)
+    await expect
+      .poll(() =>
+        second.evaluate(
+          (before) =>
+            (window.__journalRecoveryCallbacks.focus ?? 0) >
+            (before.callbacks.focus ?? 0),
+          callbacksBeforeFocus,
+        ),
+      )
+      .toBe(true)
+    await expect(preference(second, "showMatureContent")).toBeChecked()
+    await expect(setting).toBeChecked()
+  })
 })
 
 test("character and preferences remotes share one account WebSocket", async ({

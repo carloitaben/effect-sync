@@ -1,7 +1,6 @@
 import { describe, expect, it } from "@effect/vitest"
 import * as Effect from "effect/Effect"
 import type { EventLog } from "effect/eventlog"
-import * as SubscriptionRef from "effect/SubscriptionRef"
 import { characterOf, check, eventually, startServer } from "./harness.ts"
 import { bio, setup } from "./setup.ts"
 
@@ -21,7 +20,7 @@ describe("resilience", () => {
       alice.doc.getText("bio").insert(0, "Persisted ")
       // The Y.Doc changed in memory at once; wait until the bridge made it durable.
       yield* eventually(
-        Effect.flatMap(SubscriptionRef.get(alice.docStats), (s) =>
+        Effect.flatMap(alice.docStats, (s) =>
           check(() => expect(s.pendingDurable).toBe(0)),
         ),
       )

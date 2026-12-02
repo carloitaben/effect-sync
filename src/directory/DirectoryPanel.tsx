@@ -22,6 +22,8 @@ export type DirectoryPanelProps = {
   selectedCharacterId: string | null
   pendingIDs: ReadonlySet<string>
   viewStatus: DirectoryViewStatus
+  bookmarkedIDs?: ReadonlySet<string>
+  onBookmark?: (characterId: string) => void
 }
 
 export function DirectoryPanel({
@@ -33,6 +35,8 @@ export function DirectoryPanel({
   selectedCharacterId,
   pendingIDs,
   viewStatus,
+  bookmarkedIDs = new Set(),
+  onBookmark,
 }: DirectoryPanelProps) {
   const normalized = normalizeDirectoryQuery(query)
   const visibleRows = filterAndSortDirectory(rows, query)
@@ -160,6 +164,7 @@ export function DirectoryPanel({
           <thead>
             <tr>
               <th scope="col">Name</th>
+              <th scope="col">Saved</th>
               <th scope="col">Species</th>
               <th scope="col">Status</th>
               <th scope="col">Access</th>
@@ -191,6 +196,22 @@ export function DirectoryPanel({
                     <span className="directory-panel__archived">Archived</span>
                   )}
                 </th>
+                <td>
+                  {onBookmark && (
+                    <button
+                      type="button"
+                      aria-label={
+                        bookmarkedIDs.has(row.id)
+                          ? `Remove bookmark for ${row.name}`
+                          : `Bookmark ${row.name}`
+                      }
+                      aria-pressed={bookmarkedIDs.has(row.id)}
+                      onClick={() => onBookmark(row.id)}
+                    >
+                      {bookmarkedIDs.has(row.id) ? "★" : "☆"}
+                    </button>
+                  )}
+                </td>
                 <td>{row.species}</td>
                 <td>{row.status}</td>
                 <td>{row.role}</td>
@@ -205,7 +226,7 @@ export function DirectoryPanel({
             ))}
             {visibleRows.length === 0 && (
               <tr>
-                <td colSpan={5}>No characters match these filters.</td>
+                <td colSpan={6}>No characters match these filters.</td>
               </tr>
             )}
           </tbody>

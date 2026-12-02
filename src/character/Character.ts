@@ -4,13 +4,15 @@ import {
   EventLogMessage,
   EventRow,
 } from "effect/eventlog"
+import * as Layer from "effect/Layer"
 import * as Schema from "effect/Schema"
+import { Outfit } from "./Outfit.ts"
 
 export const CharacterStatus = Schema.Literals(["draft", "active", "retired"])
 export type CharacterStatus = typeof CharacterStatus.Type
 
 export const Character = Schema.Struct({
-  id: Schema.String,
+  id: Schema.NonEmptyString,
   name: Schema.String,
   species: Schema.String,
   status: CharacterStatus,
@@ -22,6 +24,15 @@ export class CharacterPersistenceError extends Schema.TaggedError<
   CharacterPersistenceError,
   { readonly brand: unique symbol }
 >()("CharacterPersistenceError", { message: Schema.String }) {}
+
+export const OutfitRow = EventRow.make("OutfitRow.v1", {
+  key: {
+    fields: ["characterId", "id"],
+    derive: ({ characterId, id }) => JSON.stringify([characterId, id]),
+  },
+  schema: Outfit,
+  error: CharacterPersistenceError,
+})
 
 /**
  * Scalar fields, replicated with EventRow's per-field last-writer-wins.
@@ -39,11 +50,14 @@ export const CharacterDocumentUpdated = Schema.Struct({
   update: Schema.Uint8Array,
 })
 
-export const CharacterEvents = EventGroup.empty.add(CharacterRow).add({
-  tag: "CharacterDocumentUpdated.v1",
-  primaryKey: (payload) => payload.characterId,
-  payload: CharacterDocumentUpdated,
-})
+export const CharacterEvents = EventGroup.empty
+  .add(CharacterRow)
+  .add(OutfitRow)
+  .add({
+    tag: "CharacterDocumentUpdated.v1",
+    primaryKey: (payload) => payload.characterId,
+    payload: CharacterDocumentUpdated,
+  })
 
 export const CharacterLog = EventLog.schema(CharacterEvents)
 
@@ -56,7 +70,7 @@ export const CharacterLog = EventLog.schema(CharacterEvents)
 export const CharacterCompaction = EventRow.compaction(
   CharacterEvents,
   CharacterRow,
-)
+).pipe(Layer.merge(EventRow.compaction(CharacterEvents, OutfitRow)))
 
 /** One sync store per character. */
 const CharacterStoreId = Schema.TemplateLiteralParser([

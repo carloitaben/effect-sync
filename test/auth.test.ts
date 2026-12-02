@@ -12,6 +12,7 @@ import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as Auth from "../src/auth/Auth.ts"
 import { demoAccounts } from "../src/auth/demoAccounts.ts"
+import { ApplicationReplicaImplementationLayer } from "../src/server/ApplicationReplicaServer.ts"
 import * as Database from "../src/server/db/Database.ts"
 import {
   characterAccess,
@@ -49,11 +50,14 @@ const startHttpServer = Effect.gen(function* () {
   const baseURL = `http://localhost:${port}`
   const scope = yield* Scope.make()
   const context = yield* Layer.buildWithScope(
-    Server.layer({
-      filename,
-      port,
-      auth: { ...testAuthConfig, baseURL },
-    }),
+    Server.layer(
+      {
+        filename,
+        port,
+        auth: { ...testAuthConfig, baseURL },
+      },
+      ApplicationReplicaImplementationLayer,
+    ),
     scope,
   )
   return {

@@ -10,11 +10,12 @@ import * as Scope from "effect/Scope"
 import type { Character } from "../character/Character.ts"
 import { CharacterRow } from "../character/Character.ts"
 import { makeCharacterScalarProjector } from "../character/ScalarProjection.ts"
+import { inspectPendingEntries } from "../replication/JournalReplay.ts"
+import { resolveReplicaAddress } from "../replication/ReplicaPlatform.ts"
 import * as BrowserPlatform from "../sync/BrowserPlatform.ts"
 import {
   journalDatabase,
   readExistingIdentity,
-  remoteIdKey,
 } from "../sync/CharacterReplica.ts"
 
 export type LocalProjection =
@@ -37,10 +38,6 @@ export class LocalProjectionError extends Data.TaggedError(
 )<{
   readonly operation: "remote-id" | "journal" | "projection"
   readonly cause: unknown
-}> {}
-
-class PendingScalarProbe extends Data.TaggedError("PendingScalarProbe")<{
-  readonly pendingScalar: boolean
 }> {}
 
 const RemoteIdFromBase64 = Schema.Uint8ArrayFromBase64.pipe(
@@ -74,10 +71,12 @@ export const makeLocalProjectionReader = (
 
       return yield* Effect.scoped(
         Effect.gen(function* () {
-          const database = journalDatabase({
+          const logicalDatabase = journalDatabase({
             userId: options.userId,
             characterId,
           })
+          const address = resolveReplicaAddress(logicalDatabase, options)
+          const database = address.database
           const journalContext = yield* Layer.buildWithScope(
             platform.journal(database),
             yield* Scope.Scope,
@@ -94,7 +93,7 @@ export const makeLocalProjectionReader = (
                 new LocalProjectionError({ operation: "journal", cause }),
             ),
           )
-          const storedRemoteId = yield* storage.get(remoteIdKey(database))
+          const storedRemoteId = yield* storage.get(address.remoteIdKey)
           let pendingScalar: boolean
           if (storedRemoteId === undefined) {
             pendingScalar = hasScalarEntry(entries)
@@ -107,24 +106,16 @@ export const makeLocalProjectionReader = (
                   new LocalProjectionError({ operation: "remote-id", cause }),
               ),
             )
-            const uncommitted = yield* journal
-              .withRemoteUncommited(remoteId, (uncommittedEntries) =>
-                Effect.fail(
-                  new PendingScalarProbe({
-                    pendingScalar: hasScalarEntry(uncommittedEntries),
-                  }),
-                ),
-              )
-              .pipe(
-                Effect.catchTag("PendingScalarProbe", (probe) =>
-                  Effect.succeed(Option.some(probe.pendingScalar)),
-                ),
-                Effect.mapError(
-                  (cause) =>
-                    new LocalProjectionError({ operation: "journal", cause }),
-                ),
-              )
-            pendingScalar = Option.getOrElse(uncommitted, () => false)
+            const uncommitted = yield* inspectPendingEntries(
+              journal,
+              remoteId,
+            ).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new LocalProjectionError({ operation: "journal", cause }),
+              ),
+            )
+            pendingScalar = hasScalarEntry(uncommitted)
           }
 
           const project = yield* makeCharacterScalarProjector(

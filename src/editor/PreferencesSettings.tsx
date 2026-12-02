@@ -1,12 +1,11 @@
+import { useAtom, useAtomValue } from "@effect/atom-react"
 import * as Cause from "effect/Cause"
 import * as AsyncResult from "effect/reactivity/AsyncResult"
-import type { UserPreferenceSetting } from "../preferences/Preferences.ts"
-import type { PreferencesReplica } from "../sync/PreferencesReplica.ts"
-import type { AccountKey } from "../sync/ReplicaRuntime.ts"
-import {
-  useAccountPreferences,
-  useSubscriptionRef,
-} from "../sync/ReplicaRuntime.ts"
+import type {
+  UserPreferenceSetting,
+  userPreferenceDefaults,
+} from "../preferences/Preferences.ts"
+import { replicaAtoms, type AccountKey } from "../sync/ReplicaRuntime.ts"
 
 const labels: ReadonlyArray<{
   readonly setting: UserPreferenceSetting
@@ -16,14 +15,14 @@ const labels: ReadonlyArray<{
   { setting: "blurSensitiveImages", label: "Blur sensitive images" },
   { setting: "showUnlistedCharacters", label: "Show unlisted characters" },
 ]
-
 const describeFailure = (cause: Cause.Cause<unknown>) => {
   const error = Cause.squash(cause)
   return error instanceof Error ? error.message : String(error)
 }
 
 export function PreferencesSettings({ account }: { account: AccountKey }) {
-  const { preferences, saveResult, save } = useAccountPreferences(account)
+  const preferences = useAtomValue(replicaAtoms.preferences(account))
+  const [saveResult, save] = useAtom(replicaAtoms.setPreference(account))
   if (AsyncResult.isFailure(preferences)) {
     return (
       <p role="alert" className="error" data-testid="preferences-error">
@@ -52,14 +51,14 @@ function PreferenceCheckboxes<E>({
   save,
   saveResult,
 }: {
-  readonly replica: PreferencesReplica
+  readonly replica: typeof userPreferenceDefaults
   readonly save: (assignment: {
     readonly setting: UserPreferenceSetting
     readonly value: boolean
   }) => void
   readonly saveResult: AsyncResult.AsyncResult<void, E>
 }) {
-  const values = useSubscriptionRef(replica.values)
+  const values = replica
   const saveStatus = AsyncResult.isWaiting(saveResult)
     ? "Saving on this device…"
     : AsyncResult.isFailure(saveResult)

@@ -30,7 +30,7 @@ const CachedModel = Schema.Struct({
     }),
   ),
 })
-type Overlay = {
+export type DirectoryOverlayState = {
   readonly id: string
   row: CharacterType | null
   pending: boolean
@@ -46,6 +46,10 @@ export type DirectoryClientError =
   | { readonly _tag: "Unavailable"; readonly cause: unknown }
 
 export type DirectoryClientState = {
+  /** Server-authoritative rows, before any browser-local projection overlay. */
+  readonly snapshotRows: ReadonlyArray<DirectoryRow>
+  /** Persisted local projections with their upload/canonical provenance intact. */
+  readonly overlays: ReadonlyArray<DirectoryOverlayState>
   readonly rows: ReadonlyArray<DirectoryRow>
   readonly pendingIds: ReadonlyArray<string>
   readonly error: DirectoryClientError | undefined
@@ -99,6 +103,8 @@ const toState = (
   loading: boolean,
   error: DirectoryClientError | undefined,
 ): DirectoryClientState => ({
+  snapshotRows: model.snapshot,
+  overlays: model.overlays,
   rows: overlayRows(model),
   pendingIds: model.overlays.filter((o) => o.pending).map((o) => o.id),
   loading,
@@ -173,7 +179,7 @@ export const makeClientDirectory = (options: {
               const previous = model.overlays.find(
                 (overlay) => overlay.id === characterId,
               )
-              const nextOverlay: Overlay = pendingScalar
+              const nextOverlay: DirectoryOverlayState = pendingScalar
                 ? {
                     id: characterId,
                     row: Option.isSome(projected) ? projected.value : null,

@@ -12,7 +12,11 @@ import * as Exit from "effect/Exit"
 import * as Result from "effect/Result"
 import * as Schema from "effect/Schema"
 import { TestClock } from "effect/testing"
-import { storeIdFor } from "../src/character/Character.ts"
+import {
+  CharacterDocumentUpdated,
+  CharacterRow,
+  storeIdFor,
+} from "../src/character/Character.ts"
 import {
   UserPreferenceAssignment,
   UserPreferenceSetting,
@@ -75,6 +79,18 @@ const characterEntry = (primaryKey: string) =>
     payload: new Uint8Array(),
   })
 
+const arbitraryEntry = (
+  event: string,
+  primaryKey: string,
+  payload: Uint8Array,
+) =>
+  new EventJournal.Entry({
+    id: EventJournal.makeEntryIdUnsafe(),
+    event,
+    primaryKey,
+    payload,
+  })
+
 const expectAuthFailure = (
   effect: Effect.Effect<
     void,
@@ -87,6 +103,105 @@ const expectAuthFailure = (
   })
 
 describe("authorization", () => {
+  it.live(
+    "rejects unknown, cross-domain, malformed, and mismatched character entries",
+    () =>
+      Effect.gen(function* () {
+        const { current } = yield* preferenceAuthorization
+        const storeId = storeIdFor("fox")
+        const invalid = [
+          characterEntry("fox"),
+          arbitraryEntry("Unregistered.v1", "fox", new Uint8Array()),
+          preferenceEntry("showMatureContent"),
+          arbitraryEntry(
+            CharacterRow.tag,
+            "fox",
+            Schema.encodeSync(SchemaBinary.toCodec(CharacterRow.payload))(
+              CharacterRow.set({
+                id: "another-character",
+                name: "Other",
+                species: "fox",
+                status: "active",
+                isArchived: false,
+              }).payload,
+            ),
+          ),
+          arbitraryEntry(
+            CharacterRow.tag,
+            "another-character",
+            Schema.encodeSync(SchemaBinary.toCodec(CharacterRow.payload))(
+              CharacterRow.set({
+                id: "fox",
+                name: "Fox",
+                species: "fox",
+                status: "active",
+                isArchived: false,
+              }).payload,
+            ),
+          ),
+          arbitraryEntry(
+            "CharacterDocumentUpdated.v1",
+            "fox",
+            Schema.encodeSync(SchemaBinary.toCodec(CharacterDocumentUpdated))({
+              characterId: "another-character",
+              update: new Uint8Array([1]),
+            }),
+          ),
+        ]
+        for (const entry of invalid)
+          yield* expectAuthFailure(
+            current.authorization.authorizeWrite({
+              publicKey: "alice-device-a",
+              storeId,
+              entries: [entry],
+            }),
+          )
+      }),
+  )
+
+  it.live(
+    "rejects malformed, unknown, and cross-domain preference entries",
+    () =>
+      Effect.gen(function* () {
+        const { current } = yield* preferenceAuthorization
+        const storeId = preferenceStoreIdFor("alice")
+        const invalid = [
+          arbitraryEntry("Unknown.v1", "showMatureContent", new Uint8Array()),
+          arbitraryEntry(
+            "CharacterRow.v1",
+            "showMatureContent",
+            new Uint8Array(),
+          ),
+          arbitraryEntry(
+            "UserPreferenceAssignment.v1",
+            "showMatureContent",
+            new Uint8Array(),
+          ),
+        ]
+        for (const entry of invalid)
+          yield* expectAuthFailure(
+            current.authorization.authorizeWrite({
+              publicKey: "alice-device-a",
+              storeId,
+              entries: [entry],
+            }),
+          )
+        yield* expectAuthFailure(
+          current.authorization.authorizeRead({
+            publicKey: "bob-device",
+            storeId,
+          }),
+        )
+        yield* expectAuthFailure(
+          current.authorization.authorizeWrite({
+            publicKey: "bob-device",
+            storeId,
+            entries: [preferenceEntry("showMatureContent")],
+          }),
+        )
+      }),
+  )
+
   it.live(
     "validates access-query role rows without converting schema errors to auth failures",
     () =>

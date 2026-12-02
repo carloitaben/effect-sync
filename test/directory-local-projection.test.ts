@@ -14,16 +14,17 @@ import {
   LocalProjectionError,
   makeLocalProjectionReader,
 } from "../src/directory/LocalProjection.ts"
+import { resolveReplicaAddress } from "../src/replication/ReplicaPlatform.ts"
 import {
   identityStorageKey,
   journalDatabase,
-  remoteIdKey,
   StoredIdentityDecodeError,
 } from "../src/sync/CharacterReplica.ts"
 
 const account = { serverUrl: "http://localhost:1", userId: "alice" }
 const characterId = "fox"
 const database = journalDatabase({ userId: account.userId, characterId })
+const address = resolveReplicaAddress(database, account)
 
 const row: Character = {
   id: characterId,
@@ -64,18 +65,28 @@ const fixture = (withIdentity = true) =>
         EventLog.encodeIdentityString(identity),
       )
     }
-    const journal = yield* EventJournal.makeMemory
+    const journals = new Map<string, EventJournal.EventJournal["Service"]>()
+    const journalFor = (database: string) =>
+      Effect.gen(function* () {
+        const current = journals.get(database)
+        if (current !== undefined) return current
+        const journal = yield* EventJournal.makeMemory
+        journals.set(database, journal)
+        return journal
+      })
+    const journal = yield* journalFor(address.database)
     let journalLayerCalls = 0
     const platform: LocalProjectionPlatform = {
       persistent: storage.layer,
-      journal: () => {
+      journal: (database) => {
         journalLayerCalls++
-        return Layer.succeed(EventJournal.EventJournal, journal)
+        return Layer.effect(EventJournal.EventJournal, journalFor(database))
       },
     }
     return {
       storage,
       journal,
+      journalFor,
       platform,
       journalLayerCalls: () => journalLayerCalls,
     }
@@ -266,7 +277,7 @@ describe("directory local projection reader", () => {
           yield* writeCharacter(f.journal)
           yield* writeDocument(f.journal)
           yield* f.storage.service.set(
-            remoteIdKey(database),
+            address.remoteIdKey,
             Base64.encode(remoteId),
           )
           const reader = yield* makeReader(f.platform)
@@ -304,6 +315,55 @@ describe("directory local projection reader", () => {
   )
 
   it.live(
+    "uses the server-scoped journal and remote-id checkpoint for pending inspection",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const f = yield* fixture()
+          const otherAccount = {
+            serverUrl: "http://localhost:2",
+            userId: account.userId,
+          }
+          const otherAddress = resolveReplicaAddress(database, otherAccount)
+          const otherJournal = yield* f.journalFor(otherAddress.database)
+          const otherRemoteId = Schema.decodeUnknownSync(EventJournal.RemoteId)(
+            new Uint8Array(16).fill(1),
+          )
+          yield* writeCharacter(f.journal)
+          yield* writeCharacter(otherJournal)
+          yield* otherJournal.withRemoteUncommited(otherRemoteId, () =>
+            Effect.succeed(undefined),
+          )
+          yield* f.storage.service.set(
+            address.remoteIdKey,
+            Base64.encode(remoteId),
+          )
+          yield* f.storage.service.set(
+            otherAddress.remoteIdKey,
+            Base64.encode(otherRemoteId),
+          )
+
+          const localReader = yield* makeReader(f.platform)
+          const otherReader = yield* makeLocalProjectionReader(
+            otherAccount,
+            f.platform,
+          )
+          const [local, other] = yield* Effect.all([
+            localReader.read(characterId),
+            otherReader.read(characterId),
+          ])
+
+          expect(local._tag).toBe("Cached")
+          if (local._tag === "Cached") expect(local.pendingScalar).toBe(true)
+          expect(other._tag).toBe("Cached")
+          if (other._tag === "Cached") expect(other.pendingScalar).toBe(false)
+          expect(address.database).not.toBe(otherAddress.database)
+          expect(address.remoteIdKey).not.toBe(otherAddress.remoteIdKey)
+        }),
+      ),
+  )
+
+  it.live(
     "treats rows without a remote id as unconfirmed and reports a corrupt id",
     () =>
       Effect.scoped(
@@ -318,7 +378,7 @@ describe("directory local projection reader", () => {
             expect(unconfirmed.pendingScalar).toBe(true)
           }
 
-          yield* f.storage.service.set(remoteIdKey(database), "not-base64!")
+          yield* f.storage.service.set(address.remoteIdKey, "not-base64!")
           const corrupted = yield* Effect.exit(reader.read(characterId))
           expect(Exit.isFailure(corrupted)).toBe(true)
           if (Exit.isFailure(corrupted)) {

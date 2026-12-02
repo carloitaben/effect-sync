@@ -116,7 +116,11 @@ describe("active-character directory binding", () => {
           yield* Effect.forkScoped(
             DirectoryRuntime.bindActiveCharacter(
               directory,
-              { scalarCommits, sync },
+              {
+                scalarCommits: SubscriptionRef.get(scalarCommits),
+                scalarCommitChanges: SubscriptionRef.changes(scalarCommits),
+                syncChanges: SubscriptionRef.changes(sync),
+              },
               "fox",
             ).pipe(Effect.andThen(Effect.never)),
           )
@@ -218,7 +222,11 @@ describe("active-character directory binding", () => {
         yield* Effect.forkScoped(
           DirectoryRuntime.bindActiveCharacter(
             directory,
-            { scalarCommits, sync },
+            {
+              scalarCommits: SubscriptionRef.get(scalarCommits),
+              scalarCommitChanges: SubscriptionRef.changes(scalarCommits),
+              syncChanges: SubscriptionRef.changes(sync),
+            },
             "fox",
           ).pipe(Effect.andThen(Effect.never)),
         )
