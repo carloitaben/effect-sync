@@ -1,3 +1,4 @@
+import * as Effect from "effect/Effect"
 import {
   EventGroup,
   EventLog,
@@ -6,6 +7,7 @@ import {
 } from "effect/eventlog"
 import * as Layer from "effect/Layer"
 import * as Schema from "effect/Schema"
+import * as Y from "yjs"
 import { Outfit } from "./Outfit.ts"
 
 export const CharacterStatus = Schema.Literals(["draft", "active", "retired"])
@@ -49,6 +51,7 @@ export const CharacterDocumentUpdated = Schema.Struct({
   characterId: Character.fields.id,
   update: Schema.Uint8Array,
 })
+type CharacterDocumentedPayload = typeof CharacterDocumentUpdated.Type
 
 export const CharacterEvents = EventGroup.empty
   .add(CharacterRow)
@@ -71,6 +74,59 @@ export const CharacterCompaction = EventRow.compaction(
   CharacterEvents,
   CharacterRow,
 ).pipe(Layer.merge(EventRow.compaction(CharacterEvents, OutfitRow)))
+
+/**
+ * Merge contiguous document-update backlog entries into a Yjs replacement.
+ * Register only on the unencrypted server backlog compactor; this writes a new
+ * entry and is intentionally not safe for remote-history compaction.
+ */
+const CharacterDocumentEvents = EventGroup.empty.add({
+  tag: "CharacterDocumentUpdated.v1" as const,
+  primaryKey: (payload: CharacterDocumentedPayload) => payload.characterId,
+  payload: CharacterDocumentUpdated,
+})
+
+export const CharacterDocumentCompaction = EventLog.groupCompaction(
+  CharacterDocumentEvents,
+  ({ entries, events, write, forward }) => {
+    if (events.length < 2) {
+      const first = entries[0]
+      return first === undefined ? Effect.void : forward(first)
+    }
+
+    return Effect.gen(function* () {
+      const updates = events.map((event) => {
+        if (event._tag !== "CharacterDocumentUpdated.v1") {
+          throw new Error("Unexpected event in character document compaction")
+        }
+        return event.payload.update
+      })
+      const first = events[0]
+      if (first?._tag !== "CharacterDocumentUpdated.v1") {
+        yield* Effect.forEach(entries, forward, { discard: true })
+        return
+      }
+      const merged = yield* Effect.try({
+        try: () => Y.mergeUpdates(updates),
+        catch: () => ({ _tag: "YjsMergeFailure" as const }),
+      }).pipe(
+        Effect.catch(() =>
+          Effect.logWarning("Yjs character update compaction failed").pipe(
+            Effect.as(undefined),
+          ),
+        ),
+      )
+      if (merged === undefined) {
+        yield* Effect.forEach(entries, forward, { discard: true })
+        return
+      }
+      yield* write("CharacterDocumentUpdated.v1", {
+        characterId: first.payload.characterId,
+        update: merged,
+      })
+    })
+  },
+)
 
 /** One sync store per character. */
 const CharacterStoreId = Schema.TemplateLiteralParser([

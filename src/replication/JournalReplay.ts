@@ -1,6 +1,6 @@
 import * as Data from "effect/Data"
 import * as Effect from "effect/Effect"
-import { EventJournal } from "effect/eventlog"
+import { EventJournal, EventLog } from "effect/eventlog"
 import * as Queue from "effect/Queue"
 import * as Stream from "effect/Stream"
 import { makeJournalHintStream } from "../sync/JournalHints.ts"
@@ -26,6 +26,7 @@ export const makeJournalReplay = <ReplayError>(
   replay: (
     entry: EventJournal.Entry,
     conflicts: ReadonlyArray<EventJournal.Entry>,
+    coldReplay?: boolean,
   ) => Effect.Effect<unknown, ReplayError, never>,
   serialize: <A, E, R>(
     effect: Effect.Effect<A, E, R>,
@@ -35,6 +36,7 @@ export const makeJournalReplay = <ReplayError>(
     entries: ReadonlyArray<EventJournal.Entry>,
   ) => Effect.Effect<void>,
   refreshFailureLabel = "journal refresh failed",
+  compactors?: EventLog.Registry["Service"]["compactors"],
 ) =>
   Effect.gen(function* () {
     const hintStream = yield* makeJournalHintStream(database)
@@ -77,9 +79,27 @@ export const makeJournalReplay = <ReplayError>(
     }).pipe(serialize)
 
     const initialEntries = yield* read
-    yield* Effect.forEach(initialEntries, (entry) => replay(entry, []), {
-      discard: true,
-    })
+    const coldEntries = yield* compactForColdReplay(initialEntries, compactors)
+    yield* Effect.forEach(
+      coldEntries,
+      (entry) =>
+        replay(
+          entry,
+          compactors?.has(entry.event)
+            ? initialEntries.filter(
+                (candidate) =>
+                  candidate.event === entry.event &&
+                  candidate.primaryKey === entry.primaryKey &&
+                  EventJournal.Entry.Order(candidate, entry) > 0,
+              )
+            : [],
+          true,
+        ),
+      {
+        discard: true,
+      },
+    )
+    yield* Effect.forEach(initialEntries, applied.mark, { discard: true })
     yield* Effect.gen(function* () {
       while (true) {
         yield* Queue.take(wake)
@@ -94,6 +114,37 @@ export const makeJournalReplay = <ReplayError>(
       }
     }).pipe(Effect.forkScoped)
     return { initialEntries, signal }
+  })
+
+const compactForColdReplay = (
+  entries: ReadonlyArray<EventJournal.Entry>,
+  compactors?: EventLog.Registry["Service"]["compactors"],
+) =>
+  Effect.gen(function* () {
+    if (compactors === undefined || compactors.size === 0) return entries
+    const groups = new Map<
+      NonNullable<ReturnType<typeof compactors.get>>,
+      Array<EventJournal.Entry>
+    >()
+    const passthrough: Array<EventJournal.Entry> = []
+    for (const entry of entries) {
+      const compactor = compactors.get(entry.event)
+      if (compactor === undefined) {
+        passthrough.push(entry)
+      } else {
+        const group = groups.get(compactor)
+        if (group === undefined) groups.set(compactor, [entry])
+        else group.push(entry)
+      }
+    }
+    const compacted: Array<EventJournal.Entry> = [...passthrough]
+    for (const [compactor, inputs] of groups) {
+      yield* compactor.effect({
+        entries: inputs,
+        write: (entry) => Effect.sync(() => compacted.push(entry)),
+      })
+    }
+    return compacted.sort((a, b) => EventJournal.EntryIdOrder(a.id, b.id))
   })
 
 class PendingInspection extends Data.TaggedError("PendingInspection")<{

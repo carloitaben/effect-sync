@@ -162,7 +162,7 @@ handlers.handle("OutfitRow.v1", (options) =>
 
 `CharacterReplicaService` exposes outfit queries; `CharacterRuntime` owns the `setOutfit`, `patchOutfit`, and `removeOutfit` commands. Add payload decoding and store-membership validation in `src/character/CharacterDescriptor.ts`, plus server handlers and authorization/validation in `src/character/CharacterServer.ts`. If an SQL patch enumerates model fields, update it too; a schema change alone does not update SQL materialization.
 
-Character compaction explicitly merges native EventRow compaction for `CharacterRow` and `OutfitRow`. This affects incoming remote batches and subscriber backlogs; it does not delete server history or promise bounded retention. Test the composite-key isolation, replay equivalence and server validation for child rows. Archive is not outfit deletion, and cascade behavior needs an explicit domain policy.
+Character compaction registers native EventRow compaction for `CharacterRow` and `OutfitRow`, and merges contiguous `CharacterDocumentUpdated.v1` entries with Yjs during the unencrypted SQL server subscriber-backlog compaction. The Yjs policy is not used for encrypted remote history. Compaction also builds a temporary cold-replay view from the local journal; it leaves the original journal and pending entries unchanged, and marks original entry IDs applied only after the view replays successfully. It does not provide global history compaction or physical pruning. Test composite-key isolation, replay equivalence and server validation for child rows. Archive is not outfit deletion, and cascade behavior needs an explicit domain policy.
 
 The public feature command signatures are the ones on `CharacterRuntime`: `setOutfit(outfit: Outfit)`, `patchOutfit(id: Outfit["id"], fields: Partial<Omit<Outfit, "id" | "characterId">>)`, and `removeOutfit(id: Outfit["id"])`. They issue `OutfitRow.set`, `.patch`, and `.remove` through the native EventLog client. No extra mutation type or DSL is needed.
 
@@ -434,15 +434,15 @@ The server's full directory snapshot is membership authority; the character Even
 - **No dual writes on the server.** The log and the projection commit in one transaction.
 - **Effect SQL and Drizzle fit cleanly.** They share one connection, and drizzle-kit migrations ignore EventLog's own tables.
 - **Reconnection is free.** Socket drops, server restarts, and real network loss all recover without our code.
-- **Compaction is scoped.** Native EventRow compaction is registered for character and outfit rows, dropping shadowed row edits from incoming remote batches and subscriber backlogs; it does not delete stored server history or establish arbitrary retention bounds. Required patch history may remain. Yjs updates are not compacted.
+- **Compaction is scoped.** Native EventRow compaction drops shadowed character/outfit edits from incoming remote batches and subscriber backlogs. Yjs merges contiguous updates in the unencrypted SQL server backlog and in a temporary cold-replay view; original local journal/pending entries and stored server history are not deleted. This is not a global history guarantee or physical pruning.
 - **Tests run the real code.** Vitest drives the real replica against the real server in-process. Playwright drives independent browser contexts.
 
 ## Known limitations and production hardening
 
 - **Rejected writes block sync.** A refused upload is retried forever, and every later edit to that character waits behind it. The rejected edits also stay applied locally. This needs an upstream EventLog API or a server-side compensation scheme.
-- **Log growth.** Every keystroke is an event, and the server never prunes history. Debounce scalar inputs, merge queued Yjs updates, and add Yjs snapshots.
+- **Log growth.** Every keystroke can be an event, and the server never prunes history. Backlog/cold-replay compaction can reduce Yjs apply calls and catch-up bytes for eligible contiguous updates, but does not reduce reads, scans, or stored history and does not promise fewer bytes for every workload. Debounce scalar inputs and consider Yjs snapshots.
 - **Yjs durability boundary.** Queued updates survive typed storage failures and retry automatically, but forced tab/process closure before persistence can still lose in-memory work; the 2-second shutdown deadline relies on an interruptible writer.
-- **Replay cost.** Boot and catch-up reread the full journal; applied-entry tracking is unbounded for a replica lifetime.
+- **Replay cost.** Boot and catch-up reread the full journal; applied-entry tracking is unbounded for a replica lifetime. A compacted cold-replay view can reduce Yjs apply calls, but not journal reads/scans or storage.
 - **Pending rejection.** A rejected upload stays pending and may block later writes in that store. There is no rollback/rebase recovery.
 - **Freshness.** Connection/pending status is diagnostic, not a guarantee of pull freshness.
 - **Many characters.** Each character has its own IndexedDB journal and remote EventLog store; an account runtime shares the socket/protocol across its stores.
@@ -522,8 +522,8 @@ E2E_PROD=1 APP_PORT=3300 pnpm test:e2e offline-shell    # production offline rel
 ```
 
 - Historical checks before the latest native service/Layer and consumer/server composition work: 133 unit tests / 31 files, typecheck, lint (317 warnings), formatting, and build passed. These are not final verification of the current tree.
-- Final reconciled-stack checks: `pnpm typecheck` passed; `pnpm test` passed 141 tests / 34 files; `pnpm lint` passed with advisory Effect/TypeScript warnings; `pnpm format:check` and `git diff --check` passed; `pnpm build` passed with chunk-size, bundler-directive, and debug-name warnings.
-- Final browser checks: dev Playwright passed 34 tests and skipped 1 production-only offline-shell case; isolated production offline-shell Playwright passed 1 test. These browser checks ran on the final reconciled source before this documentation-only verification update.
+- Current checks: `pnpm typecheck` passed; `pnpm test` passed 153 tests / 35 files; `pnpm lint` passed with advisory Effect/TypeScript warnings; `pnpm format:check`, `git diff --check`, and `pnpm build` passed (build warnings: chunk size, bundler directive, and debug name). The focused compaction suite also passed 21 tests / 5 files.
+- Browser verification: the original parallel dev run passed 33 tests, skipped 1, and had 1 identity-lock login timeout. A focused identity-lock test passed, but the timeout's cause remains unknown. One diagnostic full dev run passed 34 tests and skipped 1 production-only offline-shell case; isolated production offline-shell passed 1 test. The original timeout was not reproduced, and is not claimed fixed.
 - Independent reviews cleared the deadlock, platform-address, and journal-only handler fixes. The deadlock regression is gated by a real native journal and passed with the old ordering reproducing the failure; this does not prove every possible history or concurrency schedule. The full browser suite includes the read-only journal probe case. Journal-only handling retains native validation; authorization and resource validation remain unchanged.
 - Vitest substitutes platform storage/transport through `ReplicaPlatform`; tests exercise the real EventLog and server behavior where configured.
 - Playwright scenarios use isolated temporary SQLite files and independent browser contexts; no app fixture/test-only hooks were added for the new acceptance cases.

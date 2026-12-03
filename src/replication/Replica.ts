@@ -64,7 +64,7 @@ export const readExistingIdentity = (
     })
   })
 
-type ReplaySourceValue = "local" | "remote" | "rehydrate"
+type ReplaySourceValue = "local" | "remote" | "rehydrate" | "cold-replay"
 
 class ReplaySource extends Context.Reference<ReplaySourceValue>(
   "Replica/ReplaySource",
@@ -134,8 +134,14 @@ export const open = <
         (source === "rehydrate" ? effect : projection.withPermit(effect)).pipe(
           Effect.tap(() =>
             Effect.gen(function* () {
-              yield* applied.mark(entry)
-              if (source !== "rehydrate" && event !== undefined) {
+              if (source !== "rehydrate" && source !== "cold-replay") {
+                yield* applied.mark(entry)
+              }
+              if (
+                source !== "rehydrate" &&
+                source !== "cold-replay" &&
+                event !== undefined
+              ) {
                 yield* SubscriptionRef.update(diagnostics, (value) => ({
                   ...value,
                   recentEvents: [
@@ -191,6 +197,21 @@ export const open = <
       scope,
     )
     const registry = Context.get(context, EventLog.Registry)
+    const coldReplayCompaction = definition.coldReplayCompaction
+    const coldReplayCompactors =
+      coldReplayCompaction === undefined
+        ? registry.compactors
+        : yield* Effect.gen(function* () {
+            // Keep view-only compaction out of EventLog's remote-import registry.
+            const coldRegistryContext = yield* Layer.buildWithScope(
+              Layer.provideMerge(coldReplayCompaction, EventLog.layerRegistry),
+              scope,
+            )
+            return new Map([
+              ...registry.compactors,
+              ...Context.get(coldRegistryContext, EventLog.Registry).compactors,
+            ])
+          })
     const journal = Context.get(context, EventJournal.EventJournal)
     const reactivity = yield* Reactivity.make
     const replay = EventLog.makeReplayFromRemote({
@@ -205,13 +226,16 @@ export const open = <
       database,
       journal,
       applied,
-      (entry, conflicts) =>
+      (entry, conflicts, coldReplay) =>
         // EventLog's dynamic replay registry erases handler errors to `unknown`;
         // keep that at this boundary as a tagged error with the original cause.
         // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context
         replay({ entry, conflicts }).pipe(
           Effect.mapError((cause) => new ReplicaReplayError({ cause })),
-          Effect.provideService(ReplaySource, "rehydrate"),
+          Effect.provideService(
+            ReplaySource,
+            coldReplay ? "cold-replay" : "rehydrate",
+          ),
         ),
       (effect) => projection.withPermit(effect),
       platform.recoveryHints,
@@ -221,6 +245,7 @@ export const open = <
           journalEntries: entries.length,
         })),
       "replica journal refresh failed",
+      coldReplayCompactors,
     )
     yield* SubscriptionRef.update(diagnostics, (value) => ({
       ...value,

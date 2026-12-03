@@ -47,6 +47,8 @@ export interface ReplicaDefinition<
     R | EventLog.EventLog | EventLog.Registry
   >
   readonly compaction: Layer.Layer<never, never, EventLog.Registry>
+  /** Compactors used only to build the initial projection, never for remote import. */
+  readonly coldReplayCompaction?: Layer.Layer<never, never, EventLog.Registry>
   readonly syncPolicy:
     | { readonly _tag: "AlwaysOnline" }
     | {
@@ -75,6 +77,7 @@ export const make = <
     R | EventLog.EventLog | EventLog.Registry
   >
   readonly compaction: Layer.Layer<never, never, EventLog.Registry>
+  readonly coldReplayCompaction?: Layer.Layer<never, never, EventLog.Registry>
   readonly syncPolicy?: ReplicaDefinition<
     Args,
     Group,

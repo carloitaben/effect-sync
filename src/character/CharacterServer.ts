@@ -18,6 +18,7 @@ import type { ReplicaServerRegistration } from "../server/ReplicaServer.ts"
 import {
   Character,
   CharacterCompaction,
+  CharacterDocumentCompaction,
   CharacterEvents,
   CharacterPersistenceError,
   CharacterRow,
@@ -249,4 +250,5 @@ export const characterServerHandlers = EventLog.group(
 export const CharacterServerHandlers = Layer.mergeAll(
   characterServerHandlers,
   CharacterCompaction,
+  CharacterDocumentCompaction,
 )

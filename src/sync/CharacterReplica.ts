@@ -11,6 +11,7 @@ import * as Y from "yjs"
 import {
   type Character as CharacterModel,
   CharacterCompaction,
+  CharacterDocumentCompaction,
   CharacterRow,
   OutfitRow,
 } from "../character/Character.ts"
@@ -309,6 +310,7 @@ export const definition = makeDefinition<
   identityStorageKey: (config: ReplicaConfig) =>
     identityStorageKey(config.userId),
   compaction: CharacterCompaction,
+  coldReplayCompaction: CharacterDocumentCompaction,
   syncPolicy: {
     _tag: "Controlled" as const,
     policy: (config: ReplicaConfig) => ({

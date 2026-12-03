@@ -1,7 +1,7 @@
 import { describe, expect, it } from "@effect/vitest"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
-import { EventJournal } from "effect/eventlog"
+import { EventJournal, EventLog } from "effect/eventlog"
 import * as Fiber from "effect/Fiber"
 import * as Option from "effect/Option"
 import * as Semaphore from "effect/Semaphore"
@@ -149,6 +149,79 @@ describe("journal replay coordination", () => {
         coordinator.signal()
         yield* Effect.yieldNow
         expect(calls).toHaveLength(2)
+      }),
+  )
+
+  it.live("uses registered native compaction only for cold replay", () =>
+    Effect.gen(function* () {
+      const journal = yield* EventJournal.makeMemory
+      const old = yield* write(journal)
+      const newest = yield* write(journal)
+      const applied = makeAppliedEntries()
+      const replayed: Array<string> = []
+      const compactors: EventLog.Registry["Service"]["compactors"] = new Map([
+        [
+          "Row.v1",
+          {
+            events: new Set(["Row.v1"]),
+            remote: true,
+            effect: ({ entries, write }) =>
+              entries.length === 0
+                ? Effect.void
+                : write(entries[entries.length - 1]!),
+          },
+        ],
+      ])
+      yield* makeJournalReplay(
+        "test-cold-compaction",
+        journal,
+        applied,
+        (entry, _conflicts, coldReplay) =>
+          Effect.sync(() => replayed.push(entry.idString)).pipe(
+            Effect.andThen(coldReplay ? Effect.void : applied.mark(entry)),
+          ),
+        (effect) => effect,
+        undefined,
+        undefined,
+        undefined,
+        compactors,
+      )
+      expect(replayed).toEqual([newest.idString])
+      expect(applied.has(old)).toBe(true)
+      expect(applied.has(newest)).toBe(true)
+    }),
+  )
+
+  it.live(
+    "does not mark cold-replay source entries when applying the view fails",
+    () =>
+      Effect.gen(function* () {
+        const journal = yield* EventJournal.makeMemory
+        const source = yield* write(journal)
+        const applied = makeAppliedEntries()
+        const compactors: EventLog.Registry["Service"]["compactors"] = new Map([
+          [
+            "Row.v1",
+            {
+              events: new Set(["Row.v1"]),
+              remote: true,
+              effect: ({ entries, write }) => write(entries[0]!),
+            },
+          ],
+        ])
+        const result = yield* makeJournalReplay(
+          "test-cold-compaction-failure",
+          journal,
+          applied,
+          () => Effect.fail("projection failure"),
+          (effect) => effect,
+          undefined,
+          undefined,
+          undefined,
+          compactors,
+        ).pipe(Effect.flip)
+        expect(result).toBe("projection failure")
+        expect(applied.has(source)).toBe(false)
       }),
   )
 
