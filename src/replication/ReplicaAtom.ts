@@ -150,7 +150,11 @@ export const make = <E, Services = never>(
         }
         if (payload === Atom.Interrupt) {
           const command = ctx.get(latest)
-          if (command !== null) ctx.set(command.atom, Atom.Interrupt)
+          if (command !== null) {
+            ctx.set(command.atom, Atom.Interrupt)
+            ctx.set(latest, null)
+            ctx.refreshSelf()
+          }
           return
         }
         const registryResult = ctx.get(registryAtom)

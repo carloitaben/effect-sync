@@ -181,6 +181,7 @@ const makeClient = <
   Effect.gen(function* () {
     const owner = yield* BoundOwner
     const scope = yield* Scope.Scope
+    const localsScope = yield* Scope.fork(scope)
     type Writer = Mutation.ClientWriter["Service"]["write"]
     const ready = yield* Deferred.make<Writer, Mutation.ClientUnavailable>()
     const closed = yield* Ref.make(false)
@@ -202,7 +203,7 @@ const makeClient = <
     )
     const localsContext = yield* Layer.buildWithScope(
       Layer.fresh(locals).pipe(Layer.provide(writerLayer)),
-      scope,
+      localsScope,
     ).pipe(
       Effect.onExit((exit) =>
         Exit.isFailure(exit)
@@ -223,7 +224,7 @@ const makeClient = <
       Layer.fresh(options.handlers).pipe(
         Layer.provideMerge(Layer.succeedContext(privateLocals)),
       ),
-      scope,
+      localsScope,
     ).pipe(
       Effect.onExit((exit) =>
         Exit.isFailure(exit)
@@ -233,7 +234,11 @@ const makeClient = <
           : Effect.void,
       ),
     )
-    const domainContext = handlersContext
+    const externalQueries =
+      yield* Effect.context<
+        Exclude<Context.Service.Identifier<Q["handler"]>, HS | LS>
+      >()
+    const domainContext = Context.merge(externalQueries, handlersContext)
     const { definition } = options
     const queries = new Map<Query.Any, unknown>(
       definition.queries.map((operation) => [
@@ -281,6 +286,9 @@ const makeClient = <
       Effect.withSpan("BrowserReplica.open", {
         attributes: { replica: options.name },
       }),
+    )
+    yield* Scope.addFinalizerExit(scope, (exit) =>
+      Scope.close(localsScope, exit),
     )
     const query = <D extends Query.Any>(
       operation: D,

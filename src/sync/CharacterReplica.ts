@@ -11,7 +11,6 @@ import {
   CharacterCompaction,
   CharacterDefinition,
   CharacterDocumentCompaction,
-  CharacterRow,
   UpdateCharacterDocument,
 } from "../character/Character.ts"
 import { CharacterDescriptor } from "../character/CharacterDescriptor.ts"
@@ -76,13 +75,18 @@ const makeLocal = (write: DocumentWriter) =>
       ),
       bootstrapIfUninitialized: (character: Character) =>
         state.initializationLock.withPermit(
-          Effect.gen(function* () {
-            const source = yield* SubscriptionRef.get(state.initialization)
-            if (source !== "uninitialized") return false
-            yield* SubscriptionRef.set(state.character, Option.some(character))
-            yield* SubscriptionRef.set(state.initialization, "bootstrap")
-            return true
-          }),
+          Effect.uninterruptible(
+            Effect.gen(function* () {
+              const source = yield* SubscriptionRef.get(state.initialization)
+              if (source !== "uninitialized") return false
+              yield* SubscriptionRef.set(
+                state.character,
+                Option.some(character),
+              )
+              yield* SubscriptionRef.set(state.initialization, "bootstrap")
+              return true
+            }),
+          ),
         ),
     } as const
   })
@@ -129,26 +133,12 @@ export const layer = <E, R>(
   BrowserReplica.layer(owner, {
     name: "character",
     definition: CharacterDefinition,
-    locals: Layer.merge(
-      Layer.effect(
-        Local,
-        Effect.flatMap(Mutation.ClientWriter, (writer) =>
-          makeLocal((update) =>
-            writer.write(UpdateCharacterDocument, { characterId, update }),
-          ),
+    locals: Layer.effect(
+      Local,
+      Effect.flatMap(Mutation.ClientWriter, (writer) =>
+        makeLocal((update) =>
+          writer.write(UpdateCharacterDocument, { characterId, update }),
         ),
-      ),
-      Layer.effect(
-        Mutation.ClientLifecycle,
-        Effect.map(Handlers.Projection, (state) => ({
-          afterApply: (operation: string) =>
-            operation === CharacterRow.tag
-              ? SubscriptionRef.update(state.initialization, (source) =>
-                  source === "uninitialized" ? "journal" : source,
-                )
-              : Effect.void,
-          afterWrite: () => Effect.void,
-        })),
       ),
     ).pipe(Layer.provideMerge(Handlers.projectionLayer)),
     handlers: Layer.merge(Handlers.mutationLayer, Handlers.queryLayer),

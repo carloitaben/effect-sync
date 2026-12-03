@@ -334,6 +334,41 @@ describe("browser replica composition", () => {
     }),
   )
 
+  it.effect("clears command pending state when interrupted", () =>
+    Effect.gen(function* () {
+      const { owner, journal: nativeJournal } = yield* localOwner
+      const entered = yield* Deferred.make<void>()
+      const journal = EventJournal.EventJournal.of({
+        ...nativeJournal,
+        writeMany: () =>
+          Deferred.succeed(entered, undefined).pipe(
+            Effect.andThen(Effect.never),
+          ),
+      })
+      const graph = ReplicaAtom.make(
+        BookmarksReplica.layer(
+          Layer.succeed(BrowserReplica.Owner, {
+            ...owner,
+            platform: {
+              ...owner.platform,
+              journal: () => Layer.succeed(EventJournal.EventJournal, journal),
+            },
+          }),
+        ),
+      )
+      const registry = yield* makeRegistry
+      const save = graph.mutation(space, WriteBookmark)
+      registry.mount(save)
+      registry.set(save, firstBookmark)
+      yield* Deferred.await(entered)
+      expect(AsyncResult.isWaiting(registry.get(save))).toBe(true)
+      registry.set(save, Atom.Interrupt)
+      yield* Effect.yieldNow
+      expect(AsyncResult.isWaiting(registry.get(save))).toBe(false)
+      expect(yield* nativeJournal.entries).toEqual([])
+    }),
+  )
+
   it.effect(
     "keeps an accepted native write alive after its atom is unmounted",
     () =>

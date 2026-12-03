@@ -90,7 +90,18 @@ export const mutationLayer = Layer.mergeAll(
           ),
         remove: () => SubscriptionRef.set(state.character, Option.none()),
       })
-      return (input) => state.initializationLock.withPermit(apply(input))
+      return (input) =>
+        state.initializationLock.withPermit(
+          Effect.uninterruptible(
+            apply(input).pipe(
+              Effect.tap(() =>
+                SubscriptionRef.update(state.initialization, (source) =>
+                  source === "uninitialized" ? "journal" : source,
+                ),
+              ),
+            ),
+          ),
+        )
     }),
   ),
   WriteOutfit.toLayer(

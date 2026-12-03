@@ -138,7 +138,7 @@ describe("journal replay coordination", () => {
                 id: entry.idString,
                 conflicts: conflicts.map((conflict) => conflict.idString),
               })
-            }).pipe(Effect.andThen(applied.mark(entry))),
+            }),
           projection.withPermit,
         )
         expect(calls.map((call) => call.id)).toEqual([newer.idString])

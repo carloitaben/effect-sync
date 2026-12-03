@@ -74,7 +74,7 @@ export const makeJournalReplay = <ReplayError>(
                 candidate.primaryKey === entry.primaryKey &&
                 EventJournal.Entry.Order(candidate, entry) > 0,
             ),
-          ),
+          ).pipe(Effect.andThen(applied.mark(entry))),
         { discard: true },
       )
       if (onRefresh !== undefined) yield* onRefresh(entries)

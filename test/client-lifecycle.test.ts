@@ -97,6 +97,22 @@ const checkLocalRequirements = (
   expectTypeOf<
     Extract<Layer.Success<typeof withLocals>, LocalConfig>
   >().toEqualTypeOf<LocalConfig>()
+
+  const missingQuery = BrowserReplica.layer(ownerLayer, {
+    ...options,
+    handlers: Layer.merge(
+      Changed.toLayer(({ payload }) => Effect.succeed(payload)),
+      Rejected.toLayer(() => Effect.fail(new ProbeError())),
+    ),
+  })
+  expectTypeOf<
+    Extract<
+      Layer.Services<typeof missingQuery>,
+      Context.Service.Identifier<typeof ReadValue.handler>
+    >
+  >().toEqualTypeOf<Context.Service.Identifier<typeof ReadValue.handler>>()
+  // @ts-expect-error The declared query requires its handler layer.
+  void Effect.runPromise(Effect.scoped(Layer.build(missingQuery)))
 }
 void checkLocalRequirements
 
@@ -228,7 +244,10 @@ describe("browser client lifecycle", () => {
       )
       const ownerService = yield* owner
       const ownerLayer = Layer.succeed(BrowserReplica.Owner, ownerService)
-      const failedHandlers = Layer.effectDiscard(Effect.fail(new ProbeError()))
+      const failedHandlers = Layer.merge(
+        Layer.effectDiscard(Effect.fail(new ProbeError())),
+        ReadValue.toLayer(() => Effect.succeed("value")),
+      )
       const client = BrowserReplica.layer(
         BrowserReplica.bindOwner(ownerLayer, (userId) => ({
           resource: BookmarksDescriptor.resource,

@@ -7,16 +7,23 @@ import { EventJournal, EventLog, EventLogRemote } from "effect/eventlog"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
 import * as KeyValueStore from "effect/persistence/KeyValueStore"
 import * as Queue from "effect/Queue"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
+import { vi } from "vitest"
 import * as Y from "yjs"
 import {
   CharacterDocumentCompaction,
   CharacterDocumentUpdated,
+  CharacterRow,
+  ReadCharacter,
+  storeIdFor,
+  WriteCharacter,
 } from "../src/character/Character.ts"
+import * as CharacterHandlers from "../src/character/CharacterHandlers.ts"
 import * as BrowserReplica from "../src/replication/BrowserReplica.ts"
 import {
   inspectPendingEntries,
@@ -96,8 +103,100 @@ const open = (platform: CharacterReplica.ReplicaPlatform, cold = true) =>
       CharacterReplica.layer(bound, config.characterId),
       scope,
     )
-    return { ...Context.get(context, CharacterReplica.Local), scope }
+    return { ...Context.get(context, CharacterReplica.Local), context, scope }
   })
+
+it.live("does not bootstrap over a row applied during initialization", () =>
+  Effect.gen(function* () {
+    const journal = yield* EventJournal.makeMemory
+    const environment = yield* localPlatform(journal)
+    const replica = yield* open(environment.platform)
+    const projection = Context.get(
+      replica.context,
+      CharacterHandlers.Projection,
+    )
+    const inside = yield* Deferred.make<void>()
+    const allowRelease = yield* Deferred.make<void>()
+    const allowReturn = yield* Deferred.make<void>()
+    const realPermit = projection.initializationLock.withPermit.bind(
+      projection.initializationLock,
+    )
+    const spy = vi
+      .spyOn(projection.initializationLock, "withPermit")
+      .mockImplementationOnce((body) =>
+        realPermit(
+          body.pipe(
+            Effect.tap(() => Deferred.succeed(inside, undefined)),
+            Effect.tap(() => Deferred.await(allowRelease)),
+          ),
+        ).pipe(Effect.tap(() => Deferred.await(allowReturn))),
+      )
+    const live = {
+      id: config.characterId,
+      name: "Live",
+      species: "fox",
+      status: "active" as const,
+      isArchived: false,
+    }
+    const space = yield* Context.get(
+      replica.context,
+      BrowserReplica.Service,
+    ).space(storeIdFor(config.characterId))
+    const write = yield* Effect.forkScoped(
+      space.mutate(WriteCharacter, CharacterRow.set(live).payload),
+      { startImmediately: true },
+    )
+    yield* Deferred.await(inside)
+    const bootstrap = yield* Effect.forkScoped(
+      replica.bootstrapIfUninitialized({ ...live, name: "Stale" }),
+      { startImmediately: true },
+    )
+    yield* Deferred.succeed(allowRelease, undefined)
+    const bootstrapped = yield* Fiber.join(bootstrap)
+    yield* Deferred.succeed(allowReturn, undefined)
+    yield* Fiber.join(write)
+    expect(bootstrapped).toBe(false)
+    expect(
+      Option.getOrNull(yield* space.query(ReadCharacter, undefined)),
+    ).toEqual(live)
+    spy.mockRestore()
+    yield* Scope.close(replica.scope, Exit.void)
+  }),
+)
+
+it.live("flushes captured document updates before closing the journal", () =>
+  Effect.gen(function* () {
+    const journal = yield* EventJournal.makeMemory
+    const environment = yield* localPlatform(journal)
+    let closed = false
+    const guardedJournal = EventJournal.EventJournal.of({
+      ...journal,
+      writeMany: (options) =>
+        Effect.suspend(() =>
+          closed
+            ? Effect.die(new Error("write after journal close"))
+            : journal.writeMany(options),
+        ),
+    })
+    const platform = {
+      ...environment.platform,
+      journal: () =>
+        Layer.effect(
+          EventJournal.EventJournal,
+          Effect.acquireRelease(Effect.succeed(guardedJournal), () =>
+            Effect.sync(() => {
+              closed = true
+            }),
+          ),
+        ),
+    }
+    const replica = yield* open(platform)
+    replica.doc.getText("bio").insert(0, "persist on close")
+    yield* Scope.close(replica.scope, Exit.void)
+    expect(closed).toBe(true)
+    expect(yield* journal.entries).toHaveLength(1)
+  }),
+)
 
 it.live(
   "cold replay merges Yjs updates without replacing pending journal entries",

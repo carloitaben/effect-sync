@@ -290,7 +290,7 @@ pnpm test:e2e                                           # Playwright vs dev app
 E2E_PROD=1 APP_PORT=3300 pnpm test:e2e offline-shell    # production offline reload
 ```
 
-Final app verification passed `NODE_OPTIONS=--expose-gc pnpm test` (191 tests / 39 files), typecheck, lint, format check, `git diff --check`, and build; lint/build reported advisory warnings. Development E2E passed 34 and skipped 1 production-only case; isolated production offline-shell passed 1. Earlier browser runs had unexplained fixture startup and login timeouts that were not reproduced or shown fixed. See [the refactor report](REPLICATION_REFACTOR_REPORT.md#8-tests-and-validation-evidence) for verification details and diagnostic artifacts.
+Final app verification passed `NODE_OPTIONS=--expose-gc pnpm test` (194 tests / 39 files), typecheck, lint, format check, `git diff --check`, and build; lint/build reported advisory warnings. Development E2E passed 34 and skipped 1 production-only case; isolated production offline-shell passed 1. Earlier browser runs had unexplained fixture startup and login timeouts that were not reproduced or shown fixed. See [the refactor report](REPLICATION_REFACTOR_REPORT.md#8-tests-and-validation-evidence) for verification details and diagnostic artifacts.
 
 ## Layout
 
