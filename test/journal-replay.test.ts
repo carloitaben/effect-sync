@@ -25,6 +25,26 @@ const write = (
   })
 
 describe("journal replay coordination", () => {
+  it.live("tracks applied entries by exact journal ID", () =>
+    Effect.gen(function* () {
+      const journal = yield* EventJournal.makeMemory
+      const entry = yield* write(journal)
+      const distinct = yield* write(journal)
+      const copy = new EventJournal.Entry({
+        id: EventJournal.EntryId.make(entry.id.slice()),
+        event: entry.event,
+        primaryKey: entry.primaryKey,
+        payload: entry.payload,
+      })
+      const applied = makeAppliedEntries()
+
+      expect(applied.has(copy)).toBe(false)
+      yield* applied.mark(entry)
+      expect(applied.has(copy)).toBe(true)
+      expect(applied.has(distinct)).toBe(false)
+    }),
+  )
+
   it.live("pending inspection does not advance upload checkpoint", () =>
     Effect.gen(function* () {
       const journal = yield* EventJournal.makeMemory

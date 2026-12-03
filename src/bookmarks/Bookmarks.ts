@@ -1,10 +1,9 @@
-import {
-  EventGroup,
-  EventLog,
-  EventLogMessage,
-  EventRow,
-} from "effect/eventlog"
+import { EventLogMessage, EventRow } from "effect/eventlog"
 import * as Schema from "effect/Schema"
+import * as Definition from "../replication/Definition.ts"
+import * as Model from "../replication/Model.ts"
+import * as Mutation from "../replication/Mutation.ts"
+import * as Query from "../replication/Query.ts"
 
 /** One account's bookmark for a character. Character access is intentionally irrelevant. */
 export const Bookmark = Schema.Struct({
@@ -13,13 +12,37 @@ export const Bookmark = Schema.Struct({
 })
 export type Bookmark = typeof Bookmark.Type
 
-export const BookmarkRow = EventRow.make("BookmarkRow.v1", {
-  key: "characterId",
+const bookmarkKey = "characterId"
+
+const BookmarkModel = Model.make("Bookmark", {
+  version: 1,
+  key: Bookmark.fields[bookmarkKey],
   schema: Bookmark,
 })
 
-export const BookmarkEvents = EventGroup.empty.add(BookmarkRow)
-export const BookmarkLog = EventLog.schema(BookmarkEvents)
+export const BookmarkRow = EventRow.make("BookmarkRow.v1", {
+  key: bookmarkKey,
+  schema: BookmarkModel.schema,
+})
+
+export const WriteBookmark = Mutation.make(BookmarkRow.tag, {
+  version: 1,
+  event: BookmarkRow,
+})
+
+export const ReadBookmarks = Query.make("ReadBookmarks", {
+  success: Schema.ReadonlyMap(Schema.String, BookmarkModel.schema),
+})
+
+export const BookmarksDefinition = Definition.make({
+  version: 1,
+  models: [BookmarkModel],
+  mutations: [WriteBookmark],
+  queries: [ReadBookmarks],
+})
+
+export const BookmarkEvents = WriteBookmark.eventGroup
+export const BookmarkLog = Definition.eventLogSchema(BookmarksDefinition)
 export const BookmarkCompaction = EventRow.compaction(
   BookmarkEvents,
   BookmarkRow,

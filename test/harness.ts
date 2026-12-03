@@ -3,6 +3,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { migrate } from "drizzle-orm/effect-sqlite-node/migrator"
 import * as Context from "effect/Context"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import { Base64 } from "effect/encoding"
 import {
@@ -26,25 +27,23 @@ import * as Auth from "../src/auth/Auth.ts"
 import {
   CharacterRow,
   OutfitRow,
+  ListOutfits,
+  ReadCharacter,
+  ReadCharacterInitialized,
+  ReadOutfit,
+  storeIdFor,
+  WriteCharacter,
+  WriteOutfit,
   type Character,
 } from "../src/character/Character.ts"
 import type { Outfit } from "../src/character/Outfit.ts"
-import { ApplicationLog } from "../src/EventLog.ts"
-import * as Replica from "../src/replication/Replica.ts"
+import * as BrowserReplica from "../src/replication/BrowserReplica.ts"
 import { replicaAddressForDatabase } from "../src/replication/ReplicaPlatform.ts"
-import {
-  ApplicationReplicaImplementationLayer,
-  makeApplicationReplicaServerForDatabase,
-} from "../src/server/ApplicationReplicaServer.ts"
+import { layerStore } from "../src/server/ApplicationReplicaServer.ts"
 import * as Database from "../src/server/db/Database.ts"
 import { identities } from "../src/server/db/schema.ts"
 import { runSeed } from "../src/server/seed.ts"
 import { EventLogStorage } from "../src/server/Server.ts"
-import { ServerHandlers } from "../src/server/ServerHandlers.ts"
-import {
-  makeStoreMappingLayer,
-  makeSyncAuthorizationLayer,
-} from "../src/server/SyncAuthorization.ts"
 import * as CharacterReplica from "../src/sync/CharacterReplica.ts"
 
 export const tempDbFile = () =>
@@ -73,17 +72,11 @@ export const prepareDatabase = (filename: string) =>
 export const startServer = (filename: string) =>
   Effect.gen(function* () {
     const scope = yield* Scope.make()
-    const replicaServer = Effect.map(
-      Database.Database,
-      makeApplicationReplicaServerForDatabase,
-    )
     const shared = yield* Layer.buildWithScope(
-      Layer.mergeAll(
-        EventLogStorage,
-        ApplicationReplicaImplementationLayer,
-        makeSyncAuthorizationLayer(replicaServer),
-        makeStoreMappingLayer(replicaServer),
-      ).pipe(Layer.provideMerge(Database.layerFile(filename))),
+      layerStore.pipe(
+        Layer.provideMerge(EventLogStorage),
+        Layer.provideMerge(Database.layerFile(filename)),
+      ),
       scope,
     )
     const db = Context.get(shared, Database.Database)
@@ -108,12 +101,7 @@ export const startServer = (filename: string) =>
         Scope.Scope
       >,
     ).pipe(
-      Layer.provide(
-        EventLogServerUnencrypted.layerNoRpcServer(
-          ApplicationLog,
-          ServerHandlers,
-        ),
-      ),
+      Layer.provide(EventLogServerUnencrypted.layerRpcHandlers),
       Layer.provide(Layer.succeedContext(shared)),
     )
 
@@ -208,45 +196,73 @@ export const openReplica = (
 ) =>
   Effect.gen(function* () {
     const scope = yield* Scope.make()
-    const replica = yield* Replica.open<
-      CharacterReplica.ReplicaConfig,
-      typeof CharacterReplica.definition.descriptor.events,
-      | CharacterReplica.CharacterReplicaService
-      | CharacterReplica.CharacterReplicaBootstrap,
-      never,
-      EventLog.EventLog | EventLog.Registry
-    >(CharacterReplica.definition, config, platform).pipe(Scope.provide(scope))
-    const character = Context.get(
-      replica.context,
-      CharacterReplica.CharacterReplicaService,
+    const journal = yield* Deferred.make<EventJournal.EventJournal["Service"]>()
+    const account = Layer.succeed(BrowserReplica.Owner, {
+      userId: config.userId,
+      platform: {
+        ...platform,
+        journal: (database) =>
+          Layer.effect(
+            EventJournal.EventJournal,
+            Effect.tap(EventJournal.EventJournal, (native) =>
+              Deferred.succeed(journal, native),
+            ),
+          ).pipe(Layer.provide(platform.journal(database))),
+      },
+    })
+    const context = yield* Layer.buildWithScope(
+      CharacterReplica.layer(
+        CharacterReplica.owner(account, config.characterId),
+        config.characterId,
+      ),
+      scope,
     )
+    const space = yield* Context.get(context, BrowserReplica.Service).space(
+      storeIdFor(config.characterId),
+    )
+    const controls = Context.get(context, BrowserReplica.Controls)
+    const local = Context.get(context, CharacterReplica.Local)
+    const outfits = {
+      get: (id: Outfit["id"]) =>
+        space.query(ReadOutfit, { characterId: config.characterId, id }),
+      all: space.query(ListOutfits, undefined),
+    }
     return {
-      ...replica,
-      character: character.character,
-      characterInitialized: character.characterInitialized,
-      outfit: character.outfit,
-      outfits: character.outfit,
-      doc: character.doc,
-      docStats: character.docStats,
-      docStatsChanges: character.docStatsChanges,
-      entries: replica.journal.entries,
+      ...controls,
+      ...local,
+      context,
+      character: space.query(ReadCharacter, undefined),
+      characterInitialized: space.query(ReadCharacterInitialized, undefined),
+      outfit: outfits,
+      outfits,
+      entries: Effect.flatMap(
+        Deferred.await(journal),
+        (native) => native.entries,
+      ),
       patch: (fields: Partial<Character>) =>
-        replica.client(CharacterRow.patch(config.characterId, fields)),
-      setOutfit: (outfit: Outfit) => replica.client(OutfitRow.set(outfit)),
+        space.mutate(
+          WriteCharacter,
+          CharacterRow.patch(config.characterId, fields).payload,
+        ),
+      setOutfit: (outfit: Outfit) =>
+        space.mutate(WriteOutfit, OutfitRow.set(outfit).payload),
       patchOutfit: (id: Outfit["id"], fields: Partial<Outfit>) =>
-        replica.client(
-          OutfitRow.patch({ characterId: config.characterId, id }, fields),
+        space.mutate(
+          WriteOutfit,
+          OutfitRow.patch({ characterId: config.characterId, id }, fields)
+            .payload,
         ),
       removeOutfit: (id: Outfit["id"]) =>
-        replica.client(
-          OutfitRow.remove({ characterId: config.characterId, id }),
+        space.mutate(
+          WriteOutfit,
+          OutfitRow.remove({ characterId: config.characterId, id }).payload,
         ),
       close: Scope.close(scope, Exit.void),
     }
   })
 
-export const characterOf = (replica: {
-  readonly character: Effect.Effect<Option.Option<Character>>
+export const characterOf = <E>(replica: {
+  readonly character: Effect.Effect<Option.Option<Character>, E>
 }) => Effect.map(replica.character, Option.getOrUndefined)
 
 /** Retries an assertion until it passes (sync is asynchronous by nature). */

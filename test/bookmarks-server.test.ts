@@ -4,8 +4,7 @@ import * as SchemaBinary from "effect/encoding/SchemaBinary"
 import * as Schema from "effect/Schema"
 import { BookmarkRow, bookmarkStoreIdFor } from "../src/bookmarks/Bookmarks.ts"
 import { BookmarksDescriptor } from "../src/bookmarks/BookmarksDescriptor.ts"
-import { bookmarksServer } from "../src/bookmarks/BookmarksServer.ts"
-import { makeReplicaServer } from "../src/server/ReplicaServer.ts"
+import { makeResourcePolicy } from "../src/server/ResourcePolicy.ts"
 
 const encode = Schema.encodeSync(SchemaBinary.toCodec(BookmarkRow.payload))
 const row = BookmarkRow.set({
@@ -55,13 +54,18 @@ describe("bookmark server", () => {
 
   it.effect("isolates accounts without consulting character existence", () =>
     Effect.gen(function* () {
-      const registry = makeReplicaServer([
-        bookmarksServer({
-          exists: () => Effect.succeed(true),
-          authorizeAccount: (key, userId) =>
-            Effect.succeed(key === `device:${userId}`),
-        }),
-      ])
+      const authorizeAccount = (key: string, userId: string) =>
+        Effect.succeed(key === `device:${userId}`)
+      const registry = makeResourcePolicy(
+        { bookmarks: { descriptor: BookmarksDescriptor } },
+        {
+          bookmarks: {
+            exists: () => Effect.succeed(true),
+            authorizeRead: authorizeAccount,
+            authorizeWrite: authorizeAccount,
+          },
+        },
+      )
       const storeId = bookmarkStoreIdFor("alice")
       const storeExists = yield* registry.exists(storeId)
       const ownerRead = yield* registry.authorizeRead("device:alice", storeId)

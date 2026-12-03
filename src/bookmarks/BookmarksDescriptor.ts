@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema"
-import { makeReplicaDescriptor } from "../replication/ReplicaDescriptor.ts"
+import * as ReplicaDescriptor from "../replication/ReplicaDescriptor.ts"
 import {
   BookmarkEvents,
   bookmarkStoreIdFor,
@@ -7,7 +7,7 @@ import {
   bookmarksJournalDatabaseFor,
 } from "./Bookmarks.ts"
 
-export const BookmarksDescriptor = makeReplicaDescriptor({
+export const BookmarksDescriptor = ReplicaDescriptor.make({
   events: BookmarkEvents,
   store: {
     keySchema: Schema.NonEmptyString,

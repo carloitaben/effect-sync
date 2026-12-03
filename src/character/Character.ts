@@ -8,6 +8,10 @@ import {
 import * as Layer from "effect/Layer"
 import * as Schema from "effect/Schema"
 import * as Y from "yjs"
+import * as Definition from "../replication/Definition.ts"
+import * as Model from "../replication/Model.ts"
+import * as Mutation from "../replication/Mutation.ts"
+import * as Query from "../replication/Query.ts"
 import { Outfit } from "./Outfit.ts"
 
 export const CharacterStatus = Schema.Literals(["draft", "active", "retired"])
@@ -27,13 +31,32 @@ export class CharacterPersistenceError extends Schema.TaggedError<
   { readonly brand: unique symbol }
 >()("CharacterPersistenceError", { message: Schema.String }) {}
 
+const OutfitKey = Schema.Struct({
+  characterId: Outfit.fields.characterId,
+  id: Outfit.fields.id,
+})
+
+const OutfitModel = Model.make("Outfit", {
+  version: 1,
+  key: OutfitKey,
+  schema: Outfit,
+})
+
 export const OutfitRow = EventRow.make("OutfitRow.v1", {
   key: {
     fields: ["characterId", "id"],
     derive: ({ characterId, id }) => JSON.stringify([characterId, id]),
   },
-  schema: Outfit,
+  schema: OutfitModel.schema,
   error: CharacterPersistenceError,
+})
+
+const characterKey = "id"
+
+const CharacterModel = Model.make("Character", {
+  version: 1,
+  key: Character.fields[characterKey],
+  schema: Character,
 })
 
 /**
@@ -41,8 +64,8 @@ export const OutfitRow = EventRow.make("OutfitRow.v1", {
  * The tag is versioned because persisted payloads outlive the code.
  */
 export const CharacterRow = EventRow.make("CharacterRow.v1", {
-  key: "id",
-  schema: Character,
+  key: characterKey,
+  schema: CharacterModel.schema,
   error: CharacterPersistenceError,
 })
 
@@ -51,18 +74,61 @@ export const CharacterDocumentUpdated = Schema.Struct({
   characterId: Character.fields.id,
   update: Schema.Uint8Array,
 })
-type CharacterDocumentedPayload = typeof CharacterDocumentUpdated.Type
+const CharacterDocumentEvent = {
+  tag: "CharacterDocumentUpdated.v1" as const,
+  primaryKey: (payload: typeof CharacterDocumentUpdated.Type) =>
+    payload.characterId,
+  payload: CharacterDocumentUpdated,
+  success: Schema.Void,
+  error: Schema.Never,
+}
 
+export const WriteCharacter = Mutation.make(CharacterRow.tag, {
+  version: 1,
+  event: CharacterRow,
+})
+
+export const WriteOutfit = Mutation.make(OutfitRow.tag, {
+  version: 1,
+  event: OutfitRow,
+})
+
+export const UpdateCharacterDocument = Mutation.make(
+  CharacterDocumentEvent.tag,
+  { version: 1, event: CharacterDocumentEvent },
+)
+
+export const ReadCharacter = Query.make("ReadCharacter", {
+  success: Schema.Option(CharacterModel.schema),
+})
+
+export const ReadCharacterInitialized = Query.make("ReadCharacterInitialized", {
+  success: Schema.Boolean,
+})
+
+export const ReadOutfit = Query.make("ReadOutfit", {
+  payload: OutfitModel.key,
+  success: Schema.UndefinedOr(OutfitModel.schema),
+})
+
+export const ListOutfits = Query.make("ListOutfits", {
+  success: Schema.Array(OutfitModel.schema),
+})
+
+export const CharacterDefinition = Definition.make({
+  version: 1,
+  models: [CharacterModel, OutfitModel],
+  mutations: [WriteCharacter, WriteOutfit, UpdateCharacterDocument],
+  queries: [ReadCharacter, ReadCharacterInitialized, ReadOutfit, ListOutfits],
+})
+
+// The server descriptor and native row compactors take one EventGroup.
 export const CharacterEvents = EventGroup.empty
   .add(CharacterRow)
   .add(OutfitRow)
-  .add({
-    tag: "CharacterDocumentUpdated.v1",
-    primaryKey: (payload) => payload.characterId,
-    payload: CharacterDocumentUpdated,
-  })
+  .add(CharacterDocumentEvent)
 
-export const CharacterLog = EventLog.schema(CharacterEvents)
+export const CharacterLog = Definition.eventLogSchema(CharacterDefinition)
 
 /**
  * Built-in EventRow compaction, registered on client and server. Drops row entries that
@@ -80,14 +146,8 @@ export const CharacterCompaction = EventRow.compaction(
  * Register only on the unencrypted server backlog compactor; this writes a new
  * entry and is intentionally not safe for remote-history compaction.
  */
-const CharacterDocumentEvents = EventGroup.empty.add({
-  tag: "CharacterDocumentUpdated.v1" as const,
-  primaryKey: (payload: CharacterDocumentedPayload) => payload.characterId,
-  payload: CharacterDocumentUpdated,
-})
-
 export const CharacterDocumentCompaction = EventLog.groupCompaction(
-  CharacterDocumentEvents,
+  UpdateCharacterDocument.eventGroup,
   ({ entries, events, write, forward }) => {
     if (events.length < 2) {
       const first = entries[0]

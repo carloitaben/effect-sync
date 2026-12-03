@@ -1,5 +1,6 @@
 import { expect, it } from "@effect/vitest"
 import * as Context from "effect/Context"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import { SchemaBinary } from "effect/encoding"
 import { EventJournal, EventLog, EventLogRemote } from "effect/eventlog"
@@ -16,12 +17,12 @@ import {
   CharacterDocumentCompaction,
   CharacterDocumentUpdated,
 } from "../src/character/Character.ts"
+import * as BrowserReplica from "../src/replication/BrowserReplica.ts"
 import {
   inspectPendingEntries,
   makeAppliedEntries,
   makeJournalReplay,
 } from "../src/replication/JournalReplay.ts"
-import * as Replica from "../src/replication/Replica.ts"
 import { replicaAddressForDatabase } from "../src/replication/ReplicaPlatform.ts"
 import * as CharacterReplica from "../src/sync/CharacterReplica.ts"
 
@@ -37,6 +38,7 @@ const localPlatform = (journal: EventJournal.EventJournal["Service"]) =>
     )
     const session = Context.get(sessionContext, KeyValueStore.KeyValueStore)
     const hints = yield* Queue.dropping<void>(1)
+    const registry = yield* Deferred.make<EventLog.Registry["Service"]>()
     return {
       platform: {
         resolveAddress: replicaAddressForDatabase,
@@ -49,9 +51,16 @@ const localPlatform = (journal: EventJournal.EventJournal["Service"]) =>
           effect: Effect.Effect<A, E>,
         ) => effect,
         registerIdentity: () => Effect.void,
-        remote: () => Layer.effect(EventLogRemote.EventLogRemote, Effect.never),
+        remote: () =>
+          Layer.effect(
+            EventLogRemote.EventLogRemote,
+            Effect.flatMap(EventLog.Registry, (value) =>
+              Deferred.succeed(registry, value),
+            ).pipe(Effect.andThen(Effect.never)),
+          ),
       } satisfies CharacterReplica.ReplicaPlatform,
       signal: () => Queue.offer(hints, undefined),
+      remoteRegistry: Deferred.await(registry),
     }
   })
 
@@ -61,25 +70,33 @@ const encodedUpdate = (update: Uint8Array) =>
     update,
   })
 
-const open = (
-  definition: typeof CharacterReplica.definition,
-  platform: CharacterReplica.ReplicaPlatform,
-) =>
+const open = (platform: CharacterReplica.ReplicaPlatform, cold = true) =>
   Effect.gen(function* () {
     const scope = yield* Scope.make()
-    const opened = yield* Replica.open(definition, config, platform).pipe(
-      Scope.provide(scope),
+    const owner = CharacterReplica.owner(
+      Layer.succeed(BrowserReplica.Owner, { userId: config.userId, platform }),
+      config.characterId,
     )
-    const services = Context.get(
-      opened.context,
-      CharacterReplica.CharacterReplicaService,
-    )
-    return {
-      ...opened,
+    const bound = cold
+      ? owner
+      : Layer.effect(
+          BrowserReplica.BoundOwner,
+          Effect.map(
+            BrowserReplica.BoundOwner,
+            ({
+              account,
+              config: { coldReplayCompaction: _omit, ...config },
+            }) => ({
+              account,
+              config,
+            }),
+          ),
+        ).pipe(Layer.provide(owner))
+    const context = yield* Layer.buildWithScope(
+      CharacterReplica.layer(bound, config.characterId),
       scope,
-      doc: services.doc,
-      docStats: services.docStats,
-    }
+    )
+    return { ...Context.get(context, CharacterReplica.Local), scope }
   })
 
 it.live(
@@ -116,19 +133,15 @@ it.live(
       )
       const rawEnvironment = yield* localPlatform(journal)
       const coldEnvironment = yield* localPlatform(journal)
-      const { coldReplayCompaction: _coldReplayCompaction, ...rawDefinition } =
-        CharacterReplica.definition
-      const raw = yield* open(rawDefinition, rawEnvironment.platform)
-      const cold = yield* open(
-        CharacterReplica.definition,
-        coldEnvironment.platform,
-      )
+      const raw = yield* open(rawEnvironment.platform, false)
+      const cold = yield* open(coldEnvironment.platform)
 
       expect((yield* raw.docStats).applied).toBe(2)
       expect((yield* cold.docStats).applied).toBe(1)
       expect(raw.doc.getText("bio").toJSON()).toBe("cold replay")
       expect(cold.doc.getText("bio").toJSON()).toBe("cold replay")
-      expect(cold.registry.compactors.has("CharacterDocumentUpdated.v1")).toBe(
+      const remoteRegistry = yield* coldEnvironment.remoteRegistry
+      expect(remoteRegistry.compactors.has("CharacterDocumentUpdated.v1")).toBe(
         false,
       )
       expect(
@@ -141,16 +154,10 @@ it.live(
       ).toEqual(originalPending.map((entry) => entry.idString).sort())
 
       const rawRefreshed = yield* Stream.runHead(
-        Context.get(
-          raw.context,
-          CharacterReplica.CharacterReplicaService,
-        ).docStatsChanges.pipe(Stream.filter((stats) => stats.applied >= 3)),
+        raw.docStatsChanges.pipe(Stream.filter((stats) => stats.applied >= 3)),
       ).pipe(Effect.forkScoped)
       const coldRefreshed = yield* Stream.runHead(
-        Context.get(
-          cold.context,
-          CharacterReplica.CharacterReplicaService,
-        ).docStatsChanges.pipe(Stream.filter((stats) => stats.applied >= 2)),
+        cold.docStatsChanges.pipe(Stream.filter((stats) => stats.applied >= 2)),
       ).pipe(Effect.forkScoped)
       const thirdPayload = yield* encodedUpdate(thirdUpdate)
       yield* journal.write({
@@ -180,10 +187,7 @@ it.live(
 
       yield* Scope.close(cold.scope, Exit.void)
       yield* Scope.close(raw.scope, Exit.void)
-      const restarted = yield* open(
-        CharacterReplica.definition,
-        coldEnvironment.platform,
-      )
+      const restarted = yield* open(coldEnvironment.platform)
       expect((yield* restarted.docStats).applied).toBe(1)
       expect(restarted.doc.getText("bio").toJSON()).toBe("cold replay!")
       expect(
@@ -191,7 +195,29 @@ it.live(
           .map((entry) => entry.idString)
           .sort(),
       ).toEqual(afterThird.map((entry) => entry.idString).sort())
+
+      expect(restarted.doc).not.toBe(cold.doc)
+      const persisted = yield* Stream.runHead(
+        restarted.docStatsChanges.pipe(
+          Stream.filter((stats) => stats.persisted === 1),
+        ),
+      ).pipe(Effect.forkScoped)
+      restarted.doc.getText("bio").insert(12, " Again.")
+      yield* Fiber.join(persisted)
+      const restartedStats = yield* restarted.docStats
+      expect(restartedStats).toMatchObject({
+        captured: 1,
+        persisted: 1,
+        pendingDurable: 0,
+      })
+      const finalEntries = yield* journal.entries
+      expect(finalEntries).toHaveLength(4)
       yield* Scope.close(restarted.scope, Exit.void)
+
+      const final = yield* open(coldEnvironment.platform)
+      expect(final.doc.getText("bio").toJSON()).toBe("cold replay! Again.")
+      expect((yield* final.docStats).applied).toBe(1)
+      yield* Scope.close(final.scope, Exit.void)
     }),
 )
 

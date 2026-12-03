@@ -3,20 +3,16 @@ import * as Context from "effect/Context"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import { Base64 } from "effect/encoding"
-import { EventJournal, EventLog, EventLogRemote } from "effect/eventlog"
-import * as Exit from "effect/Exit"
+import { EventJournal, EventLogRemote } from "effect/eventlog"
 import * as Fiber from "effect/Fiber"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as KeyValueStore from "effect/persistence/KeyValueStore"
-import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
-import * as SubscriptionRef from "effect/SubscriptionRef"
 import { TestClock } from "effect/testing"
-import { CharacterRow } from "../src/character/Character.ts"
-import * as Replica from "../src/replication/Replica.ts"
 import { replicaAddressForDatabase } from "../src/replication/ReplicaPlatform.ts"
 import * as CharacterReplica from "../src/sync/CharacterReplica.ts"
+import { openReplica } from "./harness.ts"
 
 it.effect("discards a pending count read before a local edit", () =>
   Effect.gen(function* () {
@@ -82,38 +78,30 @@ it.effect("discards a pending count read before a local edit", () =>
       registerIdentity: () => Effect.void,
       remote: () => Layer.effect(EventLogRemote.EventLogRemote, Effect.never),
     }
-    const scope = yield* Scope.make()
-    const replica = yield* Replica.open<
-      CharacterReplica.ReplicaConfig,
-      typeof CharacterReplica.definition.descriptor.events,
-      | CharacterReplica.CharacterReplicaService
-      | CharacterReplica.CharacterReplicaBootstrap,
-      never,
-      EventLog.EventLog | EventLog.Registry
-    >(CharacterReplica.definition, config, platform).pipe(Scope.provide(scope))
+    const replica = yield* openReplica(config, platform)
     yield* Effect.yieldNow
     yield* TestClock.adjust("1 second")
-    expect((yield* SubscriptionRef.get(replica.sync)).pending).toBe(0)
+    expect((yield* replica.sync).pending).toBe(0)
 
     armed = true
     yield* TestClock.adjust("1 second")
     yield* Deferred.await(staleStarted)
     const patch = yield* replica
-      .client(CharacterRow.patch(config.characterId, { name: "Offline edit" }))
+      .patch({ name: "Offline edit" })
       .pipe(Effect.forkScoped)
     yield* Deferred.await(freshStarted)
-    expect((yield* SubscriptionRef.get(replica.sync)).pending).toBeUndefined()
+    expect((yield* replica.sync).pending).toBeUndefined()
     yield* Deferred.succeed(releaseStale, undefined)
     yield* TestClock.adjust("1 second")
     // The following poll proves the old refresh finished, without letting a
     // fresh count overwrite an incorrectly published stale zero.
     yield* Deferred.await(nextPollStarted)
-    expect((yield* SubscriptionRef.get(replica.sync)).pending).toBeUndefined()
+    expect((yield* replica.sync).pending).toBeUndefined()
     yield* Deferred.succeed(releaseFresh, undefined)
     yield* Fiber.join(patch)
-    expect((yield* SubscriptionRef.get(replica.sync)).pending).toBe(1)
+    expect((yield* replica.sync).pending).toBe(1)
     const pending = yield* replica.countPending
     expect(pending).toBe(1)
-    yield* Scope.close(scope, Exit.void)
+    yield* replica.close
   }).pipe(Effect.scoped),
 )

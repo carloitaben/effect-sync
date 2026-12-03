@@ -8,11 +8,11 @@ import { demoAccounts } from "../auth/demoAccounts.ts"
 import { CharacterRow, storeIdFor } from "../character/Character.ts"
 import { DEV_CHARACTERS, DEV_ROLES, DEV_USERS } from "../dev/fixtures.ts"
 import { ApplicationLog } from "../EventLog.ts"
+import { layerStore } from "./ApplicationReplicaServer.ts"
 import * as Database from "./db/Database.ts"
 import { characterAccess, characters } from "./db/schema.ts"
 import { SqliteFile } from "./db/SqliteFile.ts"
 import { EventLogStorage } from "./Server.ts"
-import { ServerHandlers } from "./ServerHandlers.ts"
 
 const seed = Effect.gen(function* () {
   const db = yield* Database.Database
@@ -64,8 +64,7 @@ const seedLayer = (filename: string, authConfig: Auth.AuthConfig) => {
   const shared = Auth.layer(authConfig).pipe(
     Layer.provideMerge(Database.layerFile(filename)),
   )
-  return ServerHandlers.pipe(
-    Layer.provideMerge(EventLogServerUnencrypted.layerServer),
+  return layerStore.pipe(
     Layer.provide(EventLogStorage),
     Layer.provideMerge(shared),
   )

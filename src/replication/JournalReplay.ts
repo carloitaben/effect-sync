@@ -1,6 +1,7 @@
 import * as Data from "effect/Data"
 import * as Effect from "effect/Effect"
 import { EventJournal, EventLog } from "effect/eventlog"
+import * as MutableHashSet from "effect/MutableHashSet"
 import * as Queue from "effect/Queue"
 import * as Stream from "effect/Stream"
 import { makeJournalHintStream } from "../sync/JournalHints.ts"
@@ -11,11 +12,12 @@ import { makeJournalHintStream } from "../sync/JournalHints.ts"
  * not yet observed by this projection.
  */
 export const makeAppliedEntries = () => {
-  const entries = new Set<string>()
+  const entries = MutableHashSet.empty<string>()
   return {
-    has: (entry: EventJournal.Entry) => entries.has(entry.idString),
+    has: (entry: EventJournal.Entry) =>
+      MutableHashSet.has(entries, entry.idString),
     mark: (entry: EventJournal.Entry) =>
-      Effect.sync(() => entries.add(entry.idString)),
+      Effect.sync(() => MutableHashSet.add(entries, entry.idString)),
   }
 }
 
@@ -165,10 +167,8 @@ export const inspectPendingEntries = (
       Effect.fail(new PendingInspection({ entries })),
     )
     .pipe(
-      Effect.as([] as ReadonlyArray<EventJournal.Entry>),
-      Effect.catchIf(
-        (error): error is PendingInspection =>
-          error instanceof PendingInspection,
-        (error) => Effect.succeed(error.entries),
+      Effect.as<ReadonlyArray<EventJournal.Entry>>([]),
+      Effect.catchTag("PendingInspection", (error) =>
+        Effect.succeed(error.entries),
       ),
     )

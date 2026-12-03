@@ -66,9 +66,9 @@ const decodeEventGroupEntry = <Group extends EventGroup.AnyWithProps>(
     return failReplicaDecode(entry)
   const event = events.events[entry.event]
   if (event === undefined) return failReplicaDecode(entry)
-  // SchemaBinary's indexed heterogeneous event lookup widens its decoder
-  // environment to unknown. The group is retained here, and this one private
-  // boundary restores exactly the group requirement, covered by serviceful tests.
+  // EventGroup's string lookup exposes Event.Any here, erasing the payload's
+  // decoding services. Even a generic Events lookup cannot prove they are
+  // included in native Event.ServicesServer<Events>'s conditional type.
   // oxlint-disable effecttsgo/unsafe-effect-type-assertion, effecttsgo/any-unknown-in-error-context
   const decoded = decodeNativeEvent(event, entry.payload) as Effect.Effect<
     { readonly primaryKey: string; readonly payload: unknown },
@@ -78,6 +78,8 @@ const decodeEventGroupEntry = <Group extends EventGroup.AnyWithProps>(
   // oxlint-enable effecttsgo/unsafe-effect-type-assertion, effecttsgo/any-unknown-in-error-context
   return decoded.pipe(
     Effect.map(
+      // The record is keyed by the native event tag, but its type exposes
+      // neither the key-to-event mapping nor the matching decoded payload.
       (value) =>
         ({
           ...value,
@@ -108,9 +110,7 @@ export interface ReplicaDescriptor<Group extends EventGroup.AnyWithProps> {
   ) => Effect.Effect<boolean, never, EventGroup.ServicesServer<Group>>
 }
 
-export const makeReplicaDescriptor = <
-  Group extends EventGroup.AnyWithProps,
->(options: {
+export const make = <Group extends EventGroup.AnyWithProps>(options: {
   readonly store: {
     readonly make: (
       key: string,
@@ -121,11 +121,11 @@ export const makeReplicaDescriptor = <
   }
   readonly events: Group
   /** Additional domain membership checks after decoding and native key derivation. */
-  readonly validateEntry?: (
-    entry: ReplicaEntry,
-    decoded: Event.TaggedPayload<EventGroup.Events<Group>>,
-    resourceKey: string,
-  ) => boolean
+  readonly validateEntry?: (input: {
+    readonly entry: ReplicaEntry
+    readonly event: Event.TaggedPayload<EventGroup.Events<Group>>
+    readonly resourceKey: string
+  }) => boolean
 }): ReplicaDescriptor<Group> => {
   const parseKey = Schema.decodeUnknownOption(options.store.keySchema)
   const makeKey = Schema.decodeUnknownSync(options.store.keySchema)
@@ -160,7 +160,11 @@ export const makeReplicaDescriptor = <
         (result) =>
           Result.isSuccess(result) &&
           result.success.primaryKey === entry.primaryKey &&
-          (options.validateEntry?.(entry, result.success.event, resourceKey) ??
+          (options.validateEntry?.({
+            entry,
+            event: result.success.event,
+            resourceKey,
+          }) ??
             true),
       )
     },

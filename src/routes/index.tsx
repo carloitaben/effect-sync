@@ -7,11 +7,17 @@ import * as Fiber from "effect/Fiber"
 import * as AsyncResult from "effect/reactivity/AsyncResult"
 import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
-import { Suspense, use, useEffect, useRef, useState } from "react"
+import { Suspense, use, useEffect, useMemo, useRef, useState } from "react"
 import { browser } from "react-dom"
 import { AccessManager } from "../auth/AccessManager.tsx"
 import type { PermissionStatus } from "../auth/PermissionStatus.ts"
 import * as AuthState from "../auth/State.ts"
+import {
+  bookmarkStoreIdFor,
+  BookmarkRow,
+  ReadBookmarks,
+  WriteBookmark,
+} from "../bookmarks/Bookmarks.ts"
 import { BookmarksPanel } from "../bookmarks/BookmarksPanel.tsx"
 import { DirectoryQuery } from "../directory/Directory.ts"
 import { DirectoryPanel } from "../directory/DirectoryPanel.tsx"
@@ -372,11 +378,14 @@ function LoadedDirectoryBookmarks(props: {
   pendingIDs: ReadonlySet<string>
   refresh: () => void
 }) {
-  const rows = useAtomValue(replicaAtoms.bookmarks.rows(props.account))
-  const [setResult, set] = useAtom(replicaAtoms.bookmarks.set(props.account))
-  const [removeResult, remove] = useAtom(
-    replicaAtoms.bookmarks.remove(props.account),
+  const bookmarks = replicaAtoms.bookmarks(props.account)
+  const spaceId = bookmarkStoreIdFor(props.account.userId)
+  const rows = useAtomValue(bookmarks.query(spaceId, ReadBookmarks)(undefined))
+  const mutation = useMemo(
+    () => bookmarks.mutation(spaceId, WriteBookmark),
+    [bookmarks, spaceId],
   )
+  const [writeResult, write] = useAtom(mutation)
   if (!AsyncResult.isSuccess(rows)) {
     return (
       <>
@@ -404,10 +413,9 @@ function LoadedDirectoryBookmarks(props: {
     <LoadedDirectoryBookmarksReady
       {...props}
       bookmarks={rows.value}
-      setBookmark={set}
-      removeBookmark={remove}
-      setResult={setResult}
-      removeResult={removeResult}
+      setBookmark={(bookmark) => write(BookmarkRow.set(bookmark).payload)}
+      removeBookmark={(id) => write(BookmarkRow.remove(id).payload)}
+      writeResult={writeResult}
     />
   )
 }
@@ -427,22 +435,17 @@ function LoadedDirectoryBookmarksReady(props: {
   bookmarks: ReadonlyMap<string, import("../bookmarks/Bookmarks.ts").Bookmark>
   setBookmark: (bookmark: import("../bookmarks/Bookmarks.ts").Bookmark) => void
   removeBookmark: (characterId: string) => void
-  setResult: import("effect/reactivity/AsyncResult").AsyncResult<void, unknown>
-  removeResult: import("effect/reactivity/AsyncResult").AsyncResult<
+  writeResult: import("effect/reactivity/AsyncResult").AsyncResult<
     void,
     unknown
   >
 }) {
   return (
     <>
-      {AsyncResult.isFailure(props.setResult) && (
+      {AsyncResult.isFailure(props.writeResult) && (
         <p role="alert">
-          Could not save bookmark: {describeCause(props.setResult.cause)}
-        </p>
-      )}
-      {AsyncResult.isFailure(props.removeResult) && (
-        <p role="alert">
-          Could not remove bookmark: {describeCause(props.removeResult.cause)}
+          Could not save or remove bookmark:{" "}
+          {describeCause(props.writeResult.cause)}
         </p>
       )}
       <DirectoryPanel

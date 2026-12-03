@@ -3,7 +3,7 @@ import * as Schema from "effect/Schema"
 import { describe, expect, it } from "vitest"
 import { BookmarksDescriptor } from "../src/bookmarks/BookmarksDescriptor.ts"
 import { CharacterDescriptor } from "../src/character/CharacterDescriptor.ts"
-import { ApplicationEvents } from "../src/EventLog.ts"
+import { ApplicationLog } from "../src/EventLog.ts"
 import { PreferencesDescriptor } from "../src/preferences/PreferencesDescriptor.ts"
 import { ApplicationReplicaContracts } from "../src/replication/ApplicationReplicaContract.ts"
 import type { ReplicaDescriptor } from "../src/replication/ReplicaDescriptor.ts"
@@ -46,10 +46,12 @@ void (0 as unknown as DescriptorKeepsEventGroup)
 describe("replica descriptor resources", () => {
   it("includes every contract event in the shared application wire schema", () => {
     const expected = Object.values(ApplicationReplicaContracts)
-      .flatMap((contract) => Object.keys(contract.events.events))
+      .flatMap(({ descriptor }) => Object.keys(descriptor.events.events))
       .sort()
 
-    expect(Object.keys(ApplicationEvents.events).sort()).toEqual(expected)
+    expect(
+      ApplicationLog.groups.flatMap(({ events }) => Object.keys(events)).sort(),
+    ).toEqual(expected)
   })
 
   it.each([

@@ -1,15 +1,22 @@
 import { describe, expect, it } from "@effect/vitest"
-import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as SchemaBinary from "effect/encoding/SchemaBinary"
 import { EventJournal } from "effect/eventlog"
-import * as Exit from "effect/Exit"
+import * as Layer from "effect/Layer"
+import * as KeyValueStore from "effect/persistence/KeyValueStore"
+import { AtomRegistry } from "effect/reactivity"
+import * as AsyncResult from "effect/reactivity/AsyncResult"
 import * as Schema from "effect/Schema"
-import * as Scope from "effect/Scope"
-import { BookmarkRow } from "../src/bookmarks/Bookmarks.ts"
+import {
+  BookmarkRow,
+  ReadBookmarks,
+  WriteBookmark,
+} from "../src/bookmarks/Bookmarks.ts"
 import { BookmarksDescriptor } from "../src/bookmarks/BookmarksDescriptor.ts"
 import * as BookmarksReplica from "../src/bookmarks/BookmarksReplica.ts"
+import * as BrowserReplica from "../src/replication/BrowserReplica.ts"
 import * as Replica from "../src/replication/Replica.ts"
+import * as ReplicaAtom from "../src/replication/ReplicaAtom.ts"
 import type { ReplicaPlatform } from "../src/replication/ReplicaPlatform.ts"
 import {
   check,
@@ -26,24 +33,62 @@ const bookmarkPayload = Schema.encodeSync(
   SchemaBinary.toCodec(BookmarkRow.payload),
 )(BookmarkRow.set(bookmark).payload)
 
-const withScope = <A, E, R>(effect: Effect.Effect<A, E, R | Scope.Scope>) =>
-  Effect.gen(function* () {
-    const scope = yield* Scope.make()
-    const value = yield* effect.pipe(Scope.provide(scope))
-    return { value, close: Scope.close(scope, Exit.void) }
-  })
-
-class BookmarkTestReplicaError extends Schema.TaggedError<
-  BookmarkTestReplicaError,
-  { readonly brand: unique symbol }
->()("BookmarkTestReplicaError", {
-  cause: Schema.Unknown,
-}) {}
-
 const openBookmarkReplica = (userId: string, platform: ReplicaPlatform) =>
-  Replica.open(BookmarksReplica.definition, userId, platform).pipe(
-    Effect.mapError((cause) => new BookmarkTestReplicaError({ cause })),
-  )
+  Effect.gen(function* () {
+    const graph = ReplicaAtom.make(
+      BookmarksReplica.layer(
+        Layer.succeed(BrowserReplica.Owner, { userId, platform }),
+      ),
+    )
+    const space = BookmarksDescriptor.resource.make(userId)
+    const rows = graph.query(space, ReadBookmarks)(undefined)
+    const write = graph.mutation(space, WriteBookmark)
+    const registry = AtomRegistry.make()
+    const close = Effect.sync(() => registry.dispose())
+    yield* Effect.addFinalizer(() => close)
+    registry.mount(rows)
+    const expectRows = (expected: ReadonlyArray<typeof bookmark>) =>
+      eventually(
+        check(() =>
+          expect(registry.get(rows)).toMatchObject({
+            _tag: "Success",
+            value: new Map(
+              expected.map((bookmark) => [bookmark.characterId, bookmark]),
+            ),
+          }),
+        ),
+      )
+    yield* eventually(
+      check(() => expect(AsyncResult.isSuccess(registry.get(rows))).toBe(true)),
+    )
+    const identity = yield* KeyValueStore.KeyValueStore.use((storage) =>
+      Replica.readExistingIdentity(
+        storage,
+        `bookmarks-eventlog-identity:${userId}`,
+      ),
+    ).pipe(Effect.provide(platform.persistent))
+    if (identity === undefined)
+      return yield* Effect.die("Missing bookmark identity")
+    const { database } = platform.resolveAddress(
+      BookmarksDescriptor.resource.journalDatabase(userId),
+    )
+    const entries = EventJournal.EventJournal.use(
+      (journal) => journal.entries,
+    ).pipe(
+      // The test platform widens journal acquisition failure to unknown.
+      // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context
+      Effect.provide(platform.journal(database)),
+      Effect.orDie,
+    )
+    return {
+      publicKey: identity.publicKey,
+      entries,
+      expectRows,
+      write: (payload: typeof BookmarkRow.payload.Type) =>
+        Effect.sync(() => registry.set(write, payload)),
+      close,
+    }
+  })
 
 describe("Bookmark EventLog integration", () => {
   it.live(
@@ -56,44 +101,28 @@ describe("Bookmark EventLog integration", () => {
         const ownerDevice = yield* makeDevice(server)
         const otherDevice = yield* makeDevice(server)
         const bobDevice = yield* makeDevice(server)
-        const owner = yield* withScope(
-          openBookmarkReplica("alice", ownerDevice.platform),
+        const owner = yield* openBookmarkReplica("alice", ownerDevice.platform)
+        const otherAccount = yield* openBookmarkReplica(
+          "alice",
+          otherDevice.platform,
         )
-        const otherAccount = yield* withScope(
-          openBookmarkReplica("alice", otherDevice.platform),
-        )
-        const bob = yield* withScope(
-          openBookmarkReplica("bob", bobDevice.platform),
-        )
-
-        const ownerBookmarks = Context.get(
-          owner.value.context,
-          BookmarksReplica.Bookmarks,
-        )
-        const otherBookmarks = Context.get(
-          otherAccount.value.context,
-          BookmarksReplica.Bookmarks,
-        )
-        const bobBookmarks = Context.get(
-          bob.value.context,
-          BookmarksReplica.Bookmarks,
-        )
-        yield* ownerBookmarks.set(bookmark)
-        yield* eventually(
-          Effect.flatMap(otherBookmarks.get(bookmarkId), (saved) =>
-            check(() => expect(saved).toEqual(bookmark)),
-          ),
-        )
-        const bobBookmark = yield* bobBookmarks.get(bookmarkId)
-        expect(bobBookmark).toBeUndefined()
+        const bob = yield* openBookmarkReplica("bob", bobDevice.platform)
+        yield* owner.write(BookmarkRow.set(bookmark).payload)
+        yield* owner.expectRows([bookmark])
+        yield* otherAccount.expectRows([bookmark])
+        yield* bob.expectRows([])
+        const ownerEntries = yield* owner.entries
+        expect(ownerEntries).toMatchObject([
+          { event: BookmarkRow.tag, primaryKey: bookmarkId },
+        ])
 
         const aliceStore = BookmarksDescriptor.resource.make("alice")
         const bobStore = BookmarksDescriptor.resource.make("bob")
-        const aliceKey = owner.value.identity.publicKey
+        const aliceKey = owner.publicKey
         expect(
           (yield* server.current.authorization
             .authorizeRead({
-              publicKey: bob.value.identity.publicKey,
+              publicKey: bob.publicKey,
               storeId: aliceStore,
             })
             .pipe(Effect.result))._tag,
@@ -101,7 +130,7 @@ describe("Bookmark EventLog integration", () => {
         expect(
           (yield* server.current.authorization
             .authorizeWrite({
-              publicKey: bob.value.identity.publicKey,
+              publicKey: bob.publicKey,
               storeId: aliceStore,
               entries: [],
             })
@@ -152,40 +181,34 @@ describe("Bookmark EventLog integration", () => {
         // its durable EventLog history.
         server.current = yield* startServer(filename)
         const reloadedDevice = yield* makeDevice(server)
-        const reloaded = yield* withScope(
-          openBookmarkReplica("alice", reloadedDevice.platform),
+        const reloaded = yield* openBookmarkReplica(
+          "alice",
+          reloadedDevice.platform,
         )
-        const reloadedBookmarks = Context.get(
-          reloaded.value.context,
-          BookmarksReplica.Bookmarks,
-        )
-        yield* eventually(
-          Effect.flatMap(reloadedBookmarks.get(bookmarkId), (saved) =>
-            check(() => expect(saved).toEqual(bookmark)),
-          ),
-        )
+        yield* reloaded.expectRows([bookmark])
         const reloadedPeerDevice = yield* makeDevice(server)
-        const reloadedPeer = yield* withScope(
-          openBookmarkReplica("alice", reloadedPeerDevice.platform),
+        const reloadedPeer = yield* openBookmarkReplica(
+          "alice",
+          reloadedPeerDevice.platform,
         )
-        const reloadedPeerBookmarks = Context.get(
-          reloadedPeer.value.context,
-          BookmarksReplica.Bookmarks,
-        )
-        yield* eventually(
-          Effect.flatMap(reloadedPeerBookmarks.get(bookmarkId), (saved) =>
-            check(() => expect(saved).toEqual(bookmark)),
-          ),
-        )
+        yield* reloadedPeer.expectRows([bookmark])
         // The account owner can remove the dangling reference through EventLog too.
-        yield* reloadedBookmarks.remove(bookmarkId)
-        yield* eventually(
-          Effect.flatMap(reloadedPeerBookmarks.get(bookmarkId), (saved) =>
-            check(() => expect(saved).toBeUndefined()),
-          ),
-        )
+        yield* reloaded.write(BookmarkRow.remove(bookmarkId).payload)
+        yield* reloaded.expectRows([])
+        yield* reloadedPeer.expectRows([])
         yield* reloaded.close
         yield* reloadedPeer.close
+        // Reopen the same device journal and rebuild its projection from the
+        // original set/remove events and native compactor.
+        const replayed = yield* openBookmarkReplica(
+          "alice",
+          reloadedPeerDevice.platform,
+        )
+        yield* replayed.expectRows([])
+        const replayedEntries = yield* replayed.entries
+        expect(replayedEntries).toHaveLength(2)
+        expect(replayed.publicKey).toBe(reloadedPeer.publicKey)
+        yield* replayed.close
         yield* server.current.close
       }),
   )

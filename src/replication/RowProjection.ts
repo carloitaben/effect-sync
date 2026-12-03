@@ -29,11 +29,21 @@ export interface RowProjectionView<Row, Key> {
   readonly changes: Stream.Stream<ReadonlyArray<Row>>
 }
 
+export interface RowProjection<Row, Key> extends RowProjectionView<Row, Key> {
+  readonly ref: SubscriptionRef.SubscriptionRef<ReadonlyMap<Key, Row>>
+  readonly view: RowProjectionView<Row, Key>
+  readonly set: (row: Row) => Effect.Effect<void>
+  readonly patch: (key: Key, fields: Partial<Row>) => Effect.Effect<void>
+  readonly remove: (key: Key) => Effect.Effect<void>
+}
+
 /**
  * In-memory projection for keyed EventRow data. The row descriptor remains the
  * source of truth for event/key types; this adapter owns only projection rules.
  */
-export const makeMapProjection = <Row, Key>(keyOf: (row: Row) => Key) =>
+export const makeMapProjection = <Row, Key>(
+  keyOf: (row: Row) => Key,
+): Effect.Effect<RowProjection<Row, Key>> =>
   Effect.gen(function* () {
     const ref = yield* SubscriptionRef.make<ReadonlyMap<Key, Row>>(new Map())
 

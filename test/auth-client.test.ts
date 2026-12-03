@@ -11,7 +11,6 @@ import * as Scope from "effect/Scope"
 import { HttpFailure } from "../src/auth/Client.ts"
 import * as Client from "../src/auth/Client.ts"
 import { demoAccounts } from "../src/auth/demoAccounts.ts"
-import { ApplicationReplicaImplementationLayer } from "../src/server/ApplicationReplicaServer.ts"
 import * as Server from "../src/server/Server.ts"
 import { prepareDatabase, tempDbFile, testAuthConfig } from "./harness.ts"
 
@@ -46,14 +45,7 @@ const withHttpServer = <A, E>(
       const baseURL = `http://localhost:${port}`
       const scope = yield* Scope.make()
       yield* Layer.buildWithScope(
-        Server.layer(
-          {
-            filename,
-            port,
-            auth: { ...testAuthConfig, baseURL },
-          },
-          ApplicationReplicaImplementationLayer,
-        ),
+        Server.layer({ filename, port, auth: { ...testAuthConfig, baseURL } }),
         scope,
       )
       yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))

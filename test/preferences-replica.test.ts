@@ -1,3 +1,4 @@
+import { describe, expect, it } from "@effect/vitest"
 import * as Context from "effect/Context"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -9,11 +10,17 @@ import * as KeyValueStore from "effect/persistence/KeyValueStore"
 import * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import * as Stream from "effect/Stream"
-import { describe, expect, it } from "vitest"
+import * as TestClock from "effect/testing/TestClock"
 import * as Preferences from "../src/preferences/Preferences.ts"
+import * as BrowserReplica from "../src/replication/BrowserReplica.ts"
 import * as Replica from "../src/replication/Replica.ts"
-import { replicaAddressForDatabase } from "../src/replication/ReplicaPlatform.ts"
+import {
+  replicaAddressForDatabase,
+  type ReplicaPlatform,
+} from "../src/replication/ReplicaPlatform.ts"
+import * as CharacterReplica from "../src/sync/CharacterReplica.ts"
 import * as PreferencesReplica from "../src/sync/PreferencesReplica.ts"
+import { check, eventually } from "./harness.ts"
 
 const makePlatform = Effect.sync(() => {
   const journals = new Map<string, EventJournal.EventJournal["Service"]>()
@@ -22,7 +29,7 @@ const makePlatform = Effect.sync(() => {
   let activeJournals = 0
   let remoteStarts = 0
   let remoteStops = 0
-  let registrations = 0
+  const registrations: Array<{ userId: string; publicKey: string }> = []
   let registrationFailures = 0
   const keyValueStore = KeyValueStore.makeStringOnly({
     get: (key) => Effect.succeed(storage.get(key)),
@@ -64,17 +71,16 @@ const makePlatform = Effect.sync(() => {
         Effect.acquireRelease(
           Effect.sync(() => {
             remoteStarts++
-            return {} as EventLogRemote.EventLogRemote["Service"]
           }),
           () => Effect.sync(() => remoteStops++),
         ).pipe(Effect.andThen(Effect.never)),
       ),
     registerIdentity: (
-      _userId: string,
-      _identity: EventLog.Identity["Service"],
+      userId: string,
+      identity: EventLog.Identity["Service"],
     ) =>
       Effect.suspend(() => {
-        registrations++
+        registrations.push({ userId, publicKey: identity.publicKey })
         if (registrationFailures > 0) {
           registrationFailures--
           return Effect.fail("registration failed")
@@ -90,7 +96,7 @@ const makePlatform = Effect.sync(() => {
     activeJournals: () => activeJournals,
     remoteStarts: () => remoteStarts,
     remoteStops: () => remoteStops,
-    registrations: () => registrations,
+    registrations,
     failRegistrations: (count: number) => {
       registrationFailures = count
     },
@@ -104,26 +110,43 @@ const withScope = <A, E, R>(effect: Effect.Effect<A, E, R | Scope.Scope>) =>
     return { value, close: Scope.close(scope, Exit.void) }
   })
 
-describe("PreferencesReplica through Replica.open", () => {
+const openPreferences = (userId: string, platform: ReplicaPlatform) =>
+  Effect.gen(function* () {
+    const context = yield* Layer.build(
+      PreferencesReplica.layer(
+        Layer.succeed(BrowserReplica.Owner, { userId, platform }),
+      ),
+    )
+    return yield* Context.get(context, BrowserReplica.Service).space(
+      Preferences.preferenceStoreIdFor(userId),
+    )
+  })
+
+describe("replica remote lifecycle", () => {
   it("controls per-replica remote lifecycle and releases it with the scope", async () => {
     const result = await Effect.runPromise(
       Effect.gen(function* () {
         const fixture = yield* makePlatform
         const { platform } = fixture
-        const definition = {
-          ...PreferencesReplica.definition,
-          syncPolicy: {
-            _tag: "Controlled" as const,
-            policy: () => ({
-              _tag: "Controlled" as const,
-              offlineKey: "test-offline:alice",
-            }),
-          },
-        }
         const opened = yield* withScope(
-          Replica.open(definition, "alice", platform),
+          Layer.build(
+            CharacterReplica.layer(
+              CharacterReplica.owner(
+                Layer.succeed(BrowserReplica.Owner, {
+                  userId: "alice",
+                  platform,
+                }),
+                "fox",
+              ),
+              "fox",
+            ),
+          ).pipe(
+            Effect.map((context) =>
+              Context.get(context, BrowserReplica.Controls),
+            ),
+          ),
         )
-        yield* Effect.sleep("10 millis")
+        yield* eventually(check(() => expect(fixture.remoteStarts()).toBe(1)))
         const firstStarts = fixture.remoteStarts()
         yield* opened.value.disconnect
         const stoppedByDisconnect = fixture.remoteStops()
@@ -132,10 +155,9 @@ describe("PreferencesReplica through Replica.open", () => {
         yield* opened.value.connect
         const startsWhileOfflineDenied = fixture.remoteStarts()
         yield* opened.value.setAccessAllowed(true)
-        yield* Effect.sleep("10 millis")
+        yield* eventually(check(() => expect(fixture.remoteStarts()).toBe(2)))
         const startsWhileOffline = fixture.remoteStarts()
         yield* opened.value.connect
-        yield* Effect.sleep("10 millis")
         const startsAfterConnect = fixture.remoteStarts()
         yield* opened.close
         const stopsAfterClose = fixture.remoteStops()
@@ -147,7 +169,7 @@ describe("PreferencesReplica through Replica.open", () => {
           startsWhileOffline,
           startsAfterConnect,
           stopsAfterClose,
-          registrations: fixture.registrations(),
+          registrations: fixture.registrations.length,
         }
       }),
     )
@@ -162,34 +184,30 @@ describe("PreferencesReplica through Replica.open", () => {
     expect(result.stopsAfterClose).toBe(2)
     expect(result.registrations).toBe(2)
   })
+})
 
-  it("retries failed identity registration and stops retrying after scope close", async () => {
-    const result = await Effect.runPromise(
+describe("PreferencesReplica", () => {
+  it.effect(
+    "retries failed identity registration and stops retrying after scope close",
+    () =>
       Effect.gen(function* () {
         const fixture = yield* makePlatform
-        fixture.failRegistrations(1)
+        fixture.failRegistrations(3)
         const opened = yield* withScope(
-          Replica.open(
-            PreferencesReplica.definition,
-            "retry-user",
-            fixture.platform,
-          ),
+          openPreferences("retry-user", fixture.platform),
         )
-        yield* Effect.sleep("650 millis")
-        const attempts = fixture.registrations()
+        yield* TestClock.adjust("600 millis")
+        expect(fixture.registrations).toHaveLength(2)
         yield* opened.close
-        yield* Effect.sleep("20 millis")
-        return { attempts, afterClose: fixture.registrations() }
+        yield* TestClock.adjust("2 seconds")
+        expect(fixture.registrations).toHaveLength(2)
       }),
-    )
-    expect(result.attempts).toBeGreaterThanOrEqual(2)
-    expect(result.afterClose).toBe(result.attempts)
-  })
+  )
 
   it("coordinates account identities, isolates instances, closes scopes, and restores offline writes", async () => {
     const result = await Effect.runPromise(
       Effect.gen(function* () {
-        const { platform, activeJournals } = yield* makePlatform
+        const { platform, activeJournals, registrations } = yield* makePlatform
         const failedLock = yield* Effect.result(
           platform.withIdentityLock("failed-account", Effect.fail("expected")),
         )
@@ -212,48 +230,64 @@ describe("PreferencesReplica through Replica.open", () => {
         )
         const [first, second] = yield* Effect.all(
           [
-            withScope(
-              Replica.open(PreferencesReplica.definition, "alice", platform),
-            ),
-            withScope(
-              Replica.open(PreferencesReplica.definition, "alice", platform),
-            ),
+            withScope(openPreferences("alice", platform)),
+            withScope(openPreferences("alice", platform)),
           ],
           { concurrency: 2 },
         )
-        const other = yield* withScope(
-          Replica.open(PreferencesReplica.definition, "bob", platform),
+        const other = yield* withScope(openPreferences("bob", platform))
+        const readIdentity = (userId: string) =>
+          KeyValueStore.KeyValueStore.use((store) =>
+            Replica.readExistingIdentity(
+              store,
+              `preferences-eventlog-identity:${userId}`,
+            ),
+          ).pipe(Effect.provide(platform.persistent))
+        const aliceIdentity = yield* readIdentity("alice")
+        const bobIdentity = yield* readIdentity("bob")
+        expect(aliceIdentity?.publicKey).toBeDefined()
+        expect(bobIdentity?.publicKey).toBeDefined()
+        expect(aliceIdentity?.publicKey).not.toBe(bobIdentity?.publicKey)
+        yield* eventually(
+          check(() => {
+            expect(
+              registrations.filter(({ userId }) => userId === "alice"),
+            ).toEqual([
+              { userId: "alice", publicKey: aliceIdentity?.publicKey },
+              { userId: "alice", publicKey: aliceIdentity?.publicKey },
+            ])
+          }),
         )
-        const sameAccountIdentity =
-          first.value.identity.publicKey === second.value.identity.publicKey
-        const distinctAccountIdentity =
-          first.value.identity.publicKey !== other.value.identity.publicKey
         const activeDuringOpen = activeJournals()
 
-        const firstPreferences = Context.get(
-          first.value.context,
-          PreferencesReplica.PreferencesProjection,
+        yield* first.value.mutate(
+          Preferences.WritePreference,
+          Preferences.UserPreferenceAssignment.set({
+            setting: "showMatureContent",
+            value: true,
+          }).payload,
         )
-        const otherPreferences = Context.get(
-          other.value.context,
-          PreferencesReplica.PreferencesProjection,
+        const firstValue = yield* first.value.query(
+          Preferences.ReadPreferences,
+          undefined,
         )
-        yield* firstPreferences.set("showMatureContent", true)
-        const firstValue = yield* firstPreferences.get("showMatureContent")
-        const otherValue = yield* otherPreferences.get("showMatureContent")
+        const otherValue = yield* other.value.query(
+          Preferences.ReadPreferences,
+          undefined,
+        )
         yield* first.close
         yield* second.close
         yield* other.close
         const activeAfterClose = activeJournals()
 
-        const reopened = yield* withScope(
-          Replica.open(PreferencesReplica.definition, "alice", platform),
+        const reopened = yield* withScope(openPreferences("alice", platform))
+        const restored = yield* reopened.value.query(
+          Preferences.ReadPreferences,
+          undefined,
         )
-        const reopenedPreferences = Context.get(
-          reopened.value.context,
-          PreferencesReplica.PreferencesProjection,
+        expect((yield* readIdentity("alice"))?.publicKey).toBe(
+          aliceIdentity?.publicKey,
         )
-        const restored = yield* reopenedPreferences.get("showMatureContent")
         yield* reopened.close
         const activeAfterReopenClose = activeJournals()
 
@@ -264,22 +298,18 @@ describe("PreferencesReplica through Replica.open", () => {
           afterFailure,
           afterInterrupt,
           failedLock,
-          sameAccountIdentity,
-          distinctAccountIdentity,
           activeDuringOpen,
           activeAfterClose,
           activeAfterReopenClose,
         }
       }),
     )
-    expect(result.firstValue).toBe(true)
-    expect(result.otherValue).toBe(false)
-    expect(result.restored).toBe(true)
+    expect(result.firstValue.showMatureContent).toBe(true)
+    expect(result.otherValue.showMatureContent).toBe(false)
+    expect(result.restored.showMatureContent).toBe(true)
     expect(result.afterFailure).toBe("released")
     expect(result.afterInterrupt).toBe("released")
     expect(result.failedLock._tag).toBe("Failure")
-    expect(result.sameAccountIdentity).toBe(true)
-    expect(result.distinctAccountIdentity).toBe(true)
     expect(result.activeDuringOpen).toBe(3)
     expect(result.activeAfterClose).toBe(0)
     expect(result.activeAfterReopenClose).toBe(0)

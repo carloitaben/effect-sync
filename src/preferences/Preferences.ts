@@ -1,5 +1,9 @@
-import { EventGroup, EventLogMessage, EventRow } from "effect/eventlog"
+import { EventLogMessage, EventRow } from "effect/eventlog"
 import * as Schema from "effect/Schema"
+import * as Definition from "../replication/Definition.ts"
+import * as Model from "../replication/Model.ts"
+import * as Mutation from "../replication/Mutation.ts"
+import * as Query from "../replication/Query.ts"
 
 export const UserPreferenceSetting = Schema.Literals([
   "showMatureContent",
@@ -8,9 +12,9 @@ export const UserPreferenceSetting = Schema.Literals([
 ])
 export type UserPreferenceSetting = typeof UserPreferenceSetting.Type
 
-export const userPreferenceDefaults: Readonly<
-  Record<UserPreferenceSetting, boolean>
-> = {
+const PreferenceValues = Schema.Record(UserPreferenceSetting, Schema.Boolean)
+
+export const userPreferenceDefaults: typeof PreferenceValues.Type = {
   showMatureContent: false,
   blurSensitiveImages: true,
   showUnlistedCharacters: false,
@@ -28,11 +32,29 @@ export const UserPreferenceAssignment = EventRow.make(
   },
 )
 
-/** Event group for the account-scoped preferences EventLog runtime. */
-export const UserPreferenceEvents = EventGroup.empty.add(
-  UserPreferenceAssignment,
-)
+const PreferenceModel = Model.make("UserPreferenceAssignment", {
+  version: 1,
+  key: UserPreferenceAssignment.schema.fields.setting,
+  schema: UserPreferenceAssignment.schema,
+})
 
+export const WritePreference = Mutation.make(UserPreferenceAssignment.tag, {
+  version: 1,
+  event: UserPreferenceAssignment,
+})
+
+export const ReadPreferences = Query.make("ReadPreferences", {
+  success: PreferenceValues,
+})
+
+export const PreferencesDefinition = Definition.make({
+  version: 1,
+  models: [PreferenceModel],
+  mutations: [WritePreference],
+  queries: [ReadPreferences],
+})
+
+export const UserPreferenceEvents = WritePreference.eventGroup
 export const UserPreferenceCompaction = EventRow.compaction(
   UserPreferenceEvents,
   UserPreferenceAssignment,

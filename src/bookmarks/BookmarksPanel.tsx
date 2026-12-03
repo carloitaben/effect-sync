@@ -1,19 +1,30 @@
 import { useAtom, useAtomValue } from "@effect/atom-react"
 import * as Cause from "effect/Cause"
 import * as AsyncResult from "effect/reactivity/AsyncResult"
+import { useMemo } from "react"
 import type { DirectoryRow } from "../directory/Directory.ts"
 import { replicaAtoms, type AccountKey } from "../sync/ReplicaRuntime.ts"
-import type { Bookmark } from "./Bookmarks.ts"
+import {
+  bookmarkStoreIdFor,
+  ReadBookmarks,
+  BookmarkRow,
+  WriteBookmark,
+  type Bookmark,
+} from "./Bookmarks.ts"
 
 export function BookmarksPanel(props: {
   account: AccountKey
   rows: ReadonlyArray<DirectoryRow>
   onSelect: (id: string) => void
 }) {
-  const rows = useAtomValue(replicaAtoms.bookmarks.rows(props.account))
-  const [removeResult, remove] = useAtom(
-    replicaAtoms.bookmarks.remove(props.account),
+  const graph = replicaAtoms.bookmarks(props.account)
+  const spaceId = bookmarkStoreIdFor(props.account.userId)
+  const rows = useAtomValue(graph.query(spaceId, ReadBookmarks)(undefined))
+  const mutation = useMemo(
+    () => graph.mutation(spaceId, WriteBookmark),
+    [graph, spaceId],
   )
+  const [removeResult, remove] = useAtom(mutation)
   if (!AsyncResult.isSuccess(rows)) {
     return AsyncResult.isFailure(rows) ? (
       <p role="alert">
@@ -27,7 +38,7 @@ export function BookmarksPanel(props: {
     <LoadedBookmarks
       {...props}
       bookmarks={rows.value}
-      remove={remove}
+      remove={(characterId) => remove(BookmarkRow.remove(characterId).payload)}
       removeResult={removeResult}
     />
   )

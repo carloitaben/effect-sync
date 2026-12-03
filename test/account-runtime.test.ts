@@ -9,6 +9,7 @@ import { EventJournal, EventLogRemote } from "effect/eventlog"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as KeyValueStore from "effect/persistence/KeyValueStore"
+import * as PubSub from "effect/PubSub"
 import { Atom } from "effect/reactivity"
 import { AtomRegistry } from "effect/reactivity"
 import * as AsyncResult from "effect/reactivity/AsyncResult"
@@ -18,16 +19,35 @@ import * as Semaphore from "effect/Semaphore"
 import * as Stream from "effect/Stream"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
-import type { Bookmark } from "../src/bookmarks/Bookmarks.ts"
-import { CharacterRow } from "../src/character/Character.ts"
-import * as Replica from "../src/replication/Replica.ts"
+import {
+  bookmarkStoreIdFor,
+  BookmarkRow,
+  ReadBookmarks,
+  WriteBookmark,
+  bookmarksJournalDatabaseFor,
+  type Bookmark,
+} from "../src/bookmarks/Bookmarks.ts"
+import {
+  CharacterRow,
+  OutfitRow,
+  storeIdFor,
+} from "../src/character/Character.ts"
+import { OutfitId } from "../src/character/Outfit.ts"
+import {
+  preferenceStoreIdFor,
+  ReadPreferences,
+  WritePreference,
+  preferencesJournalDatabaseFor,
+  UserPreferenceAssignment,
+  userPreferenceDefaults,
+} from "../src/preferences/Preferences.ts"
 import {
   replicaAddressForDatabase,
   resolveReplicaAddress,
 } from "../src/replication/ReplicaPlatform.ts"
 import * as CharacterReplica from "../src/sync/CharacterReplica.ts"
 import type { CharacterRuntime } from "../src/sync/CharacterRuntime.ts"
-import * as PreferencesReplica from "../src/sync/PreferencesReplica.ts"
+import { makeJournalHintPoster } from "../src/sync/JournalHints.ts"
 import {
   type AccountKey,
   AccountRuntime,
@@ -44,6 +64,7 @@ const aliceFoxDatabase = CharacterReplica.journalDatabase(aliceFoxConfig)
 import { check, eventually } from "./harness.ts"
 
 const serverUrl = "http://localhost:1"
+const bookmarkDate = new Date("2025-01-01T00:00:00.000Z")
 const aliceAccount = { serverUrl, userId: "alice" }
 const aliceFoxAddress = resolveReplicaAddress(aliceFoxDatabase, aliceAccount)
 const aliceFoxOfflineKey = aliceFoxAddress.offlineKey
@@ -111,6 +132,8 @@ const localPlatform = (options?: {
   readonly failingDirectoryCache?: boolean
   readonly directoryCacheGate?: Deferred.Deferred<void>
   readonly directoryCacheStarted?: Deferred.Deferred<void>
+  readonly journalWriteGate?: Deferred.Deferred<void>
+  readonly journalWriteStarted?: Deferred.Deferred<void>
 }) => {
   let persistentWrites = 0
   const directoryCacheGate = options?.directoryCacheGate
@@ -143,12 +166,44 @@ const localPlatform = (options?: {
   const session = memoryKeyValueStore()
   let remoteStarts = 0
   let remoteStops = 0
+  let protocolStarts = 0
+  let protocolStops = 0
+  const journalStarts: Array<string> = []
+  const journalStops: Array<string> = []
   const journals = new Map<string, EventJournal.EventJournal["Service"]>()
   const identityLocks = new Map<string, Semaphore.Semaphore>()
+  const journalWriteGate = options?.journalWriteGate
+  const journalWriteStarted = options?.journalWriteStarted
   const journalFor = (database: string) => {
     const existing = journals.get(database)
     if (existing !== undefined) return existing
-    const created = Effect.runSync(EventJournal.makeMemory)
+    const native = Effect.runSync(EventJournal.makeMemory)
+    let gateNextWrite = journalWriteGate !== undefined
+    const gateWrite = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      Effect.suspend(() => {
+        if (!gateNextWrite || journalWriteGate === undefined) return effect
+        gateNextWrite = false
+        if (journalWriteStarted !== undefined) {
+          return Deferred.succeed(journalWriteStarted, undefined).pipe(
+            Effect.andThen(Deferred.await(journalWriteGate)),
+            Effect.andThen(effect),
+          )
+        }
+        return Deferred.await(journalWriteGate).pipe(Effect.andThen(effect))
+      })
+    const created = EventJournal.EventJournal.of({
+      ...native,
+      write: (writeOptions) =>
+        native.write({
+          ...writeOptions,
+          effect: (entry) => gateWrite(writeOptions.effect(entry)),
+        }),
+      writeMany: (writeOptions) =>
+        native.writeMany({
+          ...writeOptions,
+          effect: (entries) => gateWrite(writeOptions.effect(entries)),
+        }),
+    })
     journals.set(database, created)
     return created
   }
@@ -164,7 +219,16 @@ const localPlatform = (options?: {
       return lock.withPermit(effect)
     },
     journal: (database) =>
-      Layer.succeed(EventJournal.EventJournal, journalFor(database)),
+      Layer.effect(
+        EventJournal.EventJournal,
+        Effect.acquireRelease(
+          Effect.sync(() => {
+            journalStarts.push(database)
+            return journalFor(database)
+          }),
+          () => Effect.sync(() => void journalStops.push(database)),
+        ),
+      ),
     remote: () =>
       Layer.effect(
         EventLogRemote.EventLogRemote,
@@ -209,6 +273,8 @@ const localPlatform = (options?: {
   return {
     ...platform,
     directoryJournal,
+    journalStarts,
+    journalStops,
     seedCharacter: (userId: string, characterId: string) =>
       journalFor(
         accountJournalDatabase(
@@ -261,7 +327,27 @@ const localPlatform = (options?: {
     get remoteStops() {
       return remoteStops
     },
-    protocol: () => protocolLayer,
+    get protocolStarts() {
+      return protocolStarts
+    },
+    get protocolStops() {
+      return protocolStops
+    },
+    protocol: () =>
+      Layer.merge(
+        protocolLayer,
+        Layer.effectDiscard(
+          Effect.acquireRelease(
+            Effect.sync(() => {
+              protocolStarts++
+            }),
+            () =>
+              Effect.sync(() => {
+                protocolStops++
+              }),
+          ),
+        ),
+      ),
   }
 }
 
@@ -289,6 +375,21 @@ const entryCount = (
       return yield* Effect.fail(new Error("debug state is not ready"))
     }
     return result.value.journalEntries
+  })
+
+const patch = (
+  registry: AtomRegistry.AtomRegistry,
+  replica: CharacterRuntime,
+  name: string,
+) =>
+  Effect.gen(function* () {
+    registry.set(
+      replica.writeCharacter,
+      CharacterRow.patch(replica.config.characterId, { name }).payload,
+    )
+    yield* AtomRegistry.getResult(registry, replica.writeCharacter, {
+      suspendOnWaiting: true,
+    })
   })
 
 const atomValue = <A, E>(
@@ -358,8 +459,20 @@ function ReplicaStateProbe() {
 }
 
 function BookmarksStateProbe() {
+  const graph = replicaAtoms.bookmarks({ serverUrl, userId: "alice" })
   const result = useAtomValue(
-    replicaAtoms.bookmarks.rows({ serverUrl, userId: "alice" }),
+    graph.query(bookmarkStoreIdFor("alice"), ReadBookmarks)(undefined),
+  )
+  return createElement("span", null, result._tag)
+}
+
+function PreferencesStateProbe() {
+  const graph = replicaAtoms.preferences(aliceAccount)
+  const result = useAtomValue(
+    graph.query(
+      preferenceStoreIdFor(aliceAccount.userId),
+      ReadPreferences,
+    )(undefined),
   )
   return createElement("span", null, result._tag)
 }
@@ -394,26 +507,36 @@ describe("account-keyed replica atoms", () => {
   )
 
   it.live(
-    "generic definitions reuse stable account and resource activations",
+    "bookmark query and commands are account-bound and share the account socket",
     () =>
       Effect.gen(function* () {
         const platform = localPlatform()
         const atoms = makeReplicaAtoms(() => platform)
         const account = { serverUrl, userId: "bookmark-user" }
         const registry = AtomRegistry.make()
-        const bookmarkAtom = atoms.bookmarks.rows(account)
-        expect(atoms.bookmarks.rows(account)).toBe(bookmarkAtom)
-        expect(atoms.bookmarks.rows(account, "other-resource")).not.toBe(
-          bookmarkAtom,
-        )
+        const bookmarks = atoms.bookmarks(account)
+        const spaceId = bookmarkStoreIdFor(account.userId)
+        const bookmarkAtom = bookmarks.query(spaceId, ReadBookmarks)(undefined)
+        const write = bookmarks.mutation(spaceId, WriteBookmark)
         expect(
-          atoms.bookmarks.rows({ ...account, serverUrl: `${serverUrl}/other` }),
+          atoms.bookmarks(account).query(spaceId, ReadBookmarks)(undefined),
+        ).toBe(bookmarkAtom)
+        expect(
+          atoms
+            .bookmarks({ ...account, serverUrl: `${serverUrl}/other` })
+            .query(
+              spaceId,
+              ReadBookmarks,
+            )(undefined),
         ).not.toBe(bookmarkAtom)
 
-        const unmountAccount = registry.mount(
-          atoms.accountRuntime(accountKey(account)),
-        )
         const unmountBookmarks = registry.mount(bookmarkAtom)
+        const preferencesGraph = atoms.preferences(account)
+        const preferences = preferencesGraph.query(
+          preferenceStoreIdFor(account.userId),
+          ReadPreferences,
+        )(undefined)
+        const unmountPreferences = registry.mount(preferences)
         yield* eventually(
           check(() =>
             expect(AsyncResult.isSuccess(registry.get(bookmarkAtom))).toBe(
@@ -423,56 +546,239 @@ describe("account-keyed replica atoms", () => {
         )
         const bookmark: Bookmark = {
           characterId: "fox",
-          createdAt: new Date("2025-01-01T00:00:00.000Z"),
+          createdAt: bookmarkDate,
         }
-        registry.set(atoms.bookmarks.set(account), bookmark)
+        const second = { ...bookmark, characterId: "wolf" }
+        registry.set(write, BookmarkRow.set(bookmark).payload)
+        registry.set(write, BookmarkRow.set(second).payload)
         yield* eventually(
           check(() => {
             const result = registry.get(bookmarkAtom)
             expect(AsyncResult.isSuccess(result)).toBe(true)
             if (AsyncResult.isSuccess(result)) {
               expect(result.value.get("fox")).toEqual(bookmark)
+              expect(result.value.get("wolf")).toEqual(second)
             }
           }),
         )
-        yield* eventually(check(() => expect(platform.remoteStarts).toBe(1)))
+        yield* eventually(
+          check(() => {
+            expect(platform.remoteStarts).toBe(2)
+            expect(platform.protocolStarts).toBe(1)
+          }),
+        )
+        registry.set(write, BookmarkRow.remove(bookmark.characterId).payload)
+        yield* eventually(
+          check(() => {
+            expect(atomValue(registry, bookmarkAtom).get("fox")).toBeUndefined()
+            expect(atomValue(registry, bookmarkAtom).get("wolf")).toEqual(
+              second,
+            )
+          }),
+        )
+        registry.set(write, BookmarkRow.set(bookmark).payload)
+        yield* eventually(
+          check(() => {
+            expect(atomValue(registry, bookmarkAtom).get("fox")).toEqual(
+              bookmark,
+            )
+          }),
+        )
         unmountBookmarks()
-        unmountAccount()
-        yield* eventually(check(() => expect(platform.remoteStops).toBe(1)))
+        unmountPreferences()
+        yield* eventually(
+          check(() => {
+            expect(platform.remoteStops).toBe(2)
+            expect(platform.protocolStops).toBe(1)
+          }),
+        )
         yield* disposeRegistry(registry)
+
+        const switched = AtomRegistry.make()
+        const otherAccount = {
+          serverUrl,
+          userId: "other-account",
+        }
+        const other = atoms
+          .bookmarks(otherAccount)
+          .query(
+            bookmarkStoreIdFor(otherAccount.userId),
+            ReadBookmarks,
+          )(undefined)
+        const unmountOther = switched.mount(other)
+        expect((yield* waitReplica(switched, other)).size).toBe(0)
+        unmountOther()
+        yield* disposeRegistry(switched)
+
+        const reopened = AtomRegistry.make()
+        const unmountReopened = reopened.mount(bookmarkAtom)
+        expect((yield* waitReplica(reopened, bookmarkAtom)).get("fox")).toEqual(
+          bookmark,
+        )
+        unmountReopened()
+        yield* disposeRegistry(reopened)
       }),
   )
 
-  it.live("preferences are read and written through native atoms", () =>
+  it.live("a durable cross-tab hint refreshes the mounted bookmark query", () =>
     Effect.gen(function* () {
       const platform = localPlatform()
       const atoms = makeReplicaAtoms(() => platform)
-      const account = { serverUrl, userId: "preferences-user" }
+      const account = { serverUrl, userId: "bookmark-user" }
+      const graph = atoms.bookmarks(account)
+      const rows = graph.query(
+        bookmarkStoreIdFor(account.userId),
+        ReadBookmarks,
+      )(undefined)
       const registry = AtomRegistry.make()
-      const preferences = atoms.preferences(account)
-      expect(atoms.preferences(account)).toBe(preferences)
-      const unmount = registry.mount(preferences)
+      yield* Effect.addFinalizer(() => disposeRegistry(registry))
+      registry.mount(rows)
+      yield* waitReplica(registry, rows)
+
+      const database = accountJournalDatabase(
+        account,
+        bookmarksJournalDatabaseFor(account.userId),
+      )
+      const post = yield* makeJournalHintPoster(database)
+      const bookmark = {
+        characterId: "from-another-tab",
+        createdAt: bookmarkDate,
+      }
+      const payload = yield* Schema.encodeEffect(
+        SchemaBinary.toCodec(BookmarkRow.payload),
+      )(BookmarkRow.set(bookmark).payload)
+      yield* EventJournal.EventJournal.use((journal) =>
+        journal.write({
+          event: BookmarkRow.tag,
+          primaryKey: bookmark.characterId,
+          payload,
+          effect: () => Effect.void,
+        }),
+      ).pipe(
+        // The platform interface erases journal acquisition errors.
+        // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context
+        Effect.provide(platform.journal(database)),
+        Effect.orDie,
+      )
+      expect(atomValue(registry, rows).size).toBe(0)
+      yield* post
       yield* eventually(
         check(() =>
-          expect(AsyncResult.isSuccess(registry.get(preferences))).toBe(true),
+          expect(atomValue(registry, rows).get(bookmark.characterId)).toEqual(
+            bookmark,
+          ),
         ),
       )
-      registry.set(atoms.setPreference(account), {
-        setting: "showMatureContent",
-        value: false,
-      })
-      yield* eventually(
-        check(() => {
-          const result = registry.get(preferences)
-          expect(AsyncResult.isSuccess(result)).toBe(true)
-          if (AsyncResult.isSuccess(result)) {
-            expect(result.value.showMatureContent).toBe(false)
-          }
-        }),
-      )
-      unmount()
-      yield* disposeRegistry(registry)
     }),
+  )
+
+  it.live(
+    "preferences propagate across mounted tabs and survive an account switch",
+    () =>
+      Effect.gen(function* () {
+        const journalWriteGate = yield* Deferred.make<void>()
+        const journalWriteStarted = yield* Deferred.make<void>()
+        const platform = localPlatform({
+          journalWriteGate,
+          journalWriteStarted,
+        })
+        const atoms = makeReplicaAtoms(() => platform)
+        const account = { serverUrl, userId: "preferences-user" }
+        const registry = AtomRegistry.make()
+        const peer = AtomRegistry.make()
+        const anotherPeer = AtomRegistry.make()
+        for (const tab of [registry, peer, anotherPeer]) {
+          yield* Effect.addFinalizer(() => disposeRegistry(tab))
+        }
+        const graph = atoms.preferences(account)
+        const spaceId = preferenceStoreIdFor(account.userId)
+        const values = graph.query(spaceId, ReadPreferences)(undefined)
+        const write = graph.mutation(spaceId, WritePreference)
+        expect(
+          atoms.preferences(account).query(spaceId, ReadPreferences)(undefined),
+        ).toBe(values)
+        registry.mount(write)
+        for (const tab of [registry, peer, anotherPeer]) {
+          tab.mount(values)
+          const defaults = yield* waitReplica(tab, values)
+          expect(defaults).toEqual(userPreferenceDefaults)
+        }
+        const assignment = UserPreferenceAssignment.set({
+          setting: "showMatureContent",
+          value: true,
+        })
+        registry.set(write, assignment.payload)
+        expect(AsyncResult.isWaiting(registry.get(write))).toBe(true)
+        yield* Deferred.await(journalWriteStarted)
+        expect(AsyncResult.isWaiting(registry.get(write))).toBe(true)
+        yield* Deferred.succeed(journalWriteGate, undefined)
+        const mature = { ...userPreferenceDefaults, showMatureContent: true }
+        yield* eventually(
+          check(() => {
+            expect(atomValue(registry, values)).toEqual(mature)
+            expect(AsyncResult.isSuccess(registry.get(write))).toBe(true)
+          }),
+        )
+
+        const database = accountJournalDatabase(
+          account,
+          preferencesJournalDatabaseFor(account.userId),
+        )
+        const post = yield* makeJournalHintPoster(database)
+        expect(atomValue(peer, values)).toEqual(userPreferenceDefaults)
+        expect(atomValue(anotherPeer, values)).toEqual(userPreferenceDefaults)
+        yield* post
+        yield* eventually(
+          check(() => {
+            expect(atomValue(peer, values)).toEqual(mature)
+            expect(atomValue(anotherPeer, values)).toEqual(mature)
+          }),
+        )
+        yield* disposeRegistry(registry)
+        yield* eventually(
+          check(() => {
+            expect(platform.remoteStops).toBe(1)
+            expect(platform.protocolStops).toBe(1)
+          }),
+        )
+
+        const next = AtomRegistry.make()
+        yield* Effect.addFinalizer(() => disposeRegistry(next))
+        const otherAccount = { ...account, userId: "other-account" }
+        const otherGraph = atoms.preferences(otherAccount)
+        const otherSpaceId = preferenceStoreIdFor(otherAccount.userId)
+        const otherValues = otherGraph.query(
+          otherSpaceId,
+          ReadPreferences,
+        )(undefined)
+        const otherWrite = otherGraph.mutation(otherSpaceId, WritePreference)
+        expect(otherValues).not.toBe(values)
+        next.mount(otherValues)
+        const defaults = yield* waitReplica(next, otherValues)
+        expect(defaults).toEqual(userPreferenceDefaults)
+        expect(AsyncResult.isInitial(next.get(otherWrite))).toBe(true)
+        expect(atomValue(peer, values)).toEqual(mature)
+
+        next.reset()
+        next.mount(values)
+        next.mount(write)
+        const restored = yield* waitReplica(next, values)
+        expect(restored).toEqual(mature)
+        expect(AsyncResult.isInitial(next.get(write))).toBe(true)
+        next.set(
+          write,
+          UserPreferenceAssignment.set({
+            setting: "showMatureContent",
+            value: false,
+          }).payload,
+        )
+        yield* eventually(
+          check(() => {
+            expect(atomValue(next, values)).toEqual(userPreferenceDefaults)
+            expect(AsyncResult.isSuccess(next.get(write))).toBe(true)
+          }),
+        )
+      }),
   )
 
   it.live(
@@ -496,7 +802,7 @@ describe("account-keyed replica atoms", () => {
         const unmountCharacter = registry.mount(characterAtom)
 
         const replica = yield* waitReplica(registry, characterAtom)
-        yield* replica.patch({ name: "Local despite directory failure" })
+        yield* patch(registry, replica, "Local despite directory failure")
         yield* eventually(
           check(() => {
             const result = registry.get(directoryAtom)
@@ -561,7 +867,7 @@ describe("account-keyed replica atoms", () => {
 
         yield* Deferred.await(directoryCacheStarted)
         const replica = yield* waitReplica(registry, characterAtom)
-        yield* replica.patch({ name: "Projected from local journal" })
+        yield* patch(registry, replica, "Projected from local journal")
         expect(AsyncResult.isSuccess(registry.get(directoryAtom))).toBe(false)
         expect(yield* entryCount(registry, replica)).toBeGreaterThan(0)
 
@@ -686,7 +992,7 @@ describe("account-keyed replica atoms", () => {
             return result.value
           }),
         )
-        yield* replica.patch({ name: "Local pending edit" })
+        yield* patch(registry, replica, "Local pending edit")
         expect(yield* replica.scalarCommits).toBeGreaterThan(0)
         yield* eventually(
           check(() => {
@@ -730,7 +1036,7 @@ describe("account-keyed replica atoms", () => {
         yield* eventually(
           check(() => expect(fetchStub).toHaveBeenCalledTimes(1)),
         )
-        yield* replica.patch({ name: "Still local after acknowledgement" })
+        yield* patch(registry, replica, "Still local after acknowledgement")
         yield* eventually(
           check(() =>
             expect(
@@ -774,7 +1080,19 @@ describe("account-keyed replica atoms", () => {
           AsyncResult.isSuccess(registry.get(atoms.accountRuntime(account))),
         ).toBe(true)
 
-        yield* replica.patch({ name: "Native write after binding close" })
+        // A peer can still append durably. Do not mount an editor command
+        // here: its graph would intentionally reactivate the editor binding.
+        const peerEntry = CharacterRow.patch("fox", {
+          name: "Native write after binding close",
+        })
+        yield* EventJournal.EventJournal.use((journal) =>
+          journal.write({
+            event: peerEntry.event,
+            primaryKey: "fox",
+            payload: encodeCharacter(peerEntry.payload),
+            effect: () => Effect.void,
+          }),
+        ).pipe(Effect.provide(platform.journal(aliceFoxAddress.database)))
         yield* platform.acknowledgeCharacter("alice", "fox")
         // A bounded negative observation catches stale projection and deferred refresh workers.
         yield* Effect.sleep("350 millis")
@@ -810,9 +1128,16 @@ describe("account-keyed replica atoms", () => {
     expect(html).toBe("<span>Initial</span>")
   })
 
-  it("keeps generic bookmark activation lazy during SSR", () => {
+  it("keeps native bookmark activation lazy during SSR", () => {
     const html = renderToStaticMarkup(
       createElement(RegistryProvider, {}, createElement(BookmarksStateProbe)),
+    )
+    expect(html).toBe("<span>Initial</span>")
+  })
+
+  it("keeps native preference activation lazy during SSR", () => {
+    const html = renderToStaticMarkup(
+      createElement(RegistryProvider, {}, createElement(PreferencesStateProbe)),
     )
     expect(html).toBe("<span>Initial</span>")
   })
@@ -847,7 +1172,7 @@ describe("account-keyed replica atoms", () => {
         )
         expect(platform.persistentValues.has(aliceFoxRemoteIdKey)).toBe(false)
         const before = yield* entryCount(registry, replica)
-        yield* replica.patch({ name: "Durable after disposal" })
+        yield* patch(registry, replica, "Durable after disposal")
         const written = yield* entryCount(registry, replica)
         expect(written).toBeGreaterThan(before)
         yield* replica.disconnect
@@ -922,10 +1247,16 @@ describe("account-keyed replica atoms", () => {
           waitReplica(registry, aliceAtom),
           waitReplica(registry, bobAtom),
         ])
-        yield* aliceReplica.patch({ name: "Alice private edit" })
+        yield* patch(registry, aliceReplica, "Alice private edit")
 
-        const aliceCharacter = atomValue(registry, aliceReplica.character)
-        const bobCharacter = atomValue(registry, bobReplica.character)
+        const aliceCharacter = yield* AtomRegistry.getResult(
+          registry,
+          aliceReplica.character,
+        )
+        const bobCharacter = yield* AtomRegistry.getResult(
+          registry,
+          bobReplica.character,
+        )
         expect(Option.isSome(aliceCharacter) && aliceCharacter.value.name).toBe(
           "Alice private edit",
         )
@@ -938,6 +1269,259 @@ describe("account-keyed replica atoms", () => {
         yield* disposeRegistry(registry)
       }
     }),
+  )
+
+  it.live(
+    "keeps Character queries and commands bound to the same resource graph",
+    () =>
+      Effect.gen(function* () {
+        const platform = localPlatform()
+        const hints = yield* PubSub.unbounded<void>()
+        platform.persistentValues.set(
+          aliceFoxRemoteIdKey,
+          Base64.encode(testRemoteId),
+        )
+        const atoms = makeReplicaAtoms(() => ({
+          ...platform,
+          recoveryHints: Stream.fromPubSub(hints),
+        }))
+        const registry = AtomRegistry.make()
+        yield* Effect.addFinalizer(() => disposeRegistry(registry))
+        const foxKey = replicaKey({ ...aliceAccount, characterId: "fox" })
+        const wolfKey = replicaKey({ ...aliceAccount, characterId: "wolf" })
+        const foxAtom = atoms.characterReplica(foxKey)
+        const wolfAtom = atoms.characterReplica(wolfKey)
+        registry.mount(foxAtom)
+        registry.mount(wolfAtom)
+        const fox = yield* AtomRegistry.getResult(registry, foxAtom)
+        const wolf = yield* AtomRegistry.getResult(registry, wolfAtom)
+        const id = yield* Schema.decodeEffect(OutfitId)("cape")
+        const outfit = { characterId: "fox", id, name: "Cape" }
+        const selected = fox.outfit(id)
+        expect(fox.outfit(id)).toBe(selected)
+        const views: ReadonlyArray<Atom.Atom<unknown>> = [
+          fox.character,
+          fox.characterInitialized,
+          fox.outfits,
+          selected,
+          wolf.outfit(id),
+        ]
+        for (const atom of views) {
+          registry.mount(atom)
+        }
+        expect(fox.storeId).toBe(storeIdFor("fox"))
+        expect(wolf.storeId).toBe(storeIdFor("wolf"))
+        expect(fox.doc).not.toBe(wolf.doc)
+        expect(fox.identity.publicKey).toBe(wolf.identity.publicKey)
+        expect(
+          platform.persistentValues.has(
+            CharacterReplica.identityStorageKey("alice"),
+          ),
+        ).toBe(true)
+        const initialized = yield* AtomRegistry.getResult(
+          registry,
+          fox.characterInitialized,
+        )
+        const initialOutfit = yield* AtomRegistry.getResult(registry, selected)
+        const initialCommits = yield* fox.scalarCommits
+        expect(initialized).toBe(false)
+        expect(initialOutfit).toBeUndefined()
+        expect(initialCommits).toBe(0)
+
+        registry.set(
+          fox.writeCharacter,
+          CharacterRow.set({
+            id: "fox",
+            name: "Fox",
+            species: "fox",
+            status: "draft",
+            isArchived: false,
+          }).payload,
+        )
+        yield* AtomRegistry.getResult(registry, fox.writeCharacter, {
+          suspendOnWaiting: true,
+        })
+        registry.set(fox.writeOutfit, OutfitRow.set(outfit).payload)
+        yield* AtomRegistry.getResult(registry, fox.writeOutfit, {
+          suspendOnWaiting: true,
+        })
+        yield* eventually(
+          check(() => {
+            expect(atomValue(registry, fox.character)).toMatchObject({
+              _tag: "Some",
+              value: { name: "Fox" },
+            })
+            expect(atomValue(registry, fox.characterInitialized)).toBe(true)
+            expect(
+              atomValue(registry, fox.outfits).get(OutfitRow.keyOf(outfit)),
+            ).toEqual(outfit)
+            expect(atomValue(registry, selected)).toEqual(outfit)
+          }),
+        )
+        const foxCommits = yield* fox.scalarCommits
+        const wolfOutfit = yield* AtomRegistry.getResult(
+          registry,
+          wolf.outfit(id),
+        )
+        const wolfCommits = yield* wolf.scalarCommits
+        expect(foxCommits).toBe(1)
+        expect(wolfOutfit).toBeUndefined()
+        expect(wolfCommits).toBe(0)
+
+        registry.set(
+          fox.writeCharacter,
+          CharacterRow.patch("fox", { species: "arctic fox" }).payload,
+        )
+        registry.set(
+          fox.writeCharacter,
+          CharacterRow.patch("fox", { status: "active" }).payload,
+        )
+        yield* eventually(
+          Effect.gen(function* () {
+            const commits = yield* fox.scalarCommits
+            yield* check(() => {
+              expect(commits).toBe(3)
+              expect(atomValue(registry, fox.character)).toMatchObject({
+                _tag: "Some",
+                value: { species: "arctic fox", status: "active" },
+              })
+            })
+          }),
+        )
+
+        const peerEdit = OutfitRow.patch(
+          { characterId: "fox", id },
+          { name: "Peer cape" },
+        )
+        const payload = yield* Schema.encodeEffect(
+          SchemaBinary.toCodec(OutfitRow.payload),
+        )(peerEdit.payload)
+        yield* EventJournal.EventJournal.use((journal) =>
+          journal.write({
+            event: peerEdit.event,
+            primaryKey: OutfitRow.keyOf({ characterId: "fox", id }),
+            payload,
+            effect: () => Effect.void,
+          }),
+        ).pipe(Effect.provide(platform.journal(aliceFoxAddress.database)))
+        yield* PubSub.publish(hints, undefined)
+        yield* eventually(
+          check(() => {
+            expect(atomValue(registry, selected)?.name).toBe("Peer cape")
+            expect(
+              atomValue(registry, fox.outfits).get(OutfitRow.keyOf(outfit))
+                ?.name,
+            ).toBe("Peer cape")
+          }),
+        )
+
+        registry.set(
+          fox.writeOutfit,
+          OutfitRow.remove({ characterId: "fox", id }).payload,
+        )
+        yield* AtomRegistry.getResult(registry, fox.writeOutfit, {
+          suspendOnWaiting: true,
+        })
+        yield* eventually(
+          check(() => {
+            expect(atomValue(registry, selected)).toBeUndefined()
+            expect(atomValue(registry, fox.outfits).size).toBe(0)
+            expect(platform.protocolStarts).toBe(1)
+          }),
+        )
+        const foxEntries = yield* entryCount(registry, fox)
+        const wolfEntries = yield* entryCount(registry, wolf)
+        expect(foxEntries).toBe(6)
+        expect(wolfEntries).toBe(0)
+        const sync = yield* AtomRegistry.getResult(registry, fox.sync)
+        expect(sync.pending).toBe(6)
+      }),
+  )
+
+  it.live(
+    "mounted graph atoms keep canonical account and resource lookups alive across GC",
+    () =>
+      Effect.gen(function* () {
+        const platform = localPlatform()
+        const atoms = makeReplicaAtoms(() => platform)
+        const registry = AtomRegistry.make()
+        yield* Effect.addFinalizer(() => disposeRegistry(registry))
+        const rawKey = replicaKey({ ...aliceAccount, characterId: "fox" })
+
+        function mountAccountGraphs() {
+          const preferencesGraph = atoms.preferences(aliceAccount)
+          const preferencesSpace = preferenceStoreIdFor(aliceAccount.userId)
+          const preferences = preferencesGraph.query(
+            preferencesSpace,
+            ReadPreferences,
+          )(undefined)
+          const preferenceWrite = preferencesGraph.mutation(
+            preferencesSpace,
+            WritePreference,
+          )
+          const bookmarksGraph = atoms.bookmarks(aliceAccount)
+          const bookmarksSpace = bookmarkStoreIdFor(aliceAccount.userId)
+          const bookmarks = bookmarksGraph.query(
+            bookmarksSpace,
+            ReadBookmarks,
+          )(undefined)
+          const bookmarkWrite = bookmarksGraph.mutation(
+            bookmarksSpace,
+            WriteBookmark,
+          )
+          registry.mount(preferences)
+          registry.mount(preferenceWrite)
+          registry.mount(bookmarks)
+          registry.mount(bookmarkWrite)
+          return {
+            values: preferences,
+            rows: bookmarks,
+          }
+        }
+        const { values, rows } = mountAccountGraphs()
+        const {
+          character: query,
+          writeCharacter: command,
+          doc,
+        } = yield* AtomRegistry.getResult(
+          registry,
+          atoms.characterReplica(rawKey),
+        )
+        registry.mount(command)
+        registry.mount(query)
+        yield* AtomRegistry.getResult(registry, values)
+        yield* AtomRegistry.getResult(registry, rows)
+        yield* AtomRegistry.getResult(registry, query)
+        if (typeof globalThis.gc === "function") {
+          for (let turn = 0; turn < 5; turn++) {
+            yield* Effect.promise(
+              () => new Promise<void>((resume) => setImmediate(resume)),
+            )
+            globalThis.gc()
+          }
+        }
+        const next = mountAccountGraphs()
+        expect(next.values).toBe(values)
+        expect(next.rows).toBe(rows)
+        const same = yield* AtomRegistry.getResult(
+          registry,
+          atoms.characterReplica(rawKey),
+        )
+        expect(same.doc).toBe(doc)
+        expect(same.character).toBe(query)
+        expect(same.writeCharacter).toBe(command)
+        expect(platform.journalStarts).toHaveLength(3)
+        expect(new Set(platform.journalStarts).size).toBe(3)
+        yield* eventually(check(() => expect(platform.protocolStarts).toBe(1)))
+        yield* disposeRegistry(registry)
+        yield* waitDestroyed(doc)
+        yield* eventually(
+          check(() => {
+            expect(platform.journalStops).toHaveLength(3)
+            expect(platform.protocolStops).toBe(1)
+          }),
+        )
+      }),
   )
 
   it.live(
@@ -959,7 +1543,19 @@ describe("account-keyed replica atoms", () => {
             awaitingCanonicalRevision: null,
           },
         ])
-        const atoms = makeReplicaAtoms(() => platform)
+        // The persisted overlay is already available; do not reconcile it with
+        // the (deliberately empty) journal while checking trusted bootstrap.
+        const readStarted = yield* Deferred.make<void>()
+        const atoms = makeReplicaAtoms(() => ({
+          ...platform,
+          directoryJournal: () =>
+            Layer.effect(
+              EventJournal.EventJournal,
+              Deferred.succeed(readStarted, undefined).pipe(
+                Effect.andThen(Effect.never),
+              ),
+            ),
+        }))
         const registry = AtomRegistry.make()
         const account = { serverUrl, userId: "bob" }
         const characterAtom = atoms.characterReplica(
@@ -978,7 +1574,10 @@ describe("account-keyed replica atoms", () => {
           )
           const character = yield* eventually(
             Effect.gen(function* () {
-              const value = atomValue(registry, replica.character)
+              const value = yield* AtomRegistry.getResult(
+                registry,
+                replica.character,
+              )
               if (Option.isNone(value)) {
                 return yield* Effect.fail(
                   new Error("pending directory overlay was not hydrated"),
@@ -988,7 +1587,14 @@ describe("account-keyed replica atoms", () => {
             }),
           )
           expect(character.name).toBe("Pending offline value")
-          expect(yield* entryCount(registry, replica)).toBe(0)
+          yield* Deferred.await(readStarted)
+          const initialized = yield* AtomRegistry.getResult(
+            registry,
+            replica.characterInitialized,
+          )
+          const entries = yield* entryCount(registry, replica)
+          expect(initialized).toBe(true)
+          expect(entries).toBe(0)
           const durableCache = platform.persistentValues.get(
             directoryCacheKey("bob"),
           )
@@ -1157,7 +1763,7 @@ describe("account-keyed replica atoms", () => {
       )
 
       const alice = yield* waitReplica(aliceRegistry, aliceAtom)
-      yield* alice.patch({ name: "Alice only" })
+      yield* patch(aliceRegistry, alice, "Alice only")
       expect(yield* entryCount(aliceRegistry, alice)).toBeGreaterThan(0)
 
       const bob = yield* waitReplica(bobRegistry, bobAtom)
@@ -1167,7 +1773,7 @@ describe("account-keyed replica atoms", () => {
 
       // The old account's replica cannot become the new account's value or
       // receive the new account's edits.
-      yield* alice.patch({ name: "Still Alice" })
+      yield* patch(aliceRegistry, alice, "Still Alice")
       expect(yield* entryCount(aliceRegistry, alice)).toBeGreaterThan(1)
       expect(yield* entryCount(bobRegistry, bob)).toBe(0)
 
@@ -1191,7 +1797,10 @@ describe("account-keyed replica atoms", () => {
         const replica = yield* waitReplica(registry, atom)
         const character = yield* eventually(
           Effect.gen(function* () {
-            const value = atomValue(registry, replica.character)
+            const value = yield* AtomRegistry.getResult(
+              registry,
+              replica.character,
+            )
             if (Option.isNone(value)) {
               return yield* Effect.fail(
                 new Error("trusted directory snapshot was not hydrated"),
@@ -1234,7 +1843,10 @@ describe("account-keyed replica atoms", () => {
           const replica = yield* waitReplica(registry, atom)
           yield* eventually(
             Effect.gen(function* () {
-              const character = atomValue(registry, replica.character)
+              const character = yield* AtomRegistry.getResult(
+                registry,
+                replica.character,
+              )
               if (Option.isSome(character)) {
                 return yield* Effect.fail(
                   new Error("journaled removal was resurrected from cache"),
@@ -1282,7 +1894,7 @@ describe("account-keyed replica atoms", () => {
       )
       const replica = yield* waitReplica(registry, atom)
 
-      yield* replica.patch({ name: "Local despite expiry" })
+      yield* patch(registry, replica, "Local despite expiry")
       expect(yield* entryCount(registry, replica)).toBeGreaterThan(0)
       expect(replica.doc.isDestroyed).toBe(false)
       yield* disposeRegistry(registry)
@@ -1315,16 +1927,23 @@ describe("account-keyed replica atoms", () => {
   it.live("preferences identity remains in persistent native storage", () =>
     Effect.gen(function* () {
       const platform = localPlatform()
-      yield* Effect.scoped(
-        Replica.open(PreferencesReplica.definition, "alice", platform),
-      )
+      const atoms = makeReplicaAtoms(() => platform)
+      const graph = atoms.preferences(aliceAccount)
+      const values = graph.query(
+        preferenceStoreIdFor(aliceAccount.userId),
+        ReadPreferences,
+      )(undefined)
+      const registry = AtomRegistry.make()
+      yield* Effect.addFinalizer(() => disposeRegistry(registry))
+      registry.mount(values)
+      yield* waitReplica(registry, values)
       const key = "preferences-eventlog-identity:alice"
       const storedIdentity = platform.persistentValues.get(key)
       expect(storedIdentity).toBeDefined()
 
-      yield* Effect.scoped(
-        Replica.open(PreferencesReplica.definition, "alice", platform),
-      )
+      registry.reset()
+      registry.mount(values)
+      yield* waitReplica(registry, values)
       expect(platform.persistentValues.get(key)).toBe(storedIdentity)
     }),
   )

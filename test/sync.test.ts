@@ -1,60 +1,19 @@
 import { describe, expect, it } from "@effect/vitest"
 import { eq } from "drizzle-orm"
-import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import { EventJournal } from "effect/eventlog"
-import * as Exit from "effect/Exit"
-import * as Option from "effect/Option"
-import * as Scope from "effect/Scope"
-import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as Y from "yjs"
-import { CharacterRow } from "../src/character/Character.ts"
-import * as Replica from "../src/replication/Replica.ts"
 import { characterProjection } from "../src/server/db/schema.ts"
-import * as CharacterReplica from "../src/sync/CharacterReplica.ts"
 import {
+  characterOf,
   check,
   eventually,
   makeDevice,
+  openReplica,
   prepareDatabase,
   startServer,
   tempDbFile,
 } from "./harness.ts"
-
-const openReplica = (
-  config: CharacterReplica.ReplicaConfig,
-  platform: CharacterReplica.ReplicaPlatform,
-) =>
-  Effect.gen(function* () {
-    const scope = yield* Scope.make()
-    const opened = yield* Replica.open(
-      CharacterReplica.definition,
-      config,
-      platform,
-    ).pipe(Scope.provide(scope))
-    const character = Context.get(
-      opened.context,
-      CharacterReplica.CharacterReplicaService,
-    )
-    return Object.assign(opened, {
-      character: character.character,
-      outfits: character.outfit,
-      doc: character.doc,
-      docStats: character.docStats,
-      debug: opened.diagnostics,
-      entries: opened.journal.entries,
-      patch: (
-        fields: Partial<import("../src/character/Character.ts").Character>,
-      ) => opened.client(CharacterRow.patch(config.characterId, fields)),
-      close: Scope.close(scope, Exit.void),
-    })
-  })
-
-const characterOf = (replica: {
-  readonly character: Effect.Effect<
-    Option.Option<import("../src/character/Character.ts").Character>
-  >
-}) => Effect.map(replica.character, Option.getOrUndefined)
 
 const setup = Effect.gen(function* () {
   const filename = tempDbFile()
@@ -82,7 +41,7 @@ const bio = (r: { doc: { getText(name: string): { toJSON(): string } } }) =>
 
 describe("sync", () => {
   it.live(
-    "CharacterReplica definition isolates instances and restores offline Yjs edits",
+    "Character graphs isolate instances and restore offline Yjs edits",
     () =>
       Effect.gen(function* () {
         const { server } = yield* setup
@@ -110,12 +69,12 @@ describe("sync", () => {
           ),
         )
         yield* eventually(
-          Effect.flatMap(SubscriptionRef.get(first.debug), (debug) =>
+          Effect.flatMap(first.diagnostics, (debug) =>
             check(() => expect(debug.remoteId).toBeDefined()),
           ),
         )
         yield* eventually(
-          Effect.flatMap(SubscriptionRef.get(first.sync), (sync) =>
+          Effect.flatMap(first.sync, (sync) =>
             check(() => {
               expect(sync.connection).toBe("connected")
               expect(sync.pending).toBe(0)
@@ -125,7 +84,7 @@ describe("sync", () => {
 
         yield* first.disconnect
         yield* first.patch({ name: "Offline fox" })
-        const debug = yield* SubscriptionRef.get(first.debug)
+        const debug = yield* first.diagnostics
         expect(debug.recentEvents[0]).toMatchObject({
           source: "local",
           event: "CharacterRow.v1",
@@ -146,9 +105,7 @@ describe("sync", () => {
           { userId: "alice", characterId: "fox" },
           deviceA.platform,
         )
-        expect((yield* SubscriptionRef.get(restored.sync)).wantsOnline).toBe(
-          false,
-        )
+        expect((yield* restored.sync).wantsOnline).toBe(false)
         yield* eventually(
           Effect.flatMap(characterOf(restored), (value) =>
             check(() => expect(value?.name).toBe("Offline fox")),
@@ -234,7 +191,7 @@ describe("sync", () => {
       const { open } = yield* setup
       const alice = yield* open("alice")
       yield* eventually(
-        Effect.flatMap(SubscriptionRef.get(alice.sync), (sync) =>
+        Effect.flatMap(alice.sync, (sync) =>
           check(() => expect(sync.pending).toBe(0)),
         ),
       )
@@ -242,16 +199,13 @@ describe("sync", () => {
       yield* alice.disconnect
       yield* alice.patch({ name: "Offline edit" })
 
-      const pending = yield* Effect.map(
-        SubscriptionRef.get(alice.sync),
-        (sync) => sync.pending,
-      )
+      const pending = yield* Effect.map(alice.sync, (sync) => sync.pending)
       expect(pending).toBe(1)
       const pendingCount = yield* alice.countPending
       expect(pendingCount).toBe(1)
       yield* alice.connect
       yield* eventually(
-        Effect.flatMap(SubscriptionRef.get(alice.sync), (sync) =>
+        Effect.flatMap(alice.sync, (sync) =>
           check(() => expect(sync.pending).toBe(0)),
         ),
       )

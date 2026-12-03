@@ -1,9 +1,13 @@
 import { useAtom, useAtomValue } from "@effect/atom-react"
 import * as Cause from "effect/Cause"
 import * as AsyncResult from "effect/reactivity/AsyncResult"
-import type {
-  UserPreferenceSetting,
-  userPreferenceDefaults,
+import { useMemo } from "react"
+import {
+  preferenceStoreIdFor,
+  ReadPreferences,
+  WritePreference,
+  type UserPreferenceSetting,
+  UserPreferenceAssignment,
 } from "../preferences/Preferences.ts"
 import { replicaAtoms, type AccountKey } from "../sync/ReplicaRuntime.ts"
 
@@ -21,8 +25,19 @@ const describeFailure = (cause: Cause.Cause<unknown>) => {
 }
 
 export function PreferencesSettings({ account }: { account: AccountKey }) {
-  const preferences = useAtomValue(replicaAtoms.preferences(account))
-  const [saveResult, save] = useAtom(replicaAtoms.setPreference(account))
+  const graph = replicaAtoms.preferences(account)
+  const preferences = useAtomValue(
+    graph.query(
+      preferenceStoreIdFor(account.userId),
+      ReadPreferences,
+    )(undefined),
+  )
+  const spaceId = preferenceStoreIdFor(account.userId)
+  const mutation = useMemo(
+    () => graph.mutation(spaceId, WritePreference),
+    [graph, spaceId],
+  )
+  const [saveResult, save] = useAtom(mutation)
   if (AsyncResult.isFailure(preferences)) {
     return (
       <p role="alert" className="error" data-testid="preferences-error">
@@ -37,28 +52,7 @@ export function PreferencesSettings({ account }: { account: AccountKey }) {
       </p>
     )
   }
-  return (
-    <PreferenceCheckboxes
-      replica={preferences.value}
-      save={save}
-      saveResult={saveResult}
-    />
-  )
-}
-
-function PreferenceCheckboxes<E>({
-  replica,
-  save,
-  saveResult,
-}: {
-  readonly replica: typeof userPreferenceDefaults
-  readonly save: (assignment: {
-    readonly setting: UserPreferenceSetting
-    readonly value: boolean
-  }) => void
-  readonly saveResult: AsyncResult.AsyncResult<void, E>
-}) {
-  const values = replica
+  const values = preferences.value
   const saveStatus = AsyncResult.isWaiting(saveResult)
     ? "Saving on this device…"
     : AsyncResult.isFailure(saveResult)
@@ -81,7 +75,12 @@ function PreferenceCheckboxes<E>({
             type="checkbox"
             checked={values[setting]}
             onChange={(event) =>
-              save({ setting, value: event.currentTarget.checked })
+              save(
+                UserPreferenceAssignment.set({
+                  setting,
+                  value: event.currentTarget.checked,
+                }).payload,
+              )
             }
           />
           {label}

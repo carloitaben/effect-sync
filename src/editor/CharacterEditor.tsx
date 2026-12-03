@@ -1,25 +1,27 @@
 import { useAtom, useAtomValue } from "@effect/atom-react"
 import * as Cause from "effect/Cause"
-import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import * as AsyncResult from "effect/reactivity/AsyncResult"
 import * as Schema from "effect/Schema"
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import type { PermissionStatus } from "../auth/PermissionStatus.ts"
 import {
+  bookmarkStoreIdFor,
+  BookmarkRow,
+  ReadBookmarks,
+  WriteBookmark,
+} from "../bookmarks/Bookmarks.ts"
+import {
   type Character,
+  CharacterRow,
   CharacterStatus,
   type DocumentField,
+  OutfitRow,
 } from "../character/Character.ts"
 import { OutfitId } from "../character/Outfit.ts"
 import type { CharacterRuntime } from "../sync/CharacterRuntime.ts"
 import { replicaAtoms, type AccountKey } from "../sync/ReplicaRuntime.ts"
 import { bindTextarea } from "../sync/textareaBinding.ts"
-
-const run = (effect: Effect.Effect<unknown, unknown>) =>
-  Effect.runPromise(effect).catch((error) =>
-    console.error("write failed", error),
-  )
 
 export function CharacterEditor({
   replica,
@@ -31,6 +33,7 @@ export function CharacterEditor({
   account: AccountKey
 }) {
   const character = useAtomValue(replica.character)
+  const [writeResult, write] = useAtom(replica.writeCharacter)
   if (!AsyncResult.isSuccess(character)) {
     if (AsyncResult.isFailure(character)) {
       return (
@@ -61,9 +64,15 @@ export function CharacterEditor({
         : undefined
   const readOnly = permission._tag !== "Member" || permission.role === "viewer"
   const patch = (fields: Partial<Omit<Character, "id">>) =>
-    !readOnly && run(replica.patch(fields))
+    !readOnly &&
+    write(CharacterRow.patch(replica.config.characterId, fields).payload)
   return (
     <form className="editor" onSubmit={(e) => e.preventDefault()}>
+      {AsyncResult.isFailure(writeResult) && (
+        <p role="alert">
+          Could not save character: {describeWriteFailure(writeResult.cause)}
+        </p>
+      )}
       {warning !== undefined && (
         <p className="warn">
           You are <b>{warning}</b> here. This replica is read-only.
@@ -139,9 +148,15 @@ function BookmarkToggle({
   account: AccountKey
   characterId: string
 }) {
-  const rows = useAtomValue(replicaAtoms.bookmarks.rows(account))
-  const [setResult, set] = useAtom(replicaAtoms.bookmarks.set(account))
-  const [removeResult, remove] = useAtom(replicaAtoms.bookmarks.remove(account))
+  const bookmarks = replicaAtoms.bookmarks(account)
+  const spaceId = bookmarkStoreIdFor(account.userId)
+  const rows = useAtomValue(bookmarks.query(spaceId, ReadBookmarks)(undefined))
+  const mutation = useMemo(
+    () => bookmarks.mutation(spaceId, WriteBookmark),
+    [bookmarks, spaceId],
+  )
+  const [writeResult, write] = useAtom(mutation)
+  const lastAction = useRef<"save" | "remove">("save")
   if (AsyncResult.isFailure(rows)) {
     return (
       <p role="alert">
@@ -156,10 +171,16 @@ function BookmarkToggle({
     <LoadedBookmarkToggle
       characterId={characterId}
       saved={rows.value.has(characterId)}
-      set={set}
-      remove={remove}
-      setResult={setResult}
-      removeResult={removeResult}
+      set={(bookmark) => {
+        lastAction.current = "save"
+        write(BookmarkRow.set(bookmark).payload)
+      }}
+      remove={(id) => {
+        lastAction.current = "remove"
+        write(BookmarkRow.remove(id).payload)
+      }}
+      failureAction={lastAction.current}
+      writeResult={writeResult}
     />
   )
 }
@@ -169,29 +190,25 @@ function LoadedBookmarkToggle({
   saved,
   set,
   remove,
-  setResult,
-  removeResult,
+  failureAction,
+  writeResult,
 }: {
   characterId: string
   saved: boolean
   set: (bookmark: import("../bookmarks/Bookmarks.ts").Bookmark) => void
   remove: (characterId: string) => void
-  setResult: import("effect/reactivity/AsyncResult").AsyncResult<void, unknown>
-  removeResult: import("effect/reactivity/AsyncResult").AsyncResult<
+  failureAction: "save" | "remove"
+  writeResult: import("effect/reactivity/AsyncResult").AsyncResult<
     void,
     unknown
   >
 }) {
   return (
     <>
-      {AsyncResult.isFailure(setResult) && (
+      {AsyncResult.isFailure(writeResult) && (
         <p role="alert">
-          Could not save bookmark: {describeWriteFailure(setResult.cause)}
-        </p>
-      )}
-      {AsyncResult.isFailure(removeResult) && (
-        <p role="alert">
-          Could not remove bookmark: {describeWriteFailure(removeResult.cause)}
+          Could not {failureAction} bookmark:{" "}
+          {describeWriteFailure(writeResult.cause)}
         </p>
       )}
       <button
@@ -218,13 +235,7 @@ function OutfitPanel({
   readOnly: boolean
 }) {
   const outfitResult = useAtomValue(replica.outfits)
-  const [writeError, setWriteError] = useState<string>()
-  const write = (effect: Effect.Effect<unknown, unknown>) => {
-    setWriteError(undefined)
-    void Effect.runPromise(effect).catch((cause) =>
-      setWriteError(`Could not save outfit: ${describeWriteFailure(cause)}`),
-    )
-  }
+  const [writeResult, write] = useAtom(replica.writeOutfit)
   const characterId = replica.config.characterId
   if (!AsyncResult.isSuccess(outfitResult)) {
     return AsyncResult.isFailure(outfitResult) ? (
@@ -242,7 +253,11 @@ function OutfitPanel({
   return (
     <section aria-labelledby="outfits-heading">
       <h2 id="outfits-heading">Outfits</h2>
-      {writeError && <p role="alert">{writeError}</p>}
+      {AsyncResult.isFailure(writeResult) && (
+        <p role="alert">
+          Could not save outfit: {describeWriteFailure(writeResult.cause)}
+        </p>
+      )}
       {characterOutfits.length === 0 ? (
         <p>No outfits yet.</p>
       ) : (
@@ -256,7 +271,11 @@ function OutfitPanel({
                   value={outfit.name}
                   disabled={readOnly}
                   onChange={(name) =>
-                    !readOnly && write(replica.patchOutfit(outfit.id, { name }))
+                    !readOnly &&
+                    write(
+                      OutfitRow.patch({ characterId, id: outfit.id }, { name })
+                        .payload,
+                    )
                   }
                 />
               </label>
@@ -265,7 +284,10 @@ function OutfitPanel({
                 aria-label={`Remove outfit ${outfit.name}`}
                 disabled={readOnly}
                 onClick={() =>
-                  !readOnly && write(replica.removeOutfit(outfit.id))
+                  !readOnly &&
+                  write(
+                    OutfitRow.remove({ characterId, id: outfit.id }).payload,
+                  )
                 }
               >
                 Remove
@@ -280,11 +302,11 @@ function OutfitPanel({
         onClick={() =>
           !readOnly &&
           write(
-            replica.setOutfit({
+            OutfitRow.set({
               characterId,
               id: Schema.decodeSync(OutfitId)(crypto.randomUUID()),
               name: "",
-            }),
+            }).payload,
           )
         }
       >

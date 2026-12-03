@@ -10,23 +10,22 @@ import * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import { makeAppliedEntries, makeJournalReplay } from "./JournalReplay.ts"
-import type { ReplicaDefinition } from "./ReplicaDefinition.ts"
+import type { ReplicaResource } from "./ReplicaDescriptor.ts"
 import type { ReplicaPlatform } from "./ReplicaPlatform.ts"
 import * as SyncStatus from "./SyncStatus.ts"
 
-const loadIdentity = (
+const loadIdentity = Effect.fnUntraced(function* (
   storage: KeyValueStore.KeyValueStore,
   storageKey: string,
-) =>
-  Effect.gen(function* () {
-    const stored = yield* storage.get(storageKey)
-    if (stored !== undefined) return EventLog.decodeIdentityString(stored)
-    const identity = yield* EventLog.makeIdentity.pipe(
-      Effect.provide(EventLogEncryption.layerSubtle),
-    )
-    yield* storage.set(storageKey, EventLog.encodeIdentityString(identity))
-    return identity
-  })
+) {
+  const stored = yield* storage.get(storageKey)
+  if (stored !== undefined) return EventLog.decodeIdentityString(stored)
+  const identity = yield* EventLog.makeIdentity.pipe(
+    Effect.provide(EventLogEncryption.layerSubtle),
+  )
+  yield* storage.set(storageKey, EventLog.encodeIdentityString(identity))
+  return identity
+})
 
 export class StoredIdentityDecodeError extends Data.TaggedError(
   "StoredIdentityDecodeError",
@@ -51,18 +50,17 @@ export class ReplicaInfrastructureError extends Data.TaggedError(
   readonly cause: unknown
 }> {}
 
-export const readExistingIdentity = (
+export const readExistingIdentity = Effect.fnUntraced(function* (
   storage: KeyValueStore.KeyValueStore,
   storageKey: string,
-) =>
-  Effect.gen(function* () {
-    const stored = yield* storage.get(storageKey)
-    if (stored === undefined) return undefined
-    return yield* Effect.try({
-      try: () => EventLog.decodeIdentityString(stored),
-      catch: (cause) => new StoredIdentityDecodeError({ cause }),
-    })
+) {
+  const stored = yield* storage.get(storageKey)
+  if (stored === undefined) return undefined
+  return yield* Effect.try({
+    try: () => EventLog.decodeIdentityString(stored),
+    catch: (cause) => new StoredIdentityDecodeError({ cause }),
   })
+})
 
 type ReplaySourceValue = "local" | "remote" | "rehydrate" | "cold-replay"
 
@@ -71,36 +69,57 @@ class ReplaySource extends Context.Reference<ReplaySourceValue>(
   { defaultValue: () => "remote" },
 ) {}
 
-/** Opens one scoped instance and builds its definition-owned service layer. */
-export const open = <
-  Args,
+export interface NativeResource {
+  readonly resource: ReplicaResource
+  readonly resourceKey: string
+  readonly identityStorageKey: string
+  readonly compaction: Layer.Layer<never, never, EventLog.Registry>
+  /** Compactors used only to build the initial projection, never for remote import. */
+  readonly coldReplayCompaction?: Layer.Layer<never, never, EventLog.Registry>
+  readonly syncPolicy:
+    | { readonly _tag: "AlwaysOnline" }
+    | Omit<SyncStatus.ConnectionPolicy, "offlineKey">
+}
+
+export interface NativeRuntime {
+  /** Serialize native live handlers with replay, then record successful application. */
+  readonly handle: <A, E, R>(
+    entry: EventJournal.Entry,
+    effect: Effect.Effect<A, E, R>,
+    event?: { readonly event: string; readonly summary: string },
+  ) => Effect.Effect<A, E, R>
+}
+
+/** Open a native schema directly, without rebuilding a parallel descriptor. */
+export const openLog = <
   Group extends import("effect/eventlog").EventGroup.AnyWithProps,
   Services,
   E,
   R,
 >(
-  definition: ReplicaDefinition<Args, Group, Services, E, R>,
-  args: Args,
+  config: NativeResource,
+  log: EventLog.EventLogSchema<Group>,
+  handlers: (runtime: NativeRuntime) => Layer.Layer<Services, E, R>,
+  userId: string,
   platform: ReplicaPlatform,
   options: ReplicaOpenOptions = { _tag: "Default" },
 ) =>
   Effect.gen(function* () {
     const scope = yield* Scope.Scope
-    const resourceKey = yield* Schema.decodeEffect(
-      definition.descriptor.resource.keySchema,
-    )(definition.resourceKey(args))
-    const logicalDatabase =
-      definition.descriptor.resource.journalDatabase(resourceKey)
+    const { resource } = config
+    const resourceKey = yield* Schema.decodeEffect(resource.keySchema)(
+      config.resourceKey,
+    )
+    const logicalDatabase = resource.journalDatabase(resourceKey)
     const address = platform.resolveAddress(logicalDatabase)
     const database = address.database
-    const storeId = definition.descriptor.resource.make(resourceKey)
-    const userId = definition.userId(args)
+    const storeId = resource.make(resourceKey)
     const storageLayer = yield* Layer.buildWithScope(platform.persistent, scope)
     const storage = Context.get(storageLayer, KeyValueStore.KeyValueStore)
     const identity = yield* platform
       .withIdentityLock(
         userId,
-        loadIdentity(storage, definition.identityStorageKey(args)),
+        loadIdentity(storage, config.identityStorageKey),
       )
       .pipe(
         Effect.mapError(
@@ -130,41 +149,35 @@ export const open = <
       effect: Effect.Effect<A, E, R>,
       event?: { readonly event: string; readonly summary: string },
     ) =>
-      Effect.flatMap(ReplaySource, (source) =>
-        (source === "rehydrate" ? effect : projection.withPermit(effect)).pipe(
-          Effect.tap(() =>
-            Effect.gen(function* () {
-              if (source !== "rehydrate" && source !== "cold-replay") {
-                yield* applied.mark(entry)
-              }
-              if (
-                source !== "rehydrate" &&
-                source !== "cold-replay" &&
-                event !== undefined
-              ) {
-                yield* SubscriptionRef.update(diagnostics, (value) => ({
-                  ...value,
-                  recentEvents: [
-                    {
-                      at: Date.now(),
-                      source,
-                      event: event.event,
-                      summary: event.summary,
-                    },
-                    ...value.recentEvents,
-                  ].slice(0, 40),
-                }))
-              }
-            }),
-          ),
-        ),
-      )
-    const implementation = definition.layer(args, {
-      handle,
-      identity,
-      database,
-      storeId,
-    })
+      Effect.gen(function* () {
+        const source = yield* ReplaySource
+        const result = yield* source === "rehydrate"
+          ? effect
+          : projection.withPermit(effect)
+        if (source !== "rehydrate" && source !== "cold-replay") {
+          yield* applied.mark(entry)
+        }
+        if (
+          source !== "rehydrate" &&
+          source !== "cold-replay" &&
+          event !== undefined
+        ) {
+          yield* SubscriptionRef.update(diagnostics, (value) => ({
+            ...value,
+            recentEvents: [
+              {
+                at: Date.now(),
+                source,
+                event: event.event,
+                summary: event.summary,
+              },
+              ...value.recentEvents,
+            ].slice(0, 40),
+          }))
+        }
+        return result
+      })
+    const implementation = handlers({ handle })
     const journalContext = yield* Layer.buildWithScope(
       // Platform journal failures are converted to a tagged boundary error here.
       // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context
@@ -172,15 +185,12 @@ export const open = <
       scope,
     ).pipe(Effect.mapError((cause) => new ReplicaJournalError({ cause })))
     const eventLogLayer: Layer.Layer<
-      | import("effect/eventlog").EventGroup.ToService<Group>
-      | Services
-      | EventLog.EventLog
-      | EventLog.Registry,
+      Services | EventLog.EventLog | EventLog.Registry,
       E,
       | Exclude<R | EventLog.Registry, EventLog.EventLog | EventLog.Registry>
       | EventJournal.EventJournal
       | EventLog.Identity
-    > = Layer.merge(implementation, definition.compaction).pipe(
+    > = Layer.merge(implementation, config.compaction).pipe(
       Layer.provideMerge(EventLog.layerEventLog),
     )
     const context = yield* Layer.buildWithScope(
@@ -197,7 +207,7 @@ export const open = <
       scope,
     )
     const registry = Context.get(context, EventLog.Registry)
-    const coldReplayCompaction = definition.coldReplayCompaction
+    const coldReplayCompaction = config.coldReplayCompaction
     const coldReplayCompactors =
       coldReplayCompaction === undefined
         ? registry.compactors
@@ -260,9 +270,9 @@ export const open = <
         ...value.recentEvents,
       ].slice(0, 40),
     }))
-    const client = yield* EventLog.makeClient(
-      EventLog.schema(definition.descriptor.events),
-    ).pipe(Effect.provideContext(context))
+    const client = yield* EventLog.makeClient(log).pipe(
+      Effect.provideContext(context),
+    )
     const status = yield* SyncStatus.make({
       platform,
       userId,
@@ -275,10 +285,10 @@ export const open = <
       ...(options._tag === "AccountTransport"
         ? { transport: options.transport }
         : {}),
-      ...(definition.syncPolicy._tag === "Controlled"
+      ...(config.syncPolicy._tag === "Controlled"
         ? {
             policy: {
-              ...definition.syncPolicy.policy(args),
+              ...config.syncPolicy,
               offlineKey: address.offlineKey,
             },
           }
@@ -294,7 +304,7 @@ export const open = <
         Effect.andThen(
           client(item).pipe(Effect.provideService(ReplaySource, "local")),
         ),
-        Effect.andThen(status.refreshPending),
+        Effect.tap(status.refreshPending),
       )
     return {
       context,
@@ -311,14 +321,6 @@ export const open = <
       countPending: status.countPending,
     }
   })
-
-export type ReplicaHandle<
-  Args,
-  Group extends import("effect/eventlog").EventGroup.AnyWithProps,
-  Services,
-  E = never,
-  R = never,
-> = Effect.Success<ReturnType<typeof open<Args, Group, Services, E, R>>>
 
 export type ReplicaOpenOptions =
   | { readonly _tag: "Default" }

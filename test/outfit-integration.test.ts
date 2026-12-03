@@ -21,6 +21,8 @@ describe("outfit EventLog projection", () => {
         id,
         name: "Formal",
       })
+      const outfits = yield* replica.outfit.all
+      expect(outfits).toEqual([{ characterId: "fox", id, name: "Formal" }])
       yield* eventually(
         Effect.gen(function* () {
           const [row] = yield* server.current.db
@@ -53,7 +55,10 @@ describe("outfit EventLog projection", () => {
         }),
       )
       const local = yield* replica.outfit.get(id)
+      const remaining = yield* replica.outfit.all
       expect(local).toBeUndefined()
+      expect(remaining).toEqual([])
+      expect(outfits).toEqual([{ characterId: "fox", id, name: "Formal" }])
     }),
   )
 
