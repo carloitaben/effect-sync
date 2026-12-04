@@ -63,35 +63,30 @@ const characterExistsQuery = SqlSchema.findAll({
     ),
 })
 
-const runQuery = <A, R>(
+export const mapPersistenceError = <A, R>(
   effect: Effect.Effect<A, EffectDrizzleQueryError | Schema.SchemaError, R>,
 ) =>
   effect.pipe(
-    Effect.catchTags({
-      EffectDrizzleQueryError: () =>
-        Effect.fail(
-          new CharacterPersistenceError({
-            message: "Character persistence failed",
-          }),
-        ),
-      SchemaError: () =>
-        Effect.fail(
-          new CharacterPersistenceError({
-            message: "Character persistence failed",
-          }),
-        ),
-    }),
+    Effect.tapError((cause) =>
+      Effect.logError("Character persistence failed", cause),
+    ),
+    Effect.mapError(
+      () =>
+        new CharacterPersistenceError({
+          message: "Character persistence failed",
+        }),
+    ),
   )
 
 const accessFor = (publicKey: string, characterId: string) =>
-  runQuery(accessQuery({ publicKey, characterId })).pipe(
+  mapPersistenceError(accessQuery({ publicKey, characterId })).pipe(
     Effect.map((rows) => rows[0]?.role),
   )
 
 /** Character ownership and role policy belongs to this feature, not sync transport. */
 export const characterAuthorization = {
   exists: (id: string) =>
-    runQuery(characterExistsQuery({ id })).pipe(
+    mapPersistenceError(characterExistsQuery({ id })).pipe(
       Effect.map((rows) => rows.length > 0),
     ),
   authorizeRead: (publicKey: string, characterId: string) =>
@@ -102,26 +97,6 @@ export const characterAuthorization = {
       (role) => role === "owner" || role === "editor",
     ),
 }
-
-export const mapProjectionError = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-  Effect.catchIf(
-    effect,
-    (
-      error,
-    ): error is Extract<E, EffectDrizzleQueryError | Schema.SchemaError> =>
-      error instanceof EffectDrizzleQueryError ||
-      error instanceof Schema.SchemaError,
-    () =>
-      Effect.fail(
-        new CharacterPersistenceError({
-          message: "Character persistence failed",
-        }),
-      ),
-  ).pipe(
-    Effect.tapError(() =>
-      Effect.logError("ServerHandlers character projection failed"),
-    ),
-  )
 
 const setProjection = SqlSchema.void({
   Request: Character,
@@ -163,9 +138,9 @@ const removeProjection = SqlSchema.void({
 
 const writeCharacter = WriteCharacter.toLayer(
   EventRow.handler(CharacterRow, {
-    set: (row) => mapProjectionError(setProjection(row)),
-    patch: (id, fields) => mapProjectionError(patchProjection({ id, fields })),
-    remove: (id) => mapProjectionError(removeProjection({ id })),
+    set: (row) => mapPersistenceError(setProjection(row)),
+    patch: (id, fields) => mapPersistenceError(patchProjection({ id, fields })),
+    remove: (id) => mapPersistenceError(removeProjection({ id })),
   }),
 )
 
@@ -225,9 +200,9 @@ const removeOutfitProjection = SqlSchema.void({
 
 const writeOutfit = WriteOutfit.toLayer(
   EventRow.handler(OutfitRow, {
-    set: (row) => mapProjectionError(setOutfitProjection(row)),
+    set: (row) => mapPersistenceError(setOutfitProjection(row)),
     patch: (key, fields) =>
-      mapProjectionError(
+      mapPersistenceError(
         patchOutfitProjection({
           characterId: key.characterId,
           id: key.id,
@@ -235,7 +210,7 @@ const writeOutfit = WriteOutfit.toLayer(
         }),
       ),
     remove: (key) =>
-      mapProjectionError(
+      mapPersistenceError(
         removeOutfitProjection({
           characterId: key.characterId,
           id: key.id,

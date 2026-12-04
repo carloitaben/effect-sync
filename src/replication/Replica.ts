@@ -184,13 +184,7 @@ export const openLog = <
       platform.journal(database),
       scope,
     ).pipe(Effect.mapError((cause) => new ReplicaJournalError({ cause })))
-    const eventLogLayer: Layer.Layer<
-      Services | EventLog.EventLog | EventLog.Registry,
-      E,
-      | Exclude<R | EventLog.Registry, EventLog.EventLog | EventLog.Registry>
-      | EventJournal.EventJournal
-      | EventLog.Identity
-    > = Layer.merge(implementation, config.compaction).pipe(
+    const eventLogLayer = Layer.merge(implementation, config.compaction).pipe(
       Layer.provideMerge(EventLog.layerEventLog),
     )
     const context = yield* Layer.buildWithScope(
