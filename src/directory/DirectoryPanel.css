@@ -1,0 +1,70 @@
+.directory-panel {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.directory-panel__header {
+  align-items: center;
+  display: flex;
+  justify-content: space-between;
+}
+
+.directory-panel__header h2 {
+  margin: 0;
+}
+
+.directory-panel__notice,
+.directory-panel__count {
+  margin: 0;
+}
+
+.directory-panel__filters {
+  align-items: end;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
+.directory-panel__filters label {
+  display: grid;
+  gap: 0.25rem;
+}
+
+.directory-panel__table-wrap {
+  overflow-x: auto;
+}
+
+.directory-panel table {
+  border-collapse: collapse;
+  min-width: 34rem;
+  width: 100%;
+}
+
+.directory-panel th,
+.directory-panel td {
+  padding: 0.5rem;
+  text-align: left;
+}
+
+.directory-panel thead {
+  border-bottom: 1px solid currentColor;
+}
+
+.directory-panel__row--selected {
+  background: color-mix(in srgb, currentColor 8%, transparent);
+}
+
+.directory-panel__character {
+  background: none;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  padding: 0;
+  text-decoration: underline;
+}
+
+.directory-panel__archived {
+  display: block;
+  font-size: 0.85em;
+}

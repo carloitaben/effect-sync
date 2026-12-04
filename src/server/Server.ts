@@ -1,0 +1,44 @@
+import { createServer } from "node:http"
+import { NodeHttpServer } from "@effect/platform-node"
+import { SqlEventLogServerUnencrypted } from "effect/eventlog"
+import { HttpRouter } from "effect/http"
+import * as Layer from "effect/Layer"
+import { RpcSerialization } from "effect/rpc"
+import * as Auth from "../auth/Auth.ts"
+import * as SyncServer from "../replication/SyncServer.ts"
+import * as ApplicationReplicaServer from "./ApplicationReplicaServer.ts"
+import * as Database from "./db/Database.ts"
+import { corsLayer, HttpRoutes, SYNC_PATH } from "./Http.ts"
+import * as SessionRpc from "./SessionRpc.ts"
+
+/** Accepted events live in `effect_events*` tables, next to the Drizzle tables, in one SQLite file. */
+export const EventLogStorage = SqlEventLogServerUnencrypted.layerStorage()
+
+export const layer = (options: {
+  readonly filename: string
+  readonly port: number
+  readonly auth: Auth.AuthConfig
+}) => {
+  const shared = Auth.layer(options.auth).pipe(
+    Layer.provideMerge(Database.layerFile(options.filename)),
+  )
+  const sessionRpc = SessionRpc.layer.pipe(Layer.provideMerge(shared))
+  const eventLogRpc = ApplicationReplicaServer.layer.pipe(
+    Layer.provide([
+      EventLogStorage,
+      SyncServer.layerProtocolWebSocket({ path: SYNC_PATH }).pipe(
+        Layer.provide(RpcSerialization.layerSchemaBinary()),
+      ),
+    ]),
+  )
+  return HttpRouter.serve(
+    Layer.mergeAll(
+      eventLogRpc,
+      HttpRoutes,
+      corsLayer(options.auth.trustedOrigins),
+    ),
+  ).pipe(
+    Layer.provide(NodeHttpServer.layer(createServer, { port: options.port })),
+    Layer.provideMerge(sessionRpc),
+  )
+}
