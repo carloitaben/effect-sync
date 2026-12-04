@@ -13,16 +13,14 @@ export const Bookmark = Schema.Struct({
 })
 export type Bookmark = typeof Bookmark.Type
 
-const bookmarkKey = "characterId"
-
 const BookmarkModel = Model.make("Bookmark", {
   version: 1,
-  key: Bookmark.fields[bookmarkKey],
+  key: Bookmark.fields.characterId,
   schema: Bookmark,
 })
 
 export const BookmarkRow = EventRow.make("BookmarkRow.v1", {
-  key: bookmarkKey,
+  key: "characterId",
   schema: BookmarkModel.schema,
 })
 

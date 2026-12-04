@@ -121,16 +121,14 @@ export const Bookmark = Schema.Struct({
 })
 export type Bookmark = typeof Bookmark.Type
 
-const bookmarkKey = "characterId"
-
 const BookmarkModel = Model.make("Bookmark", {
   version: 1,
-  key: Bookmark.fields[bookmarkKey],
+  key: Bookmark.fields.characterId,
   schema: Bookmark,
 })
 
 export const BookmarkRow = EventRow.make("BookmarkRow.v1", {
-  key: bookmarkKey,
+  key: "characterId",
   schema: BookmarkModel.schema,
 })
 
@@ -139,15 +137,15 @@ export const WriteBookmark = Mutation.make(BookmarkRow.tag, {
   event: BookmarkRow,
 })
 
-export const ListBookmarks = Query.make("ListBookmarks", {
-  success: Schema.Array(BookmarkModel.schema),
+export const ReadBookmarks = Query.make("ReadBookmarks", {
+  success: Schema.ReadonlyMap(Schema.String, BookmarkModel.schema),
 })
 
 export const BookmarksDefinition = Definition.make({
   version: 1,
   models: [BookmarkModel],
   mutations: [WriteBookmark],
-  queries: [ListBookmarks],
+  queries: [ReadBookmarks],
 })
 ```
 
@@ -158,8 +156,8 @@ Define store metadata with `ReplicaDescriptor.make`; [`BookmarksDescriptor.ts`](
 [`BookmarkHandlers.ts`](src/bookmarks/BookmarkHandlers.ts) implements the declared operations against a scoped in-memory `Projection` service. `.toLayer` takes a handler or a typed Effect that builds one:
 
 ```ts
-const listBookmarks = ListBookmarks.toLayer(
-  Effect.map(Projection, (projection) => () => projection.all),
+const readBookmarks = ReadBookmarks.toLayer(
+  Effect.map(Projection, (projection) => () => SubscriptionRef.get(projection.ref)),
 )
 
 const writeBookmark = WriteBookmark.toLayer(
@@ -168,10 +166,10 @@ const writeBookmark = WriteBookmark.toLayer(
   ),
 )
 
-export const layer = Layer.merge(writeBookmark, listBookmarks)
+export const layer = Layer.merge(writeBookmark, readBookmarks)
 ```
 
-The app's `browserOwner` Layer supplies the account ID, platform, and shared transport state. [`BookmarksReplica.ts`](src/bookmarks/BookmarksReplica.ts) binds that owner to its account resource and provides the handler and projection Layers. The `changes` stream emits on subscription and invalidates queries when projected state changes; `BrowserReplica.serialized` routes native handlers through the replay gate.
+The app's `browserOwner` Layer supplies the account ID, platform, and shared transport state. [`BookmarksReplica.ts`](src/bookmarks/BookmarksReplica.ts) binds that owner to its account resource and provides the handler and projection Layers. The `changes` stream emits on subscription and invalidates queries when projected state changes; the browser replica routes native handlers through the replay gate.
 
 ```ts
 const resource = {
@@ -186,14 +184,13 @@ export const layer = <E, R>(
   BrowserReplica.layer(BrowserReplica.accountResource(layerOwner, resource), {
     name: resource.name,
     definition: BookmarksDefinition,
-    handlers: BrowserReplica.serialized,
+    handlers: BookmarkHandlers.layer.pipe(
+      Layer.provideMerge(BookmarkHandlers.projectionLayer),
+    ),
     changes: Effect.map(BookmarkHandlers.Projection, (projection) =>
       projection.changes.pipe(Stream.map(() => undefined)),
     ),
-  }).pipe(
-    Layer.provide(Layer.fresh(BookmarkHandlers.layer)),
-    Layer.provide(Layer.fresh(BookmarkHandlers.projectionLayer)),
-  )
+  })
 ```
 
 ### 3. Wire read-only queries and concurrent commands
@@ -211,19 +208,16 @@ const bookmarkSpace = (rawKey: string) =>
   bookmarkStoreIdFor(decodeAccountKey(rawKey).userId)
 ```
 
-The read-only query is `bookmarkGraph(rawKey).query(bookmarkSpace(rawKey), ListBookmarks)(undefined)`; each command uses `bookmarkGraph(rawKey).mutation(bookmarkSpace(rawKey), WriteBookmark)`. Read and write Atoms share one resource scope. The account family keeps a graph reachable while a view or command holds its runtime, even across collection of weakly cached values. Concurrent command invocations each pin that runtime through startup and their write. There is no copied writable query state or per-query forwarding fiber.
+The read-only query is `bookmarkGraph(rawKey).query(bookmarkSpace(rawKey), ReadBookmarks)(undefined)`; each command uses `bookmarkGraph(rawKey).mutation(bookmarkSpace(rawKey), WriteBookmark)`. Read and write Atoms share one resource scope. The account family keeps a graph reachable while a view or command holds its runtime, even across collection of weakly cached values. Concurrent command invocations each pin that runtime through startup and their write. There is no copied writable query state or per-query forwarding fiber.
 
-The route in [`src/routes/index.tsx`](src/routes/index.tsx) consumes those Atoms. It passes native EventRow payloads and renders `AsyncResult` loading and failure separately from an empty list:
+The [`useBookmarks`](src/bookmarks/useBookmarks.ts) hook consumes those Atoms. Components pass native EventRow payloads and render `AsyncResult` loading and failure separately from an empty list:
 
 ```tsx
-const bookmarks = replicaAtoms.bookmarks(props.account)
-const rows = useAtomValue(bookmarks.rows)
-const [setResult, set] = useAtom(bookmarks.save)
-const [removeResult, remove] = useAtom(bookmarks.remove)
+const { rows, writeResult, write } = useBookmarks(account)
 // After checking rows, pass these callbacks to the loaded view:
 const setBookmark = (bookmark: Bookmark) =>
-  set(BookmarkRow.set(bookmark).payload)
-const removeBookmark = (id: string) => remove(BookmarkRow.remove(id).payload)
+  write(BookmarkRow.set(bookmark).payload)
+const removeBookmark = (id: string) => write(BookmarkRow.remove(id).payload)
 ```
 
 ### 4. Compose the app server
