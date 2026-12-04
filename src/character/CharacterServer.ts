@@ -79,14 +79,16 @@ export const mapPersistenceError = <A, R>(
   )
 
 const accessFor = (publicKey: string, characterId: string) =>
-  mapPersistenceError(accessQuery({ publicKey, characterId })).pipe(
+  accessQuery({ publicKey, characterId }).pipe(
+    Effect.orDie,
     Effect.map((rows) => rows[0]?.role),
   )
 
 /** Character ownership and role policy belongs to this feature, not sync transport. */
 export const characterAuthorization = {
   exists: (id: string) =>
-    mapPersistenceError(characterExistsQuery({ id })).pipe(
+    characterExistsQuery({ id }).pipe(
+      Effect.orDie,
       Effect.map((rows) => rows.length > 0),
     ),
   authorizeRead: (publicKey: string, characterId: string) =>

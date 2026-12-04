@@ -4,16 +4,16 @@ import type {
   ReplicaResource,
 } from "../replication/ReplicaDescriptor.ts"
 
-export interface ResourcePolicy<E = never> {
-  readonly exists: (id: string) => Effect.Effect<boolean, E>
+export interface ResourcePolicy {
+  readonly exists: (id: string) => Effect.Effect<boolean>
   readonly authorizeRead: (
     publicKey: string,
     id: string,
-  ) => Effect.Effect<boolean, E>
+  ) => Effect.Effect<boolean>
   readonly authorizeWrite: (
     publicKey: string,
     id: string,
-  ) => Effect.Effect<boolean, E>
+  ) => Effect.Effect<boolean>
 }
 
 interface ResourceContract<R> {
@@ -27,9 +27,9 @@ interface ResourceContract<R> {
 }
 
 /** Route policy by the same resource keys as the wire contract. Ambiguity denies access. */
-export const makeResourcePolicy = <K extends string, R, E = never>(
+export const makeResourcePolicy = <K extends string, R>(
   contracts: Readonly<Record<K, ResourceContract<R>>>,
-  policies: { readonly [P in K]: ResourcePolicy<E> },
+  policies: Readonly<Record<NoInfer<K>, ResourcePolicy>>,
 ) => {
   const resolve = (storeId: string) => {
     let target: { readonly name: K; readonly id: string } | undefined

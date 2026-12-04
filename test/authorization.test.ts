@@ -226,12 +226,9 @@ describe("authorization", () => {
           .authorizeRead("alice-device-a", "fox")
           .pipe(Effect.provideService(Database, server.current.db), Effect.exit)
         expect(Exit.isFailure(exit)).toBe(true)
-        if (Exit.isFailure(exit)) {
-          const failure = exit.cause.reasons.find(Cause.isFailReason)
-          expect(failure?._tag === "Fail" && failure.error._tag).toBe(
-            "CharacterPersistenceError",
-          )
-        }
+        expect(
+          Exit.isFailure(exit) && exit.cause.reasons.some(Cause.isDieReason),
+        ).toBe(true)
         const boundary = yield* Effect.exit(
           server.current.authorization.authorizeRead({
             publicKey: "alice-device-a",

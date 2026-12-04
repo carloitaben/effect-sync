@@ -73,16 +73,16 @@ const recordRejectionQuery = SqlSchema.void({
     ),
 })
 
-export const makeSyncAuthorization = <E, R>(policy: {
+export const makeSyncAuthorization = <R>(policy: {
   readonly authorizeRead: (
     publicKey: string,
     storeId: string,
-  ) => Effect.Effect<boolean, E>
+  ) => Effect.Effect<boolean>
   readonly authorizeWrite: (
     publicKey: string,
     storeId: string,
     entries: ReadonlyArray<ReplicaEntry>,
-  ) => Effect.Effect<boolean, E, R>
+  ) => Effect.Effect<boolean, never, R>
 }) => {
   const recordRejection = (r: {
     publicKey: string
@@ -103,8 +103,6 @@ export const makeSyncAuthorization = <E, R>(policy: {
     })
   }
 
-  // Effect 4.1.5's authorization port cannot report infrastructure failures.
-  // Preserve policy failures until this boundary rather than reporting them as denials.
   type Authorization =
     EventLogServerUnencrypted.EventLogServerAuthorization["Service"]
   return {
@@ -129,9 +127,7 @@ export const makeSyncAuthorization = <E, R>(policy: {
       publicKey,
       storeId,
     }: Parameters<Authorization["authorizeRead"]>[0]) {
-      const allowed = yield* policy
-        .authorizeRead(publicKey, storeId)
-        .pipe(Effect.orDie)
+      const allowed = yield* policy.authorizeRead(publicKey, storeId)
       if (!allowed)
         return yield* new EventLogServerUnencrypted.EventLogServerAuthError({
           reason: "Forbidden",
@@ -144,9 +140,7 @@ export const makeSyncAuthorization = <E, R>(policy: {
       storeId,
       entries,
     }: Parameters<Authorization["authorizeWrite"]>[0]) {
-      const allowed = yield* policy
-        .authorizeWrite(publicKey, storeId, entries)
-        .pipe(Effect.orDie)
+      const allowed = yield* policy.authorizeWrite(publicKey, storeId, entries)
       if (allowed) return
       const user = yield* userIdFor({ publicKey }).pipe(Effect.orDie)
       const userId = user._tag === "Some" ? user.value.userId : undefined
@@ -169,26 +163,14 @@ export const makeSyncAuthorization = <E, R>(policy: {
 }
 
 /** Only stores of existing characters and users resolve. */
-export const makeStoreMappingLayer = <E>(
-  exists: (storeId: string) => Effect.Effect<boolean, E>,
+export const makeStoreMappingLayer = (
+  exists: (storeId: string) => Effect.Effect<boolean>,
 ) => {
   const hasStore = ({
-    publicKey,
     storeId,
   }: Parameters<
     EventLogServerUnencrypted.StoreMapping["Service"]["hasStore"]
-  >[0]) =>
-    exists(storeId).pipe(
-      Effect.tapError((cause) => Effect.logError("Store lookup failed", cause)),
-      Effect.mapError(
-        () =>
-          new EventLogServerUnencrypted.EventLogServerStoreError({
-            reason: "PersistenceFailure",
-            publicKey,
-            storeId,
-          }),
-      ),
-    )
+  >[0]) => exists(storeId)
   return Layer.succeed(
     EventLogServerUnencrypted.StoreMapping,
     EventLogServerUnencrypted.StoreMapping.of({

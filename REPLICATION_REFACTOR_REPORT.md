@@ -93,7 +93,7 @@ These are separate epochs. Historical test results do not establish full-suite v
 
 ## 9. Remaining technical debt and upstream opportunities
 
-- **Native authorization error channel:** SQL and codec infrastructure failures in the authorization adapter still become defects at the native authorization boundary rather than typed native errors or permission denials. Effect 4.2.0 has the same narrow authorization error contract; no dependency patch was made.
+- **Authorization infrastructure failures:** SQL and codec failures in authorization queries become defects rather than permission denials. The native authorization interface reports authorization errors separately.
 - **Pinned decoder types:** native heterogeneous event lookup and `EventGroup.ServicesServer` do not express the tag-to-payload relationship or prove its decoder requirements internally. `ReplicaDescriptor.ts` retains localized assertions; the private existing `R`/tagged-payload assertions still expose a pinned native alias gap. Contextual validation guards remain; schema-only semantics were not substituted.
 - **Replay and pending:** full journal reads/sorts, lifetime applied-entry tracking, and the checkpoint sentinel remain. Useful native seams would be bounded replay/catch-up and read-only pending inspection.
 - **Rejection and freshness:** permanent rejections need a product rollback or explicit discard strategy; diagnostics do not prove a full remote pull.

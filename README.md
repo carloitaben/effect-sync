@@ -267,7 +267,7 @@ Use focused Vitest integration tests with native EventLog: writes/readback, jour
 - **Replay and retention:** boot and catch-up reread the full journal and applied-entry tracking grows with the instance lifetime. Native row compaction shapes remote delivery. Contiguous Yjs updates merge in the ordinary unencrypted SQL server subscriber backlog and in a temporary local cold-replay view, not in remote-history compaction. Cold replay marks original IDs only after the view replays successfully. Neither path prunes stored history, changes local pending entries, or reduces journal read I/O.
 - **Freshness:** connection and pending status are diagnostic, not a guarantee of pull freshness. Cross-tab hints trigger durable journal rereads rather than sharing live in-memory state; missed hints recover on a later hint or wake.
 - **Compatibility:** versioned event tags do not imply upcasting, old-client support, or migration of existing local journals and pending writes.
-- **Upstream gaps:** `effect/eventlog` is unstable. The pinned native decoder aliases erase types during heterogeneous lookup, so the checked descriptor keeps localized assertions. The native authorization error union lacks an internal-server-error case; authorization SQL/codec infrastructure failures still become defects, not denials or typed auth errors.
+- **Native boundaries:** `effect/eventlog` is unstable. The pinned native decoder aliases erase types during heterogeneous lookup, so the checked descriptor keeps localized assertions. Authorization SQL/codec infrastructure failures become defects, not permission denials.
 
 ## Getting started
 
