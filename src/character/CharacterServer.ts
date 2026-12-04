@@ -68,8 +68,18 @@ const runQuery = <A, R>(
 ) =>
   effect.pipe(
     Effect.catchTags({
-      EffectDrizzleQueryError: Effect.die,
-      SchemaError: Effect.die,
+      EffectDrizzleQueryError: () =>
+        Effect.fail(
+          new CharacterPersistenceError({
+            message: "Character persistence failed",
+          }),
+        ),
+      SchemaError: () =>
+        Effect.fail(
+          new CharacterPersistenceError({
+            message: "Character persistence failed",
+          }),
+        ),
     }),
   )
 

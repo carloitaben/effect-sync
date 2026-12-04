@@ -52,17 +52,6 @@ type AccountPlatform = Omit<ReplicaPlatform, "remote"> & {
   >
 }
 
-type AccountRuntimeValue = {
-  readonly account: AccountKey
-  readonly platform: ReplicaPlatform & {
-    readonly directoryJournal: ReplicaPlatform["journal"]
-  }
-  readonly transport: SubscriptionRef.SubscriptionRef<
-    "connected" | "disconnected"
-  >
-  readonly protocol: Effect.Effect<RpcClient.Protocol["Service"]>
-}
-
 const AccountKeyJson = Schema.fromJsonString(AccountKey)
 const ReplicaKeyJson = Schema.fromJsonString(ReplicaKey)
 const encodeAccountKey = Schema.encodeSync(AccountKeyJson)
@@ -80,6 +69,46 @@ export const accountJournalDatabase = (
   database: string,
 ): string => resolveReplicaAddress(database, account).database
 
+const makeAccountRuntime = (
+  rawKey: string,
+  platformFor: (account: AccountKey) => AccountPlatform,
+) =>
+  Effect.gen(function* () {
+    const account = decodeAccountKey(rawKey)
+    const accountPlatform = platformFor(account)
+    const resolveAddress = (database: string) =>
+      resolveReplicaAddress(database, account)
+    const transport = yield* SubscriptionRef.make<"connected" | "disconnected">(
+      "disconnected",
+    )
+    const scope = yield* Effect.scope
+    const memoMap = yield* Layer.makeMemoMap
+    const protocol = Layer.buildWithMemoMap(
+      accountPlatform.protocol({
+        onConnect: SubscriptionRef.set(transport, "connected"),
+        onDisconnect: SubscriptionRef.set(transport, "disconnected"),
+      }),
+      memoMap,
+      scope,
+    ).pipe(Effect.map((context) => Context.get(context, RpcClient.Protocol)))
+    const { protocol: _makeProtocol, remote, ...platform } = accountPlatform
+    return {
+      account,
+      transport,
+      protocol,
+      platform: {
+        ...platform,
+        resolveAddress,
+        remote: (hooks: RpcClient.ConnectionHooks["Service"]) =>
+          Layer.unwrap(
+            Effect.map(protocol, (sharedProtocol) =>
+              remote(hooks, sharedProtocol),
+            ),
+          ),
+      },
+    }
+  })
+
 /**
  * The immutable account a registry activation belongs to. It is read once from
  * the account atom key; nothing can change the account inside this scope. Its
@@ -87,7 +116,7 @@ export const accountJournalDatabase = (
  */
 export class AccountRuntime extends Context.Service<
   AccountRuntime,
-  AccountRuntimeValue
+  Effect.Success<ReturnType<typeof makeAccountRuntime>>
 >()("ReplicaRuntime/AccountRuntime") {}
 
 const accountGraphs = <Graph extends { readonly runtime: Atom.Atom<unknown> }>(
@@ -112,46 +141,7 @@ export const makeReplicaAtoms = (
   platformFor: (account: AccountKey) => AccountPlatform,
 ) => {
   const accountLayer = Atom.family((rawKey: string) =>
-    Layer.effect(
-      AccountRuntime,
-      Effect.gen(function* () {
-        const account = decodeAccountKey(rawKey)
-        const accountPlatform = platformFor(account)
-        const resolveAddress = (database: string) =>
-          resolveReplicaAddress(database, account)
-        const transport = yield* SubscriptionRef.make<
-          "connected" | "disconnected"
-        >("disconnected")
-        const scope = yield* Effect.scope
-        const memoMap = yield* Layer.makeMemoMap
-        const protocol = Layer.buildWithMemoMap(
-          accountPlatform.protocol({
-            onConnect: SubscriptionRef.set(transport, "connected"),
-            onDisconnect: SubscriptionRef.set(transport, "disconnected"),
-          }),
-          memoMap,
-          scope,
-        ).pipe(
-          Effect.map((context) => Context.get(context, RpcClient.Protocol)),
-        )
-        const { protocol: _makeProtocol, remote, ...platform } = accountPlatform
-        return {
-          account,
-          transport,
-          protocol,
-          platform: {
-            ...platform,
-            resolveAddress,
-            remote: (hooks) =>
-              Layer.unwrap(
-                Effect.map(protocol, (sharedProtocol) =>
-                  remote(hooks, sharedProtocol),
-                ),
-              ),
-          },
-        }
-      }),
-    ),
+    Layer.effect(AccountRuntime, makeAccountRuntime(rawKey, platformFor)),
   )
   const accountRuntime = Atom.family((rawKey: string) =>
     Atom.runtime(accountLayer(rawKey)),

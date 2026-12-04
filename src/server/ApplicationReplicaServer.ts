@@ -84,8 +84,8 @@ const configuration = Effect.gen(function* () {
   const db = yield* Database
   // The resource router accepts policies with their services already supplied.
   const bindDatabase =
-    <Args extends ReadonlyArray<unknown>>(
-      check: (...args: Args) => Effect.Effect<boolean, never, Database>,
+    <Args extends ReadonlyArray<unknown>, E>(
+      check: (...args: Args) => Effect.Effect<boolean, E, Database>,
     ) =>
     (...args: Args) =>
       Effect.provideService(check(...args), Database, db)

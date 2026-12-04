@@ -17,12 +17,14 @@ import {
   CharacterRow,
   storeIdFor,
 } from "../src/character/Character.ts"
+import { characterAuthorization } from "../src/character/CharacterServer.ts"
 import {
   UserPreferenceAssignment,
   UserPreferenceSetting,
   preferenceStoreIdFor,
   userPreferenceDefaults,
 } from "../src/preferences/Preferences.ts"
+import { Database } from "../src/server/db/Database.ts"
 import {
   characterAccess,
   characterProjection,
@@ -220,19 +222,26 @@ describe("authorization", () => {
           sql`UPDATE character_access SET role = 'corrupt' WHERE characterId = 'fox' AND userId = 'alice'`,
         )
 
-        const exit = yield* Effect.exit(
+        const exit = yield* characterAuthorization
+          .authorizeRead("alice-device-a", "fox")
+          .pipe(Effect.provideService(Database, server.current.db), Effect.exit)
+        expect(Exit.isFailure(exit)).toBe(true)
+        if (Exit.isFailure(exit)) {
+          const failure = exit.cause.reasons.find(Cause.isFailReason)
+          expect(failure?._tag === "Fail" && failure.error._tag).toBe(
+            "CharacterPersistenceError",
+          )
+        }
+        const boundary = yield* Effect.exit(
           server.current.authorization.authorizeRead({
             publicKey: "alice-device-a",
             storeId: storeIdFor("fox"),
           }),
         )
-        expect(Exit.isFailure(exit)).toBe(true)
-        if (Exit.isFailure(exit)) {
-          const die = exit.cause.reasons.find(Cause.isDieReason)
-          expect(die !== undefined && Schema.isSchemaError(die.defect)).toBe(
-            true,
-          )
-        }
+        expect(
+          Exit.isFailure(boundary) &&
+            boundary.cause.reasons.some(Cause.isDieReason),
+        ).toBe(true)
       }),
   )
 

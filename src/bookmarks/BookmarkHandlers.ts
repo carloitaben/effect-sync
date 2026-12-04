@@ -16,7 +16,7 @@ const makeProjection = RowProjection.makeMapProjection(
 
 export class Projection extends Context.Service<
   Projection,
-  RowProjection.RowProjection<Bookmark, Bookmark["characterId"]>
+  Effect.Success<typeof makeProjection>
 >()("Bookmarks/Projection") {}
 
 export const projectionLayer = Layer.effect(Projection, makeProjection)

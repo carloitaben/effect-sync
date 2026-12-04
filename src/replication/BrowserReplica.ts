@@ -25,12 +25,14 @@ export class Owner extends Context.Service<
   }
 >()("BrowserReplica/Owner") {}
 
+const makeBoundOwner = (
+  account: Owner["Service"],
+  config: Replica.NativeResource,
+) => ({ account, config })
+
 export class BoundOwner extends Context.Service<
   BoundOwner,
-  {
-    readonly account: Owner["Service"]
-    readonly config: Replica.NativeResource
-  }
+  ReturnType<typeof makeBoundOwner>
 >()("BrowserReplica/BoundOwner") {}
 
 export const bindOwner = <E, R>(
@@ -39,10 +41,9 @@ export const bindOwner = <E, R>(
 ) =>
   Layer.effect(
     BoundOwner,
-    Effect.map(Owner, (account) => ({
-      account,
-      config: config(account.userId),
-    })),
+    Effect.map(Owner, (account) =>
+      makeBoundOwner(account, config(account.userId)),
+    ),
   ).pipe(Layer.provide(account))
 
 export const accountResource = <E, R>(

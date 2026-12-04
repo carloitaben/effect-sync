@@ -74,16 +74,16 @@ const recordRejectionQuery = SqlSchema.void({
     ),
 })
 
-export const makeSyncAuthorization = <R>(policy: {
+export const makeSyncAuthorization = <E, R>(policy: {
   readonly authorizeRead: (
     publicKey: string,
     storeId: string,
-  ) => Effect.Effect<boolean>
+  ) => Effect.Effect<boolean, E>
   readonly authorizeWrite: (
     publicKey: string,
     storeId: string,
     entries: ReadonlyArray<ReplicaEntry>,
-  ) => Effect.Effect<boolean, never, R>
+  ) => Effect.Effect<boolean, E, R>
 }) => {
   const runQuery = <A, QueryR>(
     effect: Effect.Effect<
@@ -117,8 +117,8 @@ export const makeSyncAuthorization = <R>(policy: {
     })
   }
 
-  // Effect 4.1.5's ports cannot report infrastructure failures as typed errors.
-  // Defect only Drizzle query errors here; declared auth/store errors stay typed.
+  // Effect 4.1.5's authorization port cannot report infrastructure failures.
+  // Preserve policy failures until this boundary rather than reporting them as denials.
   type Authorization =
     EventLogServerUnencrypted.EventLogServerAuthorization["Service"]
   return {
@@ -148,7 +148,9 @@ export const makeSyncAuthorization = <R>(policy: {
       publicKey,
       storeId,
     }: Parameters<Authorization["authorizeRead"]>[0]) {
-      const allowed = yield* policy.authorizeRead(publicKey, storeId)
+      const allowed = yield* policy
+        .authorizeRead(publicKey, storeId)
+        .pipe(Effect.orDie)
       if (!allowed)
         return yield* new EventLogServerUnencrypted.EventLogServerAuthError({
           reason: "Forbidden",
@@ -163,7 +165,9 @@ export const makeSyncAuthorization = <R>(policy: {
     }: Parameters<Authorization["authorizeWrite"]>[0]) {
       const user = yield* runQuery(userIdFor({ publicKey }))
       const userId = user._tag === "Some" ? user.value.userId : undefined
-      const allowed = yield* policy.authorizeWrite(publicKey, storeId, entries)
+      const allowed = yield* policy
+        .authorizeWrite(publicKey, storeId, entries)
+        .pipe(Effect.orDie)
       const reason = allowed
         ? undefined
         : `user ${userId ?? "?"} cannot write valid events to ${storeId}`
@@ -192,26 +196,51 @@ export const makeSyncAuthorization = <R>(policy: {
 }
 
 /** Only stores of existing characters and users resolve. */
-export const makeStoreMappingLayer = (
-  exists: (storeId: string) => Effect.Effect<boolean>,
+export const makeStoreMappingLayer = <E>(
+  exists: (storeId: string) => Effect.Effect<boolean, E>,
 ) =>
   Layer.succeed(
     EventLogServerUnencrypted.StoreMapping,
-    // StoreMapping errors become Unauthorized on writes in Effect 4.1.5, so only
-    // NotFound remains typed; do not relabel a database failure as PersistenceFailure.
     EventLogServerUnencrypted.StoreMapping.of({
       resolve: ({ publicKey, storeId }) =>
-        Effect.flatMap(exists(storeId), (ok) =>
-          ok
-            ? Effect.succeed(EventLogMessage.StoreId.make(storeId))
-            : Effect.fail(
+        Effect.flatMap(
+          exists(storeId).pipe(
+            Effect.tapError((cause) =>
+              Effect.logError("Store lookup failed", cause),
+            ),
+            Effect.mapError(
+              () =>
                 new EventLogServerUnencrypted.EventLogServerStoreError({
-                  reason: "NotFound",
+                  reason: "PersistenceFailure",
                   publicKey,
                   storeId,
                 }),
-              ),
+            ),
+          ),
+          (ok) =>
+            ok
+              ? Effect.succeed(EventLogMessage.StoreId.make(storeId))
+              : Effect.fail(
+                  new EventLogServerUnencrypted.EventLogServerStoreError({
+                    reason: "NotFound",
+                    publicKey,
+                    storeId,
+                  }),
+                ),
         ),
-      hasStore: ({ storeId }) => exists(storeId),
+      hasStore: ({ publicKey, storeId }) =>
+        exists(storeId).pipe(
+          Effect.tapError((cause) =>
+            Effect.logError("Store lookup failed", cause),
+          ),
+          Effect.mapError(
+            () =>
+              new EventLogServerUnencrypted.EventLogServerStoreError({
+                reason: "PersistenceFailure",
+                publicKey,
+                storeId,
+              }),
+          ),
+        ),
     }),
   )
