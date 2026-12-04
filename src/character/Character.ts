@@ -1,10 +1,5 @@
 import * as Effect from "effect/Effect"
-import {
-  EventGroup,
-  EventLog,
-  EventLogMessage,
-  EventRow,
-} from "effect/eventlog"
+import { EventGroup, EventLog, EventRow } from "effect/eventlog"
 import * as Layer from "effect/Layer"
 import * as Schema from "effect/Schema"
 import * as Y from "yjs"
@@ -12,6 +7,7 @@ import * as Definition from "../replication/Definition.ts"
 import * as Model from "../replication/Model.ts"
 import * as Mutation from "../replication/Mutation.ts"
 import * as Query from "../replication/Query.ts"
+import { prefixedStore } from "../replication/ReplicaDescriptor.ts"
 import { Outfit } from "./Outfit.ts"
 
 export const CharacterStatus = Schema.Literals(["draft", "active", "retired"])
@@ -189,19 +185,10 @@ export const CharacterDocumentCompaction = EventLog.groupCompaction(
 )
 
 /** One sync store per character. */
-const CharacterStoreId = Schema.TemplateLiteralParser([
-  "character:",
-  Schema.NonEmptyString,
-])
-export type CharacterStoreIdSuffix = (typeof CharacterStoreId.Type)[1]
-
-export const storeIdFor = (characterId: string) =>
-  EventLogMessage.StoreId.make(`character:${characterId}`)
-
-export const characterIdFromStoreId = (storeId: string): string | undefined => {
-  const result = Schema.decodeUnknownOption(CharacterStoreId)(storeId)
-  return result._tag === "Some" ? result.value[1] : undefined
-}
+export const CharacterStore = prefixedStore("character")
+export type CharacterStoreIdSuffix = typeof CharacterStore.keySchema.Type
+export const { make: storeIdFor, parse: characterIdFromStoreId } =
+  CharacterStore
 
 export const DocumentFields = ["bio", "backstory"] as const
 export type DocumentField = (typeof DocumentFields)[number]

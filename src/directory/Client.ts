@@ -82,6 +82,23 @@ const cacheKey = (serverUrl: string, userId: string) =>
 const canonicalUrl = (serverUrl: string) =>
   `${serverUrl.replace(/\/+$/, "")}/directory`
 
+const usesLocalRow = (overlay: DirectoryOverlayState) =>
+  overlay.pending || overlay.awaitingCanonicalRevision !== null
+
+export const characterForBootstrap = (
+  state: DirectoryClientState,
+  characterId: string,
+): Character | null | undefined => {
+  const overlay = state.overlays.find((row) => row.id === characterId)
+  if (overlay !== undefined && usesLocalRow(overlay)) return overlay.row
+  const row = state.snapshotRows.find(
+    (candidate) => candidate.id === characterId,
+  )
+  if (row === undefined) return undefined
+  const { id, name, species, status, isArchived } = row
+  return { id, name, species, status, isArchived }
+}
+
 const overlayRows = (model: Model): ReadonlyArray<DirectoryRow> => {
   const overlays = new Map(
     model.overlays.map((overlay) => [overlay.id, overlay]),
@@ -89,7 +106,7 @@ const overlayRows = (model: Model): ReadonlyArray<DirectoryRow> => {
   return model.snapshot.flatMap((serverRow) => {
     const overlay = overlays.get(serverRow.id)
     if (!overlay) return [serverRow]
-    if (overlay.pending || overlay.awaitingCanonicalRevision !== null) {
+    if (usesLocalRow(overlay)) {
       return overlay.row === null
         ? []
         : [{ ...overlay.row, role: serverRow.role }]

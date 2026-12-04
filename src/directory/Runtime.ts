@@ -120,7 +120,6 @@ export const makeDirectoryRuntime = (
               passive: false,
               bufferSize: 32,
             }).pipe(
-              Stream.filter((event) => decodeHint(event.data)._tag === "Some"),
               Stream.map((event) => decodeHint(event.data)),
               Stream.filter((hint) => hint._tag === "Some"),
               Stream.map((hint) => hint.value.characterId),

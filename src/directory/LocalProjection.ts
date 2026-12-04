@@ -5,12 +5,14 @@ import { EventJournal } from "effect/eventlog"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as KeyValueStore from "effect/persistence/KeyValueStore"
-import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import type { Character } from "../character/Character.ts"
 import { CharacterRow } from "../character/Character.ts"
 import { makeCharacterScalarProjector } from "../character/ScalarProjection.ts"
-import { inspectPendingEntries } from "../replication/JournalReplay.ts"
+import {
+  decodeRemoteId,
+  inspectPendingEntries,
+} from "../replication/JournalReplay.ts"
 import { resolveReplicaAddress } from "../replication/ReplicaPlatform.ts"
 import * as BrowserPlatform from "../sync/BrowserPlatform.ts"
 import {
@@ -39,10 +41,6 @@ export class LocalProjectionError extends Data.TaggedError(
   readonly operation: "remote-id" | "journal" | "projection"
   readonly cause: unknown
 }> {}
-
-const RemoteIdFromBase64 = Schema.Uint8ArrayFromBase64.pipe(
-  Schema.decodeTo(EventJournal.RemoteId),
-)
 
 const hasScalarEntry = (entries: ReadonlyArray<EventJournal.Entry>) =>
   entries.some((entry) => entry.event === CharacterRow.tag)
@@ -98,9 +96,7 @@ export const makeLocalProjectionReader = (
           if (storedRemoteId === undefined) {
             pendingScalar = hasScalarEntry(entries)
           } else {
-            const remoteId = yield* Schema.decodeUnknownEffect(
-              RemoteIdFromBase64,
-            )(storedRemoteId).pipe(
+            const remoteId = yield* decodeRemoteId(storedRemoteId).pipe(
               Effect.mapError(
                 (cause) =>
                   new LocalProjectionError({ operation: "remote-id", cause }),

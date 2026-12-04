@@ -1,11 +1,9 @@
-import { EventLogMessage } from "effect/eventlog"
-import * as Schema from "effect/Schema"
 import * as ReplicaDescriptor from "../replication/ReplicaDescriptor.ts"
 import {
   CharacterEvents,
   CharacterRow,
   OutfitRow,
-  characterIdFromStoreId,
+  CharacterStore,
 } from "./Character.ts"
 
 export const CharacterDescriptor = ReplicaDescriptor.make({
@@ -27,10 +25,5 @@ export const CharacterDescriptor = ReplicaDescriptor.make({
       return event.payload.characterId === characterId
     return false
   },
-  store: {
-    keySchema: Schema.NonEmptyString,
-    make: (id: string) => EventLogMessage.StoreId.make(`character:${id}`),
-    parse: characterIdFromStoreId,
-    journalDatabase: (id: string) => `character-journal:${id}`,
-  },
+  store: CharacterStore,
 })

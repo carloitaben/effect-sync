@@ -1,5 +1,4 @@
 import { eq, sql } from "drizzle-orm"
-import { EffectDrizzleQueryError } from "drizzle-orm/effect-core/errors"
 import * as Clock from "effect/Clock"
 import * as DateTime from "effect/DateTime"
 import * as Effect from "effect/Effect"
@@ -12,7 +11,7 @@ import type { ReplicaEntry } from "../replication/ReplicaDescriptor.ts"
 import { Database } from "./db/Database.ts"
 import { identities, syncRejections } from "./db/schema.ts"
 
-const userIdFor = SqlSchema.findOneOption({
+export const userIdFor = SqlSchema.findOneOption({
   Request: Schema.Struct({ publicKey: Schema.String }),
   Result: Schema.Struct({ userId: Schema.String }),
   execute: ({ publicKey }) =>
@@ -85,19 +84,6 @@ export const makeSyncAuthorization = <E, R>(policy: {
     entries: ReadonlyArray<ReplicaEntry>,
   ) => Effect.Effect<boolean, E, R>
 }) => {
-  const runQuery = <A, QueryR>(
-    effect: Effect.Effect<
-      A,
-      EffectDrizzleQueryError | Schema.SchemaError,
-      QueryR
-    >,
-  ) =>
-    effect.pipe(
-      Effect.catchTags({
-        EffectDrizzleQueryError: Effect.die,
-        SchemaError: Effect.die,
-      }),
-    )
   const recordRejection = (r: {
     publicKey: string
     storeId: string
@@ -126,12 +112,7 @@ export const makeSyncAuthorization = <E, R>(policy: {
       publicKey,
       signingPublicKey,
     }: Parameters<Authorization["authorizeIdentity"]>[0]) {
-      const identity = yield* identityFor({ publicKey }).pipe(
-        Effect.catchTags({
-          EffectDrizzleQueryError: Effect.die,
-          SchemaError: Effect.die,
-        }),
-      )
+      const identity = yield* identityFor({ publicKey }).pipe(Effect.orDie)
       if (
         identity._tag === "None" ||
         signingPublicKey === undefined ||
@@ -163,28 +144,20 @@ export const makeSyncAuthorization = <E, R>(policy: {
       storeId,
       entries,
     }: Parameters<Authorization["authorizeWrite"]>[0]) {
-      const user = yield* runQuery(userIdFor({ publicKey }))
-      const userId = user._tag === "Some" ? user.value.userId : undefined
       const allowed = yield* policy
         .authorizeWrite(publicKey, storeId, entries)
         .pipe(Effect.orDie)
-      const reason = allowed
-        ? undefined
-        : `user ${userId ?? "?"} cannot write valid events to ${storeId}`
-
-      if (reason === undefined) return yield* Effect.void
+      if (allowed) return
+      const user = yield* userIdFor({ publicKey }).pipe(Effect.orDie)
+      const userId = user._tag === "Some" ? user.value.userId : undefined
+      const reason = `user ${userId ?? "?"} cannot write valid events to ${storeId}`
       yield* recordRejection({
         publicKey,
         storeId,
         userId,
         entryCount: entries.length,
         reason,
-      }).pipe(
-        Effect.catchTags({
-          EffectDrizzleQueryError: Effect.die,
-          SchemaError: Effect.die,
-        }),
-      )
+      }).pipe(Effect.orDie)
       return yield* new EventLogServerUnencrypted.EventLogServerAuthError({
         reason: "Unauthorized",
         publicKey,
@@ -198,49 +171,40 @@ export const makeSyncAuthorization = <E, R>(policy: {
 /** Only stores of existing characters and users resolve. */
 export const makeStoreMappingLayer = <E>(
   exists: (storeId: string) => Effect.Effect<boolean, E>,
-) =>
-  Layer.succeed(
+) => {
+  const hasStore = ({
+    publicKey,
+    storeId,
+  }: Parameters<
+    EventLogServerUnencrypted.StoreMapping["Service"]["hasStore"]
+  >[0]) =>
+    exists(storeId).pipe(
+      Effect.tapError((cause) => Effect.logError("Store lookup failed", cause)),
+      Effect.mapError(
+        () =>
+          new EventLogServerUnencrypted.EventLogServerStoreError({
+            reason: "PersistenceFailure",
+            publicKey,
+            storeId,
+          }),
+      ),
+    )
+  return Layer.succeed(
     EventLogServerUnencrypted.StoreMapping,
     EventLogServerUnencrypted.StoreMapping.of({
       resolve: ({ publicKey, storeId }) =>
-        Effect.flatMap(
-          exists(storeId).pipe(
-            Effect.tapError((cause) =>
-              Effect.logError("Store lookup failed", cause),
-            ),
-            Effect.mapError(
-              () =>
+        Effect.flatMap(hasStore({ publicKey, storeId }), (ok) =>
+          ok
+            ? Effect.succeed(EventLogMessage.StoreId.make(storeId))
+            : Effect.fail(
                 new EventLogServerUnencrypted.EventLogServerStoreError({
-                  reason: "PersistenceFailure",
+                  reason: "NotFound",
                   publicKey,
                   storeId,
                 }),
-            ),
-          ),
-          (ok) =>
-            ok
-              ? Effect.succeed(EventLogMessage.StoreId.make(storeId))
-              : Effect.fail(
-                  new EventLogServerUnencrypted.EventLogServerStoreError({
-                    reason: "NotFound",
-                    publicKey,
-                    storeId,
-                  }),
-                ),
+              ),
         ),
-      hasStore: ({ publicKey, storeId }) =>
-        exists(storeId).pipe(
-          Effect.tapError((cause) =>
-            Effect.logError("Store lookup failed", cause),
-          ),
-          Effect.mapError(
-            () =>
-              new EventLogServerUnencrypted.EventLogServerStoreError({
-                reason: "PersistenceFailure",
-                publicKey,
-                storeId,
-              }),
-          ),
-        ),
+      hasStore,
     }),
   )
+}

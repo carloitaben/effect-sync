@@ -1,30 +1,21 @@
-import { useAtom, useAtomValue } from "@effect/atom-react"
-import * as Cause from "effect/Cause"
+import type { useAtom } from "@effect/atom-react"
 import * as AsyncResult from "effect/reactivity/AsyncResult"
 import { useMemo } from "react"
 import type { DirectoryRow } from "../directory/Directory.ts"
-import { replicaAtoms, type AccountKey } from "../sync/ReplicaRuntime.ts"
-import {
-  bookmarkStoreIdFor,
-  ReadBookmarks,
-  BookmarkRow,
-  WriteBookmark,
-  type Bookmark,
-} from "./Bookmarks.ts"
+import { describeCause, type AccountKey } from "../sync/ReplicaRuntime.ts"
+import { BookmarkRow, type Bookmark } from "./Bookmarks.ts"
+import { useBookmarks } from "./useBookmarks.ts"
 
 export function BookmarksPanel(props: {
   account: AccountKey
   rows: ReadonlyArray<DirectoryRow>
   onSelect: (id: string) => void
 }) {
-  const graph = replicaAtoms.bookmarks(props.account)
-  const spaceId = bookmarkStoreIdFor(props.account.userId)
-  const rows = useAtomValue(graph.query(spaceId, ReadBookmarks)(undefined))
-  const mutation = useMemo(
-    () => graph.mutation(spaceId, WriteBookmark),
-    [graph, spaceId],
-  )
-  const [removeResult, remove] = useAtom(mutation)
+  const {
+    rows,
+    writeResult: removeResult,
+    write: remove,
+  } = useBookmarks(props.account)
   if (!AsyncResult.isSuccess(rows)) {
     return AsyncResult.isFailure(rows) ? (
       <p role="alert">
@@ -52,9 +43,16 @@ function LoadedBookmarks(props: {
   remove: (characterId: string) => void
   removeResult: ReturnType<typeof useAtom>[0]
 }) {
-  const names = new Map(props.rows.map((row) => [row.id, row.name]))
-  const entries = Array.from(props.bookmarks.values()).sort(
-    (a, b) => a.createdAt.getTime() - b.createdAt.getTime(),
+  const names = useMemo(
+    () => new Map(props.rows.map((row) => [row.id, row.name])),
+    [props.rows],
+  )
+  const entries = useMemo(
+    () =>
+      Array.from(props.bookmarks.values()).sort(
+        (a, b) => a.createdAt.getTime() - b.createdAt.getTime(),
+      ),
+    [props.bookmarks],
   )
   return (
     <section aria-labelledby="bookmarks-heading">
@@ -94,9 +92,4 @@ function LoadedBookmarks(props: {
       )}
     </section>
   )
-}
-
-const describeCause = (cause: unknown) => {
-  const error = Cause.isCause(cause) ? Cause.squash(cause) : cause
-  return error instanceof Error ? error.message : String(error)
 }

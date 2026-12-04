@@ -2,6 +2,7 @@ import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import { EventRow } from "effect/eventlog"
 import * as Layer from "effect/Layer"
+import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as RowProjection from "../replication/RowProjection.ts"
 import {
   BookmarkRow,
@@ -24,12 +25,7 @@ export const projectionLayer = Layer.effect(Projection, makeProjection)
 const readBookmarks = ReadBookmarks.toLayer(
   Effect.map(
     Projection,
-    (projection) => () =>
-      Effect.map(
-        projection.all,
-        (rows) =>
-          new Map(rows.map((bookmark) => [bookmark.characterId, bookmark])),
-      ),
+    (projection) => () => SubscriptionRef.get(projection.ref),
   ),
 )
 

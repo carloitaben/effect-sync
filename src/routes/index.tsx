@@ -1,6 +1,5 @@
 import { RegistryProvider, useAtom, useAtomValue } from "@effect/atom-react"
 import { createFileRoute, useNavigate } from "@tanstack/react-router"
-import * as Cause from "effect/Cause"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
@@ -12,21 +11,21 @@ import { browser } from "react-dom"
 import { AccessManager } from "../auth/AccessManager.tsx"
 import type { PermissionStatus } from "../auth/PermissionStatus.ts"
 import * as AuthState from "../auth/State.ts"
-import {
-  bookmarkStoreIdFor,
-  BookmarkRow,
-  ReadBookmarks,
-  WriteBookmark,
-} from "../bookmarks/Bookmarks.ts"
+import { BookmarkRow } from "../bookmarks/Bookmarks.ts"
 import { BookmarksPanel } from "../bookmarks/BookmarksPanel.tsx"
+import { useBookmarks } from "../bookmarks/useBookmarks.ts"
 import { DirectoryQuery } from "../directory/Directory.ts"
 import { DirectoryPanel } from "../directory/DirectoryPanel.tsx"
 import { CharacterEditor } from "../editor/CharacterEditor.tsx"
 import { PreferencesSettings } from "../editor/PreferencesSettings.tsx"
-import { DebugPanel, SyncStatus } from "../editor/SyncPanel.tsx"
+import {
+  DebugPanel,
+  SyncStatus,
+  useNavigatorOnline,
+} from "../editor/SyncPanel.tsx"
 import {
   accountKey,
-  replicaAtoms,
+  describeCause,
   useDirectory,
   useReplica,
   useSubscriptionRef,
@@ -65,11 +64,6 @@ function Home() {
       </Suspense>
     </main>
   )
-}
-
-function describeCause(cause: Cause.Cause<unknown>) {
-  const error = Cause.squash(cause)
-  return error instanceof Error ? error.message : String(error)
 }
 
 function RouteContent() {
@@ -291,15 +285,15 @@ function RouteContent() {
   )
 }
 
-function DirectoryView(props: {
+type DirectoryViewProps = {
   account: { serverUrl: string; userId: string }
   selectedCharacterId: string
-  query: typeof Route.useSearch extends (...args: never[]) => infer A
-    ? A
-    : never
+  query: ReturnType<typeof Route.useSearch>
   navigate: (query: Record<string, unknown>) => void
   select: (id: string) => void
-}) {
+}
+
+function DirectoryView(props: DirectoryViewProps) {
   const client = useDirectory(props.account)
   if (AsyncResult.isFailure(client)) {
     return (
@@ -310,42 +304,18 @@ function DirectoryView(props: {
   return <LoadedDirectory {...props} runtime={client.value} />
 }
 
-function LoadedDirectory(props: {
-  account: { serverUrl: string; userId: string }
-  selectedCharacterId: string
-  query: typeof Route.useSearch extends (...args: never[]) => infer A
-    ? A
-    : never
-  navigate: (query: Record<string, unknown>) => void
-  select: (id: string) => void
-  runtime: import("../directory/Runtime.ts").DirectoryRuntime
-}) {
+function LoadedDirectory(
+  props: DirectoryViewProps & {
+    runtime: import("../directory/Runtime.ts").DirectoryRuntime
+  },
+) {
   const { service } = props.runtime
-  const [online, setOnline] = useState(navigator.onLine)
+  const online = useNavigatorOnline()
   const directory = useSubscriptionRef(service.state)
-  useEffect(() => {
-    const events = Stream.merge(
-      Stream.fromEventListener<Event>(window, "online", {
-        capture: false,
-        passive: false,
-        bufferSize: 1,
-      }),
-      Stream.fromEventListener<Event>(window, "offline", {
-        capture: false,
-        passive: false,
-        bufferSize: 1,
-      }),
-    )
-    const fiber = Effect.runFork(
-      events.pipe(
-        Stream.runForEach(() => Effect.sync(() => setOnline(navigator.onLine))),
-      ),
-    )
-    return () => {
-      void Effect.runPromise(Fiber.interrupt(fiber))
-    }
-  }, [])
-  const query = props.query
+  const pendingIDs = useMemo(
+    () => new Set(directory.pendingIds),
+    [directory.pendingIds],
+  )
   const status = !online
     ? { _tag: "Offline" as const }
     : directory.loading
@@ -357,35 +327,22 @@ function LoadedDirectory(props: {
     <LoadedDirectoryBookmarks
       {...props}
       rows={directory.rows}
-      query={query}
       status={status}
-      pendingIDs={new Set(directory.pendingIds)}
+      pendingIDs={pendingIDs}
       refresh={() => Effect.runFork(props.runtime.refresh())}
     />
   )
 }
 
-function LoadedDirectoryBookmarks(props: {
-  account: { serverUrl: string; userId: string }
-  selectedCharacterId: string
-  query: typeof Route.useSearch extends (...args: never[]) => infer A
-    ? A
-    : never
-  navigate: (query: Record<string, unknown>) => void
-  select: (id: string) => void
+type DirectoryBookmarksProps = DirectoryViewProps & {
   rows: ReadonlyArray<import("../directory/Directory.ts").DirectoryRow>
   status: import("../directory/DirectoryPanel.tsx").DirectoryViewStatus
   pendingIDs: ReadonlySet<string>
   refresh: () => void
-}) {
-  const bookmarks = replicaAtoms.bookmarks(props.account)
-  const spaceId = bookmarkStoreIdFor(props.account.userId)
-  const rows = useAtomValue(bookmarks.query(spaceId, ReadBookmarks)(undefined))
-  const mutation = useMemo(
-    () => bookmarks.mutation(spaceId, WriteBookmark),
-    [bookmarks, spaceId],
-  )
-  const [writeResult, write] = useAtom(mutation)
+}
+
+function LoadedDirectoryBookmarks(props: DirectoryBookmarksProps) {
+  const { rows, writeResult, write } = useBookmarks(props.account)
   if (!AsyncResult.isSuccess(rows)) {
     return (
       <>
@@ -420,26 +377,23 @@ function LoadedDirectoryBookmarks(props: {
   )
 }
 
-function LoadedDirectoryBookmarksReady(props: {
-  account: { serverUrl: string; userId: string }
-  selectedCharacterId: string
-  query: typeof Route.useSearch extends (...args: never[]) => infer A
-    ? A
-    : never
-  navigate: (query: Record<string, unknown>) => void
-  select: (id: string) => void
-  rows: ReadonlyArray<import("../directory/Directory.ts").DirectoryRow>
-  status: import("../directory/DirectoryPanel.tsx").DirectoryViewStatus
-  pendingIDs: ReadonlySet<string>
-  refresh: () => void
-  bookmarks: ReadonlyMap<string, import("../bookmarks/Bookmarks.ts").Bookmark>
-  setBookmark: (bookmark: import("../bookmarks/Bookmarks.ts").Bookmark) => void
-  removeBookmark: (characterId: string) => void
-  writeResult: import("effect/reactivity/AsyncResult").AsyncResult<
-    void,
-    unknown
-  >
-}) {
+function LoadedDirectoryBookmarksReady(
+  props: DirectoryBookmarksProps & {
+    bookmarks: ReadonlyMap<string, import("../bookmarks/Bookmarks.ts").Bookmark>
+    setBookmark: (
+      bookmark: import("../bookmarks/Bookmarks.ts").Bookmark,
+    ) => void
+    removeBookmark: (characterId: string) => void
+    writeResult: import("effect/reactivity/AsyncResult").AsyncResult<
+      void,
+      unknown
+    >
+  },
+) {
+  const bookmarkedIDs = useMemo(
+    () => new Set(props.bookmarks.keys()),
+    [props.bookmarks],
+  )
   return (
     <>
       {AsyncResult.isFailure(props.writeResult) && (
@@ -457,7 +411,7 @@ function LoadedDirectoryBookmarksReady(props: {
         selectedCharacterId={props.selectedCharacterId}
         pendingIDs={props.pendingIDs}
         viewStatus={props.status}
-        bookmarkedIDs={new Set(props.bookmarks.keys())}
+        bookmarkedIDs={bookmarkedIDs}
         onBookmark={(characterId) => {
           if (props.bookmarks.has(characterId)) {
             props.removeBookmark(characterId)
@@ -540,32 +494,7 @@ function Replica(props: {
     { userId, characterId, serverUrl },
     { permission, sessionExpired: props.sessionExpired },
   )
-  const [nowOnline, setNowOnline] = useState(navigator.onLine)
-
-  useEffect(() => {
-    const events = Stream.merge(
-      Stream.fromEventListener<Event>(window, "online", {
-        capture: false,
-        passive: false,
-        bufferSize: 1,
-      }),
-      Stream.fromEventListener<Event>(window, "offline", {
-        capture: false,
-        passive: false,
-        bufferSize: 1,
-      }),
-    )
-    const fiber = Effect.runFork(
-      events.pipe(
-        Stream.runForEach(() =>
-          Effect.sync(() => setNowOnline(navigator.onLine)),
-        ),
-      ),
-    )
-    return () => {
-      void Effect.runPromise(Fiber.interrupt(fiber))
-    }
-  }, [])
+  const nowOnline = useNavigatorOnline()
 
   const logout = () => {
     if (!navigator.onLine) return

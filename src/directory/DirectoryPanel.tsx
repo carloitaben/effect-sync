@@ -1,5 +1,5 @@
 import "./DirectoryPanel.css"
-import type { ChangeEvent } from "react"
+import { useMemo, type ChangeEvent } from "react"
 import {
   filterAndSortDirectory,
   normalizeDirectoryQuery,
@@ -39,7 +39,10 @@ export function DirectoryPanel({
   onBookmark,
 }: DirectoryPanelProps) {
   const normalized = normalizeDirectoryQuery(query)
-  const visibleRows = filterAndSortDirectory(rows, query)
+  const visibleRows = useMemo(
+    () => filterAndSortDirectory(rows, query),
+    [rows, query],
+  )
   const update = (change: Partial<DirectoryQueryInput>) =>
     onQueryChange({ ...query, ...change })
   const setSearch = (event: ChangeEvent<HTMLInputElement>) =>

@@ -1,16 +1,11 @@
 import { useAtom, useAtomValue } from "@effect/atom-react"
-import * as Cause from "effect/Cause"
 import * as Option from "effect/Option"
 import * as AsyncResult from "effect/reactivity/AsyncResult"
 import * as Schema from "effect/Schema"
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import type { PermissionStatus } from "../auth/PermissionStatus.ts"
-import {
-  bookmarkStoreIdFor,
-  BookmarkRow,
-  ReadBookmarks,
-  WriteBookmark,
-} from "../bookmarks/Bookmarks.ts"
+import { BookmarkRow } from "../bookmarks/Bookmarks.ts"
+import { useBookmarks } from "../bookmarks/useBookmarks.ts"
 import {
   type Character,
   CharacterRow,
@@ -20,7 +15,10 @@ import {
 } from "../character/Character.ts"
 import { OutfitId } from "../character/Outfit.ts"
 import type { CharacterRuntime } from "../sync/CharacterRuntime.ts"
-import { replicaAtoms, type AccountKey } from "../sync/ReplicaRuntime.ts"
+import {
+  describeCause as describeWriteFailure,
+  type AccountKey,
+} from "../sync/ReplicaRuntime.ts"
 import { bindTextarea } from "../sync/textareaBinding.ts"
 
 export function CharacterEditor({
@@ -148,14 +146,7 @@ function BookmarkToggle({
   account: AccountKey
   characterId: string
 }) {
-  const bookmarks = replicaAtoms.bookmarks(account)
-  const spaceId = bookmarkStoreIdFor(account.userId)
-  const rows = useAtomValue(bookmarks.query(spaceId, ReadBookmarks)(undefined))
-  const mutation = useMemo(
-    () => bookmarks.mutation(spaceId, WriteBookmark),
-    [bookmarks, spaceId],
-  )
-  const [writeResult, write] = useAtom(mutation)
+  const { rows, writeResult, write } = useBookmarks(account)
   const lastAction = useRef<"save" | "remove">("save")
   if (AsyncResult.isFailure(rows)) {
     return (
@@ -314,11 +305,6 @@ function OutfitPanel({
       </button>
     </section>
   )
-}
-
-const describeWriteFailure = (cause: unknown) => {
-  const error = Cause.isCause(cause) ? Cause.squash(cause) : cause
-  return error instanceof Error ? error.message : String(error)
 }
 
 /**

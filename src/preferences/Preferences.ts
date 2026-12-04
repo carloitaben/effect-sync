@@ -1,9 +1,10 @@
-import { EventLogMessage, EventRow } from "effect/eventlog"
+import { EventRow } from "effect/eventlog"
 import * as Schema from "effect/Schema"
 import * as Definition from "../replication/Definition.ts"
 import * as Model from "../replication/Model.ts"
 import * as Mutation from "../replication/Mutation.ts"
 import * as Query from "../replication/Query.ts"
+import { prefixedStore } from "../replication/ReplicaDescriptor.ts"
 
 export const UserPreferenceSetting = Schema.Literals([
   "showMatureContent",
@@ -60,22 +61,10 @@ export const UserPreferenceCompaction = EventRow.compaction(
   UserPreferenceAssignment,
 )
 
-export const preferenceStoreIdFor = (userId: string) =>
-  EventLogMessage.StoreId.make(`preferences:${userId}`)
-
-const PreferenceStoreId = Schema.TemplateLiteralParser([
-  "preferences:",
-  Schema.NonEmptyString,
-])
-export type PreferenceStoreIdSuffix = (typeof PreferenceStoreId.Type)[1]
-
-export const userIdFromPreferenceStoreId = (
-  storeId: string,
-): string | undefined => {
-  const result = Schema.decodeUnknownOption(PreferenceStoreId)(storeId)
-  return result._tag === "Some" ? result.value[1] : undefined
-}
-
-/** Separate namespace from character journals, including a character named "preferences". */
-export const preferencesJournalDatabaseFor = (userId: string) =>
-  `preferences-journal:${userId}`
+export const PreferenceStore = prefixedStore("preferences")
+export type PreferenceStoreIdSuffix = typeof PreferenceStore.keySchema.Type
+export const {
+  make: preferenceStoreIdFor,
+  parse: userIdFromPreferenceStoreId,
+  journalDatabase: preferencesJournalDatabaseFor,
+} = PreferenceStore

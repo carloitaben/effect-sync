@@ -63,6 +63,46 @@ Model + event-backed Mutation + Query ─▶ Definition
 
 This API follows the composition shape of `effect-local` at `4ad70672`, not its engine. `Mutation.make(name, { version, event })` wraps a native event to keep its wire tag, payload, key, success, and error semantics. The app supplies native journaling and protocol through a browser owner, not browser SQL. Each graph targets one bound resource, even when several share account transport. There is no SQL-backed optimistic mutation or rebase engine, and this API does not promise schema evolution, encrypted sync, or ephemeral replicas.
 
+### Replication module relationships
+
+The arrows show what is supplied to or composed into another module, not a sequence of network calls. These modules live in [`src/replication`](src/replication).
+
+```mermaid
+flowchart TD
+  Model["Model<br/>schema + identity"]
+  Mutation["Mutation<br/>native event + write handler"]
+  Query["Query<br/>read operation"]
+  Definition["Definition<br/>models + mutations + queries"]
+  Descriptor["ReplicaDescriptor<br/>event decoding + resource metadata"]
+  Contracts["ApplicationReplicaContract<br/>feature definitions + descriptors"]
+  Policy["ResourcePolicy<br/>store routing + validation"]
+  Browser["BrowserReplica<br/>bound resource + handlers"]
+  Replica["Replica<br/>journal, replay + sync lifecycle"]
+  Atom["ReplicaAtom<br/>query + mutation atoms"]
+  Store["ServerStore<br/>native handlers + authorization"]
+  Server["SyncServer<br/>RPC server layer"]
+  Native["Effect EventLog<br/>journal + replication"]
+
+  Model --> Definition
+  Mutation --> Definition
+  Query --> Definition
+  Mutation -->|"native event group"| Descriptor
+  Definition --> Contracts
+  Descriptor --> Contracts
+  Contracts --> Policy
+  Contracts -->|"application mutations"| Store
+  Policy -->|"authorization"| Store
+  Definition --> Browser
+  Descriptor -->|"resource metadata"| Browser
+  Browser --> Replica
+  Browser --> Atom
+  Replica --> Native
+  Store --> Native
+  Store --> Server
+```
+
+Feature code supplies the descriptors, definitions, handlers, and access policies. `ApplicationReplicaContract` checks that each descriptor's events match its definition; `ResourcePolicy` combines descriptor validation with feature authorization. `BrowserReplica` binds one resource, while `Replica` and `ServerStore` compose the native EventLog machinery on their respective sides.
+
 ### 1. Declare the feature
 
 From [`src/bookmarks/Bookmarks.ts`](src/bookmarks/Bookmarks.ts). `Model.make` names the model and schemas; `EventRow` owns the native row encoding and conflict behavior. The list query reads projected bookmarks, not the event journal directly.
@@ -233,7 +273,7 @@ Use focused Vitest integration tests with native EventLog: writes/readback, jour
 - **Replay and retention:** boot and catch-up reread the full journal and applied-entry tracking grows with the instance lifetime. Native row compaction shapes remote delivery. Contiguous Yjs updates merge in the ordinary unencrypted SQL server subscriber backlog and in a temporary local cold-replay view, not in remote-history compaction. Cold replay marks original IDs only after the view replays successfully. Neither path prunes stored history, changes local pending entries, or reduces journal read I/O.
 - **Freshness:** connection and pending status are diagnostic, not a guarantee of pull freshness. Cross-tab hints trigger durable journal rereads rather than sharing live in-memory state; missed hints recover on a later hint or wake.
 - **Compatibility:** versioned event tags do not imply upcasting, old-client support, or migration of existing local journals and pending writes.
-- **Upstream gaps:** `effect/eventlog` is unstable. The pinned native decoder aliases erase types during heterogeneous lookup, so the checked descriptor keeps a localized assertion. The native authorization error union lacks an internal-server-error case; authorization SQL/codec infrastructure failures still become defects, not denials or typed auth errors. A dependency patch to add `EventLogServerAuthInternalServerError` is pending approval, not part of this migration.
+- **Upstream gaps:** `effect/eventlog` is unstable. The pinned native decoder aliases erase types during heterogeneous lookup, so the checked descriptor keeps localized assertions. The native authorization error union lacks an internal-server-error case; authorization SQL/codec infrastructure failures still become defects, not denials or typed auth errors.
 
 ## Getting started
 
@@ -290,7 +330,7 @@ pnpm test:e2e                                           # Playwright vs dev app
 E2E_PROD=1 APP_PORT=3300 pnpm test:e2e offline-shell    # production offline reload
 ```
 
-Final app verification passed `NODE_OPTIONS=--expose-gc pnpm test` (194 tests / 39 files), typecheck, lint, format check, `git diff --check`, and build; lint/build reported advisory warnings. Development E2E passed 34 and skipped 1 production-only case; isolated production offline-shell passed 1. Earlier browser runs had unexplained fixture startup and login timeouts that were not reproduced or shown fixed. See [the refactor report](REPLICATION_REFACTOR_REPORT.md#8-tests-and-validation-evidence) for verification details and diagnostic artifacts.
+After the review fixes, `pnpm test` passed 194 tests across 39 files and `pnpm typecheck` passed. Earlier refactor verification also passed lint, format check, `git diff --check`, and build; lint/build reported advisory warnings. Development E2E passed 34 and skipped 1 production-only case; isolated production offline-shell passed 1. Build and E2E have not been rerun since the review fixes. Earlier browser runs had unexplained fixture startup and login timeouts that were not reproduced or shown fixed. See [the refactor report](REPLICATION_REFACTOR_REPORT.md#8-tests-and-validation-evidence) for verification details and diagnostic artifacts.
 
 ## Layout
 

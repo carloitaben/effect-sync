@@ -1,9 +1,10 @@
-import { EventLogMessage, EventRow } from "effect/eventlog"
+import { EventRow } from "effect/eventlog"
 import * as Schema from "effect/Schema"
 import * as Definition from "../replication/Definition.ts"
 import * as Model from "../replication/Model.ts"
 import * as Mutation from "../replication/Mutation.ts"
 import * as Query from "../replication/Query.ts"
+import { prefixedStore } from "../replication/ReplicaDescriptor.ts"
 
 /** One account's bookmark for a character. Character access is intentionally irrelevant. */
 export const Bookmark = Schema.Struct({
@@ -49,20 +50,9 @@ export const BookmarkCompaction = EventRow.compaction(
 )
 
 /** One private journal per account. */
-export const bookmarkStoreIdFor = (userId: string) =>
-  EventLogMessage.StoreId.make(`bookmarks:${userId}`)
-
-const BookmarkStoreId = Schema.TemplateLiteralParser([
-  "bookmarks:",
-  Schema.NonEmptyString,
-])
-
-export const userIdFromBookmarkStoreId = (
-  storeId: string,
-): string | undefined => {
-  const result = Schema.decodeUnknownOption(BookmarkStoreId)(storeId)
-  return result._tag === "Some" ? result.value[1] : undefined
-}
-
-export const bookmarksJournalDatabaseFor = (userId: string) =>
-  `bookmarks-journal:${userId}`
+export const BookmarkStore = prefixedStore("bookmarks")
+export const {
+  make: bookmarkStoreIdFor,
+  parse: userIdFromBookmarkStoreId,
+  journalDatabase: bookmarksJournalDatabaseFor,
+} = BookmarkStore

@@ -33,7 +33,7 @@ const useNow = (ms: number) => {
   return now
 }
 
-const useNavigatorOnline = () => {
+export const useNavigatorOnline = () => {
   const [online, setOnline] = useState(navigator.onLine)
   useEffect(() => {
     const events = Stream.merge(
@@ -63,10 +63,6 @@ const useNavigatorOnline = () => {
 const ago = (now: number, at: number | undefined) =>
   at === undefined ? "never" : `${Math.round((now - at) / 1000)}s ago`
 
-/**
- * Status derived only from real signals. "synchronized" requires an open transport AND
- * zero unacknowledged local entries; navigator.onLine is shown but never used for it.
- */
 /**
  * Status derived only from real signals. "synchronized" requires an open transport AND
  * zero unacknowledged local entries; navigator.onLine is shown but never used for it.

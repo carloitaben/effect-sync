@@ -1,6 +1,6 @@
 import * as Effect from "effect/Effect"
 import * as SchemaBinary from "effect/encoding/SchemaBinary"
-import { Event, EventGroup, type EventLogMessage } from "effect/eventlog"
+import { Event, EventGroup, EventLogMessage } from "effect/eventlog"
 import * as Result from "effect/Result"
 import * as Schema from "effect/Schema"
 import * as SchemaIssue from "effect/SchemaIssue"
@@ -26,7 +26,23 @@ export interface ReplicaResource {
   readonly journalDatabase: (key: string) => string
 }
 
-export const failReplicaDecode = (
+export const prefixedStore = (name: string) => {
+  const keySchema = Schema.NonEmptyString
+  const decode = Schema.decodeUnknownOption(
+    Schema.TemplateLiteralParser([`${name}:`, keySchema]),
+  )
+  return {
+    keySchema,
+    make: (key: string) => EventLogMessage.StoreId.make(`${name}:${key}`),
+    parse: (storeId: string) => {
+      const result = decode(storeId)
+      return result._tag === "Some" ? result.value[1] : undefined
+    },
+    journalDatabase: (key: string) => `${name}-journal:${key}`,
+  } satisfies ReplicaResource
+}
+
+const failReplicaDecode = (
   entry: ReplicaEntry,
 ): Effect.Effect<never, Schema.SchemaError> =>
   Effect.fail(

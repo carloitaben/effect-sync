@@ -1,5 +1,4 @@
 import { useAtom, useAtomValue } from "@effect/atom-react"
-import * as Cause from "effect/Cause"
 import * as AsyncResult from "effect/reactivity/AsyncResult"
 import { useMemo } from "react"
 import {
@@ -9,7 +8,11 @@ import {
   type UserPreferenceSetting,
   UserPreferenceAssignment,
 } from "../preferences/Preferences.ts"
-import { replicaAtoms, type AccountKey } from "../sync/ReplicaRuntime.ts"
+import {
+  describeCause,
+  replicaAtoms,
+  type AccountKey,
+} from "../sync/ReplicaRuntime.ts"
 
 const labels: ReadonlyArray<{
   readonly setting: UserPreferenceSetting
@@ -19,20 +22,13 @@ const labels: ReadonlyArray<{
   { setting: "blurSensitiveImages", label: "Blur sensitive images" },
   { setting: "showUnlistedCharacters", label: "Show unlisted characters" },
 ]
-const describeFailure = (cause: Cause.Cause<unknown>) => {
-  const error = Cause.squash(cause)
-  return error instanceof Error ? error.message : String(error)
-}
 
 export function PreferencesSettings({ account }: { account: AccountKey }) {
   const graph = replicaAtoms.preferences(account)
-  const preferences = useAtomValue(
-    graph.query(
-      preferenceStoreIdFor(account.userId),
-      ReadPreferences,
-    )(undefined),
-  )
   const spaceId = preferenceStoreIdFor(account.userId)
+  const preferences = useAtomValue(
+    graph.query(spaceId, ReadPreferences)(undefined),
+  )
   const mutation = useMemo(
     () => graph.mutation(spaceId, WritePreference),
     [graph, spaceId],
@@ -41,7 +37,7 @@ export function PreferencesSettings({ account }: { account: AccountKey }) {
   if (AsyncResult.isFailure(preferences)) {
     return (
       <p role="alert" className="error" data-testid="preferences-error">
-        Could not open saved settings: {describeFailure(preferences.cause)}
+        Could not open saved settings: {describeCause(preferences.cause)}
       </p>
     )
   }
@@ -56,7 +52,7 @@ export function PreferencesSettings({ account }: { account: AccountKey }) {
   const saveStatus = AsyncResult.isWaiting(saveResult)
     ? "Saving on this device…"
     : AsyncResult.isFailure(saveResult)
-      ? `Could not save locally: ${describeFailure(saveResult.cause)}`
+      ? `Could not save locally: ${describeCause(saveResult.cause)}`
       : AsyncResult.isSuccess(saveResult)
         ? "Saved on this device. Sync continues in the background when online."
         : "Changes are saved locally before syncing."

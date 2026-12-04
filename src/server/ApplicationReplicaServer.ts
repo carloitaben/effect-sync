@@ -19,12 +19,13 @@ import {
 import * as ServerStore from "../replication/ServerStore.ts"
 import * as SyncServer from "../replication/SyncServer.ts"
 import { Database } from "./db/Database.ts"
-import { identities, users } from "./db/schema.ts"
+import { users } from "./db/schema.ts"
 import { makeResourcePolicy } from "./ResourcePolicy.ts"
 import { ServerHandlers } from "./ServerHandlers.ts"
 import {
   makeStoreMappingLayer,
   makeSyncAuthorization,
+  userIdFor,
 } from "./SyncAuthorization.ts"
 
 const compaction = Layer.mergeAll(
@@ -33,19 +34,6 @@ const compaction = Layer.mergeAll(
   UserPreferenceCompaction,
   BookmarkCompaction,
 )
-
-const userIdFor = SqlSchema.findOneOption({
-  Request: Schema.Struct({ publicKey: Schema.String }),
-  Result: Schema.Struct({ userId: Schema.String }),
-  execute: ({ publicKey }) =>
-    Database.use((db) =>
-      db
-        .select({ userId: identities.userId })
-        .from(identities)
-        .where(eq(identities.publicKey, publicKey))
-        .limit(1),
-    ),
-})
 
 const userExists = SqlSchema.findAll({
   Request: Schema.Struct({ id: Schema.String }),

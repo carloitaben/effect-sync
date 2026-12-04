@@ -10,7 +10,6 @@ import { makeMapProjection } from "../replication/RowProjection.ts"
 import * as Bridge from "../sync/YjsEventLogBridge.ts"
 import {
   type Character,
-  CharacterRow,
   ListOutfits,
   OutfitRow,
   ReadCharacter,
@@ -21,6 +20,7 @@ import {
   WriteOutfit,
 } from "./Character.ts"
 import type { Outfit } from "./Outfit.ts"
+import { characterRowHandler } from "./ScalarProjection.ts"
 
 const makeProjection = Effect.gen(function* () {
   return {
@@ -81,15 +81,7 @@ export const queryLayer = Layer.mergeAll(
 export const mutationLayer = Layer.mergeAll(
   WriteCharacter.toLayer(
     Effect.map(Projection, (state) => {
-      const apply = EventRow.handler(CharacterRow, {
-        set: (row) => SubscriptionRef.set(state.character, Option.some(row)),
-        patch: (_id, fields) =>
-          SubscriptionRef.update(
-            state.character,
-            Option.map((row) => ({ ...row, ...fields })),
-          ),
-        remove: () => SubscriptionRef.set(state.character, Option.none()),
-      })
+      const apply = characterRowHandler(state.character)
       return (input) =>
         state.initializationLock.withPermit(
           Effect.uninterruptible(

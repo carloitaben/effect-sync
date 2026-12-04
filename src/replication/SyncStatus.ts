@@ -7,12 +7,11 @@ import * as FiberHandle from "effect/FiberHandle"
 import * as Layer from "effect/Layer"
 import * as KeyValueStore from "effect/persistence/KeyValueStore"
 import * as Schedule from "effect/Schedule"
-import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
-import { inspectPendingEntries } from "./JournalReplay.ts"
+import { decodeRemoteId, inspectPendingEntries } from "./JournalReplay.ts"
 import type { ReplicaAddress, ReplicaPlatform } from "./ReplicaPlatform.ts"
 
 export type Connection = "disconnected" | "connecting" | "connected"
@@ -68,11 +67,6 @@ export interface SyncStatusOptions {
 const limited = (items: ReadonlyArray<string>, item: string) =>
   [item, ...items].slice(0, 40)
 
-const decodeRemoteId = (id: string) =>
-  Schema.decodeUnknownEffect(Schema.Uint8ArrayFromBase64)(id).pipe(
-    Effect.map((bytes) => bytes as EventJournal.RemoteId),
-  )
-
 /** Per-replica connection, pending and diagnostic state; the transport itself stays account-scoped. */
 export const make = Effect.fn("SyncStatus.make")(function* (
   options: SyncStatusOptions,
@@ -103,17 +97,11 @@ export const make = Effect.fn("SyncStatus.make")(function* (
   let revision = 0
   const bumpRevision = Effect.sync(() => revision++)
   const setConnection = (connection: Connection) =>
-    (connection === "connected"
-      ? SubscriptionRef.update(sync, (value) => ({
-          ...value,
-          pending: undefined,
-        }))
-      : Effect.void
-    ).pipe(
-      Effect.andThen(
-        SubscriptionRef.update(sync, (value) => ({ ...value, connection })),
-      ),
-    )
+    SubscriptionRef.update(sync, (value) => ({
+      ...value,
+      connection,
+      pending: connection === "connected" ? undefined : value.pending,
+    }))
   const accessAllowed = yield* SubscriptionRef.make(true)
   const controls = yield* Semaphore.make(1)
   const connection = yield* FiberHandle.make()

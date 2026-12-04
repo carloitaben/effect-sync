@@ -5,6 +5,8 @@ import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import { Reactivity } from "effect/reactivity"
 import * as SubscriptionRef from "effect/SubscriptionRef"
+import { conflictsFor } from "../replication/JournalReplay.ts"
+import { journalOnlyHandler } from "../replication/RowProjection.ts"
 import {
   Character,
   CharacterCompaction,
@@ -14,6 +16,19 @@ import {
   OutfitRow,
   storeIdFor,
 } from "./Character.ts"
+
+export const characterRowHandler = (
+  character: SubscriptionRef.SubscriptionRef<Option.Option<Character>>,
+) =>
+  EventRow.handler(CharacterRow, {
+    set: (row) => SubscriptionRef.set(character, Option.some(row)),
+    patch: (_id, fields) =>
+      SubscriptionRef.update(
+        character,
+        Option.map((row) => ({ ...row, ...fields })),
+      ),
+    remove: () => SubscriptionRef.set(character, Option.none()),
+  })
 
 /**
  * Make a read-only scalar projector for an existing identity. It owns only
@@ -28,26 +43,9 @@ export const makeCharacterScalarProjector = Effect.fn(
   const journal = yield* EventJournal.makeMemory
   const handlers = EventLog.group(CharacterEvents, (items) =>
     items
-      .handle("CharacterRow.v1", (options) =>
-        EventRow.handler(CharacterRow, {
-          set: (row) => SubscriptionRef.set(character, Option.some(row)),
-          patch: (_id, fields) =>
-            SubscriptionRef.update(
-              character,
-              Option.map((row) => ({ ...row, ...fields })),
-            ),
-          remove: () => SubscriptionRef.set(character, Option.none()),
-        })(options),
-      )
+      .handle(CharacterRow.tag, characterRowHandler(character))
       .handle("CharacterDocumentUpdated.v1", () => Effect.void)
-      .handle(
-        OutfitRow.tag,
-        EventRow.handler(OutfitRow, {
-          set: () => Effect.void,
-          patch: () => Effect.void,
-          remove: () => Effect.void,
-        }),
-      ),
+      .handle(OutfitRow.tag, journalOnlyHandler(OutfitRow)),
   )
   const context = yield* Layer.build(
     EventLog.layer(
@@ -80,13 +78,8 @@ export const makeCharacterScalarProjector = Effect.fn(
         },
       })
       for (const entry of sorted) {
-        if (entry.event !== "CharacterRow.v1") continue
-        const conflicts = sorted.filter(
-          (candidate) =>
-            candidate.event === entry.event &&
-            candidate.primaryKey === entry.primaryKey &&
-            EventJournal.Entry.Order(candidate, entry) > 0,
-        )
+        if (entry.event !== CharacterRow.tag) continue
+        const conflicts = conflictsFor(sorted, entry)
         yield* replay({ entry, conflicts })
       }
       return yield* SubscriptionRef.get(character)

@@ -16,6 +16,7 @@ import {
   WriteOutfit,
 } from "../character/Character.ts"
 import type { Outfit } from "../character/Outfit.ts"
+import { characterForBootstrap } from "../directory/Client.ts"
 import * as DirectoryRuntime from "../directory/Runtime.ts"
 import * as BrowserReplica from "../replication/BrowserReplica.ts"
 import * as ReplicaAtom from "../replication/ReplicaAtom.ts"
@@ -149,27 +150,7 @@ export const makeAtom = <E, DE>(
               Stream.filter((state) => state.snapshotKnown),
               Stream.take(1),
               Stream.runForEach((state) => {
-                const overlay = state.overlays.find(
-                  (candidate) => candidate.id === characterId,
-                )
-                const hasLocalProjection =
-                  overlay !== undefined &&
-                  (overlay.pending ||
-                    overlay.awaitingCanonicalRevision !== null)
-                const snapshotRow = state.snapshotRows.find(
-                  (candidate) => candidate.id === characterId,
-                )
-                const character = hasLocalProjection
-                  ? overlay.row
-                  : snapshotRow === undefined
-                    ? undefined
-                    : {
-                        id: snapshotRow.id,
-                        name: snapshotRow.name,
-                        species: snapshotRow.species,
-                        status: snapshotRow.status,
-                        isArchived: snapshotRow.isArchived,
-                      }
+                const character = characterForBootstrap(state, characterId)
                 return character == null
                   ? Effect.void
                   : local

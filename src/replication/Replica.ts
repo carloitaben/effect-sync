@@ -154,14 +154,9 @@ export const openLog = <
         const result = yield* source === "rehydrate"
           ? effect
           : projection.withPermit(effect)
-        if (source !== "rehydrate" && source !== "cold-replay") {
-          yield* applied.mark(entry)
-        }
-        if (
-          source !== "rehydrate" &&
-          source !== "cold-replay" &&
-          event !== undefined
-        ) {
+        if (source === "rehydrate" || source === "cold-replay") return result
+        yield* applied.mark(entry)
+        if (event !== undefined) {
           yield* SubscriptionRef.update(diagnostics, (value) => ({
             ...value,
             recentEvents: [

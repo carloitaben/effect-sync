@@ -3,8 +3,24 @@ import * as Effect from "effect/Effect"
 import { EventJournal, EventLog } from "effect/eventlog"
 import * as MutableHashSet from "effect/MutableHashSet"
 import * as Queue from "effect/Queue"
+import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import { makeJournalHintStream } from "../sync/JournalHints.ts"
+
+export const decodeRemoteId = Schema.decodeEffect(
+  Schema.Uint8ArrayFromBase64.pipe(Schema.decodeTo(EventJournal.RemoteId)),
+)
+
+export const conflictsFor = (
+  entries: ReadonlyArray<EventJournal.Entry>,
+  entry: EventJournal.Entry,
+) =>
+  entries.filter(
+    (candidate) =>
+      candidate.event === entry.event &&
+      candidate.primaryKey === entry.primaryKey &&
+      EventJournal.Entry.Order(candidate, entry) > 0,
+  )
 
 /**
  * Replays durable journal entries into an in-memory projection. Journal hints
@@ -66,15 +82,9 @@ export const makeJournalReplay = <ReplayError>(
       yield* Effect.forEach(
         missing,
         (entry) =>
-          replay(
-            entry,
-            entries.filter(
-              (candidate) =>
-                candidate.event === entry.event &&
-                candidate.primaryKey === entry.primaryKey &&
-                EventJournal.Entry.Order(candidate, entry) > 0,
-            ),
-          ).pipe(Effect.andThen(applied.mark(entry))),
+          replay(entry, conflictsFor(entries, entry)).pipe(
+            Effect.andThen(applied.mark(entry)),
+          ),
         { discard: true },
       )
       if (onRefresh !== undefined) yield* onRefresh(entries)
@@ -88,12 +98,7 @@ export const makeJournalReplay = <ReplayError>(
         replay(
           entry,
           compactors?.has(entry.event)
-            ? initialEntries.filter(
-                (candidate) =>
-                  candidate.event === entry.event &&
-                  candidate.primaryKey === entry.primaryKey &&
-                  EventJournal.Entry.Order(candidate, entry) > 0,
-              )
+            ? conflictsFor(initialEntries, entry)
             : [],
           true,
         ),

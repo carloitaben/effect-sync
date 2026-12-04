@@ -18,7 +18,7 @@ import * as BrowserReplica from "../replication/BrowserReplica.ts"
 import * as ReplicaAtom from "../replication/ReplicaAtom.ts"
 import {
   resolveReplicaAddress,
-  type ReplicaPlatform,
+  type AccountReplicaPlatform,
 } from "../replication/ReplicaPlatform.ts"
 import * as BrowserPlatform from "./BrowserPlatform.ts"
 import * as CharacterRuntime from "./CharacterRuntime.ts"
@@ -36,21 +36,6 @@ export const ReplicaKey = Schema.Struct({
   characterId: Schema.String,
 })
 export type ReplicaKey = typeof ReplicaKey.Type
-
-type AccountPlatform = Omit<ReplicaPlatform, "remote"> & {
-  readonly directoryJournal: ReplicaPlatform["journal"]
-  readonly protocol: (
-    hooks: RpcClient.ConnectionHooks["Service"],
-  ) => Layer.Layer<RpcClient.Protocol>
-  readonly remote: (
-    hooks: RpcClient.ConnectionHooks["Service"],
-    protocol: RpcClient.Protocol["Service"],
-  ) => Layer.Layer<
-    import("effect/eventlog").EventLogRemote.EventLogRemote,
-    unknown,
-    import("effect/eventlog").EventLog.Registry
-  >
-}
 
 const AccountKeyJson = Schema.fromJsonString(AccountKey)
 const ReplicaKeyJson = Schema.fromJsonString(ReplicaKey)
@@ -71,7 +56,7 @@ export const accountJournalDatabase = (
 
 const makeAccountRuntime = (
   rawKey: string,
-  platformFor: (account: AccountKey) => AccountPlatform,
+  platformFor: (account: AccountKey) => AccountReplicaPlatform,
 ) =>
   Effect.gen(function* () {
     const account = decodeAccountKey(rawKey)
@@ -138,7 +123,7 @@ const accountGraphs = <Graph extends { readonly runtime: Atom.Atom<unknown> }>(
  * defining an atom.
  */
 export const makeReplicaAtoms = (
-  platformFor: (account: AccountKey) => AccountPlatform,
+  platformFor: (account: AccountKey) => AccountReplicaPlatform,
 ) => {
   const accountLayer = Atom.family((rawKey: string) =>
     Layer.effect(AccountRuntime, makeAccountRuntime(rawKey, platformFor)),
@@ -224,8 +209,8 @@ export const replicaAtoms = makeReplicaAtoms((account) =>
   BrowserPlatform.make(account.serverUrl),
 )
 
-const describeFailure = (cause: Cause.Cause<unknown>): string => {
-  const error = Cause.squash(cause)
+export const describeCause = (cause: unknown): string => {
+  const error = Cause.isCause(cause) ? Cause.squash(cause) : cause
   return error instanceof Error ? error.message : String(error)
 }
 
@@ -273,7 +258,7 @@ export const useReplica = (
         : !authority.sessionExpired && authority.permission._tag !== "NoAccess",
     }
   }
-  return { _tag: "Failed", error: describeFailure(result.cause) }
+  return { _tag: "Failed", error: describeCause(result.cause) }
 }
 
 /** Reads the replica's native async state without suspending or activating it during SSR. */

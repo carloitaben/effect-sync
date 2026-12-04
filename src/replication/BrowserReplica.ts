@@ -185,6 +185,13 @@ const makeClient = <
     const localsScope = yield* Scope.fork(scope)
     type Writer = Mutation.ClientWriter["Service"]["write"]
     const ready = yield* Deferred.make<Writer, Mutation.ClientUnavailable>()
+    const failWriter = Deferred.fail(ready, new Mutation.ClientUnavailable())
+    const guardWriter = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      effect.pipe(
+        Effect.onExit((exit) =>
+          Exit.isFailure(exit) ? Effect.asVoid(failWriter) : Effect.void,
+        ),
+      )
     const closed = yield* Ref.make(false)
     const writerLayer = Layer.succeed(Mutation.ClientWriter, {
       write: (...args) =>
@@ -197,23 +204,12 @@ const makeClient = <
         ),
     })
     yield* Effect.addFinalizer(() =>
-      Ref.set(closed, true).pipe(
-        Effect.andThen(Deferred.fail(ready, new Mutation.ClientUnavailable())),
-        Effect.asVoid,
-      ),
+      Ref.set(closed, true).pipe(Effect.andThen(failWriter), Effect.asVoid),
     )
     const localsContext = yield* Layer.buildWithScope(
       Layer.fresh(locals).pipe(Layer.provide(writerLayer)),
       localsScope,
-    ).pipe(
-      Effect.onExit((exit) =>
-        Exit.isFailure(exit)
-          ? Effect.asVoid(
-              Deferred.fail(ready, new Mutation.ClientUnavailable()),
-            )
-          : Effect.void,
-      ),
-    )
+    ).pipe(guardWriter)
     const privateLocals = Context.merge(
       Context.make(Mutation.ClientLifecycle, {
         afterApply: () => Effect.void,
@@ -226,15 +222,7 @@ const makeClient = <
         Layer.provideMerge(Layer.succeedContext(privateLocals)),
       ),
       localsScope,
-    ).pipe(
-      Effect.onExit((exit) =>
-        Exit.isFailure(exit)
-          ? Effect.asVoid(
-              Deferred.fail(ready, new Mutation.ClientUnavailable()),
-            )
-          : Effect.void,
-      ),
-    )
+    ).pipe(guardWriter)
     const externalQueries =
       yield* Effect.context<
         Exclude<Context.Service.Identifier<Q["handler"]>, HS | LS>
@@ -273,13 +261,7 @@ const makeClient = <
       owner.account.platform,
       owner.account.options,
     ).pipe(
-      Effect.onExit((exit) =>
-        Exit.isFailure(exit)
-          ? Effect.asVoid(
-              Deferred.fail(ready, new Mutation.ClientUnavailable()),
-            )
-          : Effect.void,
-      ),
+      guardWriter,
       Effect.map((native) => ({
         ...native,
         context: publicContext(native.context),
@@ -298,17 +280,6 @@ const makeClient = <
       D["successSchema"]["Type"],
       D["errorSchema"]["Type"] | UnknownOperation
     > => {
-      if (
-        !definition.queries.some(
-          (declared: Query.Any) => declared === operation,
-        )
-      )
-        return Effect.fail(
-          new UnknownOperation({
-            spaceId: native.storeId,
-            operation: operation.name,
-          }),
-        )
       const execute = queries.get(operation)
       if (execute === undefined)
         return Effect.fail(
