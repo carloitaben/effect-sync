@@ -26,6 +26,7 @@ import {
   startServer,
   tempDbFile,
 } from "./harness.ts"
+import { testReplicaLease } from "./replicaLease.ts"
 
 const bookmarkId = "does-not-exist-or-is-not-accessible"
 const bookmark = { characterId: bookmarkId, createdAt: new Date(0) }
@@ -77,7 +78,7 @@ const openBookmarkReplica = (userId: string, platform: ReplicaPlatform) =>
     ).pipe(
       // The test platform widens journal acquisition failure to unknown.
       // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context
-      Effect.provide(platform.journal(database)),
+      Effect.provide(platform.journal(testReplicaLease(database))),
       Effect.orDie,
     )
     return {

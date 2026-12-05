@@ -125,7 +125,7 @@ test("directory projections are shared with another same-account tab", async ({
   ).toMatchObject({ name: "Cross-tab projection" })
 })
 
-test("access restoration does not clear the character's manual offline intent", async ({
+test("access restoration preserves manual offline intent but discards the old journal", async ({
   browser,
   server,
 }) => {
@@ -149,8 +149,7 @@ test("access restoration does not clear the character's manual offline intent", 
       .getByRole("region", { name: "Character directory" })
       .getByRole("button", { name: "Fox", exact: true }),
   ).toHaveCount(0)
-  await expect(bob.getByTestId("name")).toBeDisabled()
-  await expect(bob.getByTestId("pending")).not.toHaveText("pending: 0")
+  await expect(bob.getByTestId("name")).toHaveCount(0)
 
   await access.getByLabel("Access role").selectOption("editor")
   await access.getByRole("button", { name: "Grant/update access" }).click()
@@ -158,19 +157,16 @@ test("access restoration does not clear the character's manual offline intent", 
     .getByRole("region", { name: "Character directory" })
     .getByRole("button", { name: "Refresh" })
     .click()
-  await expect(
-    bob
-      .getByRole("region", { name: "Character directory" })
-      .getByRole("row", { name: /Bob's offline edit/ }),
-  ).toBeVisible()
-  await expect(
-    bob
-      .getByRole("region", { name: "Character directory" })
-      .getByRole("row", { name: /Bob's offline edit/ }),
-  ).toContainText("Local changes pending")
-
+  // Restoration rebuilds the accepted server row. The revoked journal's
+  // pending edit must not reappear or upload.
   await expect(bob.getByTestId("sync-label")).toContainText("offline (manual)")
-  await expect(bob.getByTestId("name")).toHaveValue("Bob's offline edit")
+  await expect(bob.getByTestId("name")).toHaveValue("Fox")
+  await expect(bob.getByTestId("pending")).toHaveText("pending: 0")
+  await expect(
+    bob
+      .getByRole("region", { name: "Character directory" })
+      .getByRole("row", { name: /Bob's offline edit/ }),
+  ).toHaveCount(0)
   await bob.getByTestId("name").fill("Bob's newer offline edit")
   await expect(bob.getByTestId("pending")).not.toHaveText("pending: 0")
   expect(

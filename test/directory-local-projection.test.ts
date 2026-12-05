@@ -111,9 +111,7 @@ const writeDocument = (journal: EventJournal.EventJournal["Service"]) =>
     effect: () => Effect.void,
   })
 
-const remoteId = Schema.decodeUnknownSync(EventJournal.RemoteId)(
-  new Uint8Array(16),
-)
+const remoteId = Schema.decodeSync(EventJournal.RemoteId)(new Uint8Array(16))
 
 describe("directory local projection reader", () => {
   it.live(
@@ -124,7 +122,8 @@ describe("directory local projection reader", () => {
           const f = yield* fixture(false)
           const reader = yield* makeReader(f.platform)
 
-          expect(yield* reader.read(characterId)).toEqual({ _tag: "NotCached" })
+          const result = yield* reader.read(characterId)
+          expect(result).toEqual({ _tag: "NotCached" })
           expect(f.journalLayerCalls()).toBe(0)
           expect(f.storage.values.has(identityStorageKey(account.userId))).toBe(
             false,
@@ -176,7 +175,8 @@ describe("directory local projection reader", () => {
           const f = yield* fixture(false)
           const reader = yield* makeReader(f.platform)
 
-          expect(yield* reader.read(characterId)).toEqual({ _tag: "NotCached" })
+          const result = yield* reader.read(characterId)
+          expect(result).toEqual({ _tag: "NotCached" })
           expect(f.journalLayerCalls()).toBe(0)
 
           const identity = yield* EventLog.makeIdentity.pipe(
@@ -295,8 +295,9 @@ describe("directory local projection reader", () => {
           if (pending._tag === "Cached")
             expect(pending.pendingScalar).toBe(true)
 
-          yield* f.journal.withRemoteUncommited(remoteId, () =>
-            Effect.succeed(undefined),
+          yield* f.journal.withRemoteUncommited(
+            remoteId,
+            () => Effect.undefined,
           )
           const acknowledged = yield* reader.read(characterId)
           expect(acknowledged._tag).toBe("Cached")
@@ -326,13 +327,14 @@ describe("directory local projection reader", () => {
           }
           const otherAddress = resolveReplicaAddress(database, otherAccount)
           const otherJournal = yield* f.journalFor(otherAddress.database)
-          const otherRemoteId = Schema.decodeUnknownSync(EventJournal.RemoteId)(
-            new Uint8Array(16).fill(1),
-          )
+          const otherRemoteId = yield* Schema.decodeEffect(
+            EventJournal.RemoteId,
+          )(new Uint8Array(16).fill(1))
           yield* writeCharacter(f.journal)
           yield* writeCharacter(otherJournal)
-          yield* otherJournal.withRemoteUncommited(otherRemoteId, () =>
-            Effect.succeed(undefined),
+          yield* otherJournal.withRemoteUncommited(
+            otherRemoteId,
+            () => Effect.undefined,
           )
           yield* f.storage.service.set(
             address.remoteIdKey,

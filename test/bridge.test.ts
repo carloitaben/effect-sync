@@ -38,7 +38,7 @@ describe("YjsEventLogBridge", () => {
           pendingDurable: 0,
           applied: 1,
         })
-        expect(doc.getText("bio").toString()).toMatch(
+        expect(doc.getText("bio").toJSON()).toMatch(
           /^(local)?(remote )?(local)?$/,
         )
       }).pipe(Effect.scoped),
@@ -85,21 +85,70 @@ describe("YjsEventLogBridge", () => {
         }).pipe(Scope.provide(scope))
         doc.getText("t").insert(0, "pending")
         yield* eventually(
-          check(() =>
-            expect(
-              Effect.runSync(SubscriptionRef.get(bridge.stats)).pendingDurable,
-            ).toBe(1),
-          ),
+          Effect.gen(function* () {
+            const stats = yield* SubscriptionRef.get(bridge.stats)
+            yield* Effect.try(() => expect(stats.pendingDurable).toBe(1))
+          }),
         )
         yield* Scope.close(scope, Exit.void)
         expect(interrupted).toBe(true)
         expect(doc.isDestroyed).toBe(true)
-        expect(Effect.runSync(SubscriptionRef.get(bridge.stats))).toMatchObject(
-          {
-            persisted: 0,
-            pendingDurable: 1,
-          },
+        const stats = yield* SubscriptionRef.get(bridge.stats)
+        expect(stats).toMatchObject({
+          persisted: 0,
+          pendingDurable: 1,
+        })
+      }),
+  )
+
+  it.live(
+    "flushes both the interrupted write and the queued update on close",
+    () =>
+      Effect.gen(function* () {
+        const scope = yield* Scope.make()
+        const doc = new Y.Doc()
+        const written: Array<Uint8Array> = []
+        let writing = false
+        let interrupted = false
+        const bridge = yield* Bridge.make({
+          doc,
+          write: (update) =>
+            Effect.suspend(() =>
+              writing
+                ? Effect.sync(() => void written.push(update))
+                : Effect.sync(() => {
+                    writing = true
+                  }).pipe(
+                    Effect.andThen(Effect.never),
+                    Effect.onInterrupt(() =>
+                      Effect.sync(() => {
+                        interrupted = true
+                      }),
+                    ),
+                  ),
+            ),
+        }).pipe(Scope.provide(scope))
+
+        doc.getText("t").insert(0, "a")
+        yield* eventually(check(() => expect(writing).toBe(true)))
+        doc.getText("t").insert(1, "b")
+        expect((yield* SubscriptionRef.get(bridge.stats)).pendingDurable).toBe(
+          2,
         )
+
+        yield* Scope.close(scope, Exit.void)
+
+        expect(interrupted).toBe(true)
+        expect(written).toHaveLength(2)
+        const durable = new Y.Doc()
+        for (const update of written) Y.applyUpdate(durable, update)
+        expect(durable.getText("t").toJSON()).toBe("ab")
+        expect(doc.isDestroyed).toBe(true)
+        const stats = yield* SubscriptionRef.get(bridge.stats)
+        expect(stats).toMatchObject({
+          persisted: 2,
+          pendingDurable: 0,
+        })
       }),
   )
 
@@ -113,11 +162,14 @@ describe("YjsEventLogBridge", () => {
       }).pipe(Scope.provide(scope))
       doc.getText("t").insert(0, "still in memory")
       yield* eventually(
-        check(() =>
-          expect(
-            Effect.runSync(SubscriptionRef.get(bridge.stats)).persistenceError,
-          ).toContain("unexpected writer defect"),
-        ),
+        Effect.gen(function* () {
+          const stats = yield* SubscriptionRef.get(bridge.stats)
+          yield* Effect.try(() =>
+            expect(stats.persistenceError).toContain(
+              "unexpected writer defect",
+            ),
+          )
+        }),
       )
       expect((yield* SubscriptionRef.get(bridge.stats)).pendingDurable).toBe(1)
       yield* Scope.close(scope, Exit.void)
@@ -158,21 +210,19 @@ describe("YjsEventLogBridge", () => {
 
         doc.getText("t").insert(0, "durable")
         yield* eventually(
-          check(() =>
-            expect(
-              Effect.runSync(SubscriptionRef.get(bridge.stats)).persisted,
-            ).toBe(1),
-          ),
+          Effect.gen(function* () {
+            const stats = yield* SubscriptionRef.get(bridge.stats)
+            yield* Effect.try(() => expect(stats.persisted).toBe(1))
+          }),
         )
         yield* Scope.close(scope, Exit.void)
 
         expect(written).toHaveLength(1)
-        expect(Effect.runSync(SubscriptionRef.get(bridge.stats))).toMatchObject(
-          {
-            persisted: 1,
-            pendingDurable: 0,
-          },
-        )
+        const stats = yield* SubscriptionRef.get(bridge.stats)
+        expect(stats).toMatchObject({
+          persisted: 1,
+          pendingDurable: 0,
+        })
       }),
   )
 
@@ -211,9 +261,10 @@ describe("YjsEventLogBridge", () => {
         expect(written).toHaveLength(2)
         const durable = new Y.Doc()
         for (const update of written) Y.applyUpdate(durable, update)
-        expect(durable.getText("t").toString()).toBe("first second")
+        expect(durable.getText("t").toJSON()).toBe("first second")
         expect(attempts).toBe(8)
-        expect(yield* SubscriptionRef.get(bridge.stats)).toMatchObject({
+        const stats = yield* SubscriptionRef.get(bridge.stats)
+        expect(stats).toMatchObject({
           captured: 2,
           persisted: 2,
           pendingDurable: 0,
@@ -261,8 +312,8 @@ describe("YjsEventLogBridge", () => {
           )[0]!
           const target = new Y.Doc()
           for (const u of rand) Y.applyUpdate(target, u)
-          expect(target.getText("t").toString()).toBe(
-            expected.getText("t").toString(),
+          expect(target.getText("t").toJSON()).toBe(
+            expected.getText("t").toJSON(),
           )
         },
       ),

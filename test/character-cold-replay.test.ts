@@ -32,6 +32,7 @@ import {
 } from "../src/replication/JournalReplay.ts"
 import { replicaAddressForDatabase } from "../src/replication/ReplicaPlatform.ts"
 import * as CharacterReplica from "../src/sync/CharacterReplica.ts"
+import { testReplicaLease } from "./replicaLease.ts"
 
 const config = { userId: "cold-replay", characterId: "fox" }
 
@@ -49,6 +50,8 @@ const localPlatform = (journal: EventJournal.EventJournal["Service"]) =>
     return {
       platform: {
         resolveAddress: replicaAddressForDatabase,
+        acquireReplicaLease: (database) =>
+          Effect.succeed(testReplicaLease(database)),
         journal: () => Layer.succeed(EventJournal.EventJournal, journal),
         persistent: Layer.succeed(KeyValueStore.KeyValueStore, persistent),
         session: Layer.succeed(KeyValueStore.KeyValueStore, session),
@@ -121,16 +124,18 @@ it.live("does not bootstrap over a row applied during initialization", () =>
     const realPermit = projection.initializationLock.withPermit.bind(
       projection.initializationLock,
     )
+    // vi.spyOn erases Semaphore.withPermit's generic; this wrapper keeps it, so
+    // the body being gated stays typed by whatever production passes in.
+    const gatePermit = <A, E, R>(body: Effect.Effect<A, E, R>) =>
+      realPermit(
+        body.pipe(
+          Effect.tap(() => Deferred.succeed(inside, undefined)),
+          Effect.tap(() => Deferred.await(allowRelease)),
+        ),
+      ).pipe(Effect.tap(() => Deferred.await(allowReturn)))
     const spy = vi
       .spyOn(projection.initializationLock, "withPermit")
-      .mockImplementationOnce((body) =>
-        realPermit(
-          body.pipe(
-            Effect.tap(() => Deferred.succeed(inside, undefined)),
-            Effect.tap(() => Deferred.await(allowRelease)),
-          ),
-        ).pipe(Effect.tap(() => Deferred.await(allowReturn))),
-      )
+      .mockImplementationOnce(gatePermit)
     const live = {
       id: config.characterId,
       name: "Live",
@@ -156,9 +161,8 @@ it.live("does not bootstrap over a row applied during initialization", () =>
     yield* Deferred.succeed(allowReturn, undefined)
     yield* Fiber.join(write)
     expect(bootstrapped).toBe(false)
-    expect(
-      Option.getOrNull(yield* space.query(ReadCharacter, undefined)),
-    ).toEqual(live)
+    const character = yield* space.query(ReadCharacter, undefined)
+    expect(Option.getOrNull(character)).toEqual(live)
     spy.mockRestore()
     yield* Scope.close(replica.scope, Exit.void)
   }),
@@ -194,7 +198,8 @@ it.live("flushes captured document updates before closing the journal", () =>
     replica.doc.getText("bio").insert(0, "persist on close")
     yield* Scope.close(replica.scope, Exit.void)
     expect(closed).toBe(true)
-    expect(yield* journal.entries).toHaveLength(1)
+    const entries = yield* journal.entries
+    expect(entries).toHaveLength(1)
   }),
 )
 

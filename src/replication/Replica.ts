@@ -79,6 +79,8 @@ export interface NativeResource {
   readonly syncPolicy:
     | { readonly _tag: "AlwaysOnline" }
     | Omit<SyncStatus.ConnectionPolicy, "offlineKey">
+  /** Character activations gate pending journals on a resolved access decision. */
+  readonly gateOnPendingAccess?: boolean
 }
 
 export interface NativeRuntime {
@@ -111,7 +113,9 @@ export const openLog = <
       config.resourceKey,
     )
     const logicalDatabase = resource.journalDatabase(resourceKey)
-    const address = platform.resolveAddress(logicalDatabase)
+    const logicalAddress = platform.resolveAddress(logicalDatabase)
+    const lease = yield* platform.acquireReplicaLease(logicalAddress.database)
+    const address = { ...logicalAddress, database: lease.database }
     const database = address.database
     const storeId = resource.make(resourceKey)
     const storageLayer = yield* Layer.buildWithScope(platform.persistent, scope)
@@ -176,7 +180,7 @@ export const openLog = <
     const journalContext = yield* Layer.buildWithScope(
       // Platform journal failures are converted to a tagged boundary error here.
       // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context
-      platform.journal(database),
+      platform.journal(lease),
       scope,
     ).pipe(Effect.mapError((cause) => new ReplicaJournalError({ cause })))
     const eventLogLayer = Layer.merge(implementation, config.compaction).pipe(
@@ -269,6 +273,7 @@ export const openLog = <
       registry,
       journal,
       address,
+      lease,
       database,
       diagnostics,
       ...(options._tag === "AccountTransport"
@@ -279,6 +284,7 @@ export const openLog = <
             policy: {
               ...config.syncPolicy,
               offlineKey: address.offlineKey,
+              gateOnPendingAccess: config.gateOnPendingAccess === true,
             },
           }
         : {}),
@@ -307,7 +313,14 @@ export const openLog = <
       connect: status.connect,
       disconnect: status.disconnect,
       setAccessAllowed: status.setAccessAllowed,
+      pause: status.pause,
+      resumeOnline: status.resumeOnline,
       countPending: status.countPending,
+      journalEmpty: Effect.map(
+        journal.entries,
+        (entries) => entries.length === 0,
+      ).pipe(Effect.orElseSucceed(() => false)),
+      lease,
     }
   })
 

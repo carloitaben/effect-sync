@@ -1,8 +1,11 @@
 import { describe, expect, it } from "@effect/vitest"
+import * as Data from "effect/Data"
 import * as Effect from "effect/Effect"
 import type { EventLog } from "effect/eventlog"
 import { characterOf, check, eventually, startServer } from "./harness.ts"
 import { bio, setup } from "./setup.ts"
+
+class OfflinePlatformError extends Data.TaggedError("OfflinePlatformError") {}
 
 describe("resilience", () => {
   it.live("F: offline edits survive a reload and sync after reconnecting", () =>
@@ -30,7 +33,8 @@ describe("resilience", () => {
       // Still offline (the toggle survives the reload), state rebuilt from the journal.
       expect((yield* characterOf(reloaded))?.name).toBe("Reloaded name")
       expect(bio(reloaded)).toBe("Persisted A fox with blue eyes.")
-      expect(yield* reloaded.countPending).toBe(2)
+      const pending = yield* reloaded.countPending
+      expect(pending).toBe(2)
 
       yield* reloaded.connect
       yield* eventually(
@@ -58,7 +62,7 @@ describe("resilience", () => {
       )
       yield* eventually(
         check(() =>
-          expect(alice.doc.getText("backstory").toString()).toBe("Long ago..."),
+          expect(alice.doc.getText("backstory").toJSON()).toBe("Long ago..."),
         ),
       )
 
@@ -77,7 +81,7 @@ describe("resilience", () => {
       yield* eventually(
         check(() => expect(bio(fresh)).toBe("1 A fox with blue eyes.")),
       )
-      expect(fresh.doc.getText("backstory").toString()).toBe("Long ago...")
+      expect(fresh.doc.getText("backstory").toJSON()).toBe("Long ago...")
     }),
   )
 
@@ -130,8 +134,10 @@ describe("startup while the server is unreachable", () => {
             identity: EventLog.Identity["Service"],
           ) =>
             failures-- > 0
-              ? Effect.fail(new Error("offline"))
-              : device.platform.registerIdentity(userId, identity),
+              ? Effect.fail(new OfflinePlatformError())
+              : // Native platform contract has an unknown error channel; propagate it unchanged.
+                // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context -- test intentionally simulates an arbitrary native failure
+                device.platform.registerIdentity(userId, identity),
         },
       }
       const alice = yield* open("alice", flaky)

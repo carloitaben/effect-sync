@@ -39,6 +39,7 @@ export const make = <E>(options: {
   readonly write: (update: Uint8Array) => Effect.Effect<void, E>
 }): Effect.Effect<YjsEventLogBridge, never, Scope.Scope> =>
   Effect.gen(function* () {
+    const context = yield* Effect.context<never>()
     const stats = yield* SubscriptionRef.make<BridgeStats>({
       captured: 0,
       persisted: 0,
@@ -51,7 +52,7 @@ export const make = <E>(options: {
 
     const onUpdate = (update: Uint8Array, origin: unknown) => {
       if (origin === EVENTLOG_ORIGIN) {
-        Effect.runSync(
+        Effect.runSyncWith(context)(
           SubscriptionRef.update(stats, (s) => ({
             ...s,
             applied: s.applied + 1,
@@ -60,7 +61,7 @@ export const make = <E>(options: {
         return
       }
       Queue.offerUnsafe(queue, update)
-      Effect.runSync(
+      Effect.runSyncWith(context)(
         SubscriptionRef.update(stats, (s) => ({
           ...s,
           captured: s.captured + 1,
@@ -120,8 +121,11 @@ export const make = <E>(options: {
         options.doc.off("update", onUpdate)
         const flush = Effect.gen(function* () {
           while (true) {
-            const update =
-              active ?? Option.getOrUndefined(yield* Queue.poll(queue))
+            let update = active
+            if (update === undefined) {
+              const queued = yield* Queue.poll(queue)
+              update = Option.getOrUndefined(queued)
+            }
             if (update === undefined) return
             active = update
             yield* persistOne(update)
@@ -129,23 +133,23 @@ export const make = <E>(options: {
         }).pipe(Effect.retry(retrySchedule))
         // The deadline covers interruption of the active write and the final flush.
         // Writes must be interruptible; no Effect can bound an uninterruptible write.
-        yield* Fiber.interrupt(worker)
-          .pipe(Effect.andThen(flush), Effect.timeout("2 seconds"))
-          .pipe(
-            Effect.catchCause((cause) =>
-              Effect.logError(
-                "Yjs updates remain unsaved when the bridge closes",
-                cause,
-              ).pipe(
-                Effect.andThen(
-                  SubscriptionRef.update(stats, (s) => ({
-                    ...s,
-                    persistenceError: s.persistenceError ?? Cause.pretty(cause),
-                  })),
-                ),
+        yield* Fiber.interrupt(worker).pipe(
+          Effect.andThen(flush),
+          Effect.timeout("2 seconds"),
+          Effect.catchCause((cause) =>
+            Effect.logError(
+              "Yjs updates remain unsaved when the bridge closes",
+              cause,
+            ).pipe(
+              Effect.andThen(
+                SubscriptionRef.update(stats, (s) => ({
+                  ...s,
+                  persistenceError: s.persistenceError ?? Cause.pretty(cause),
+                })),
               ),
             ),
-          )
+          ),
+        )
         options.doc.destroy()
       }),
     )

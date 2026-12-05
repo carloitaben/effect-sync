@@ -100,6 +100,7 @@ export class Local extends Context.Service<
 export const owner = <E, R>(
   account: Layer.Layer<BrowserReplica.Owner, E, R>,
   characterId: string,
+  options?: { readonly gateOnPendingAccess?: boolean },
 ) =>
   BrowserReplica.bindOwner(account, (userId) => ({
     resource: CharacterDescriptor.resource,
@@ -107,6 +108,7 @@ export const owner = <E, R>(
     identityStorageKey: identityStorageKey(userId),
     compaction: CharacterCompaction,
     coldReplayCompaction: CharacterDocumentCompaction,
+    gateOnPendingAccess: options?.gateOnPendingAccess === true,
     syncPolicy: {
       _tag: "Controlled",
       isAuthenticationFailure,

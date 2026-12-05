@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@effect/vitest"
+import * as DateTime from "effect/DateTime"
 import * as Effect from "effect/Effect"
 import { SchemaBinary } from "effect/encoding"
 import { EventJournal } from "effect/eventlog"
@@ -51,7 +52,7 @@ describe("outfit server authorization", () => {
           publicKey,
           userId,
           signingPublicKey: "test",
-          createdAt: new Date(0),
+          createdAt: DateTime.toDateUtc(DateTime.makeUnsafe(0)),
         })),
       )
       const authorize = (publicKey: string, entry: EventJournal.Entry) =>
@@ -110,7 +111,7 @@ describe("outfit server authorization", () => {
           publicKey: "owner-device",
           userId: "alice",
           signingPublicKey: "test",
-          createdAt: new Date(0),
+          createdAt: DateTime.toDateUtc(DateTime.makeUnsafe(0)),
         })
         yield* server.current.db.insert(outfitProjection).values([
           { characterId: "fox", id: "formal", name: "Fox stable" },

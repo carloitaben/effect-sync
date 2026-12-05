@@ -10,15 +10,13 @@ export const DirectoryRow = Schema.Struct({
 })
 export type DirectoryRow = typeof DirectoryRow.Type
 
-export const DirectorySnapshot = Schema.Struct({
-  _tag: Schema.Literal("Snapshot"),
+export const DirectorySnapshot = Schema.TaggedStruct("Snapshot", {
   userId: Schema.String,
   rows: Schema.Array(DirectoryRow),
 })
 export type DirectorySnapshot = typeof DirectorySnapshot.Type
 
-export const DirectoryQueryResult = Schema.Struct({
-  _tag: Schema.Literal("Query"),
+export const DirectoryQueryResult = Schema.TaggedStruct("Query", {
   userId: Schema.String,
   rows: Schema.Array(DirectoryRow),
 })

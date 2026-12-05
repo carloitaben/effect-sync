@@ -1,4 +1,5 @@
 import * as Context from "effect/Context"
+import * as Data from "effect/Data"
 import * as Effect from "effect/Effect"
 import { EventJournal, EventLog, EventRow } from "effect/eventlog"
 import * as Layer from "effect/Layer"
@@ -16,6 +17,13 @@ import {
   OutfitRow,
   storeIdFor,
 } from "./Character.ts"
+
+export class ScalarProjectionReplayFailed extends Data.TaggedError(
+  "ScalarProjectionReplayFailed",
+)<{
+  readonly characterId: string
+  readonly cause: unknown
+}> {}
 
 export const characterRowHandler = (
   character: SubscriptionRef.SubscriptionRef<Option.Option<Character>>,
@@ -80,7 +88,17 @@ export const makeCharacterScalarProjector = Effect.fn(
       for (const entry of sorted) {
         if (entry.event !== CharacterRow.tag) continue
         const conflicts = conflictsFor(sorted, entry)
-        yield* replay({ entry, conflicts })
+        // Native EventLog replay erases E; immediately map it to a tagged boundary error.
+        // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context
+        yield* replay({ entry, conflicts }).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ScalarProjectionReplayFailed({
+                characterId,
+                cause,
+              }),
+          ),
+        )
       }
       return yield* SubscriptionRef.get(character)
     })

@@ -35,6 +35,8 @@ import { characterOf, check, eventually } from "./harness.ts"
 import { bio, setup } from "./setup.ts"
 
 const testCreatedAt = new Date(0)
+// The rejection table stores plain SQLite Date columns: this instant is data, not Effect clock state.
+const rejectionAt = new Date(Date.UTC(2025, 0, 2, 3, 4, 5))
 const testIdentity = (publicKey: string, userId: string) => ({
   publicKey,
   userId,
@@ -111,43 +113,45 @@ describe("authorization", () => {
       Effect.gen(function* () {
         const { current } = yield* preferenceAuthorization
         const storeId = storeIdFor("fox")
+        const mismatchedCharacterPayload = yield* Schema.encodeEffect(
+          SchemaBinary.toCodec(CharacterRow.payload),
+        )(
+          CharacterRow.set({
+            id: "another-character",
+            name: "Other",
+            species: "fox",
+            status: "active",
+            isArchived: false,
+          }).payload,
+        )
+        const mismatchedKeyPayload = yield* Schema.encodeEffect(
+          SchemaBinary.toCodec(CharacterRow.payload),
+        )(
+          CharacterRow.set({
+            id: "fox",
+            name: "Fox",
+            species: "fox",
+            status: "active",
+            isArchived: false,
+          }).payload,
+        )
+        const mismatchedDocumentPayload = yield* Schema.encodeEffect(
+          SchemaBinary.toCodec(CharacterDocumentUpdated),
+        )({ characterId: "another-character", update: new Uint8Array([1]) })
         const invalid = [
           characterEntry("fox"),
           arbitraryEntry("Unregistered.v1", "fox", new Uint8Array()),
           preferenceEntry("showMatureContent"),
-          arbitraryEntry(
-            CharacterRow.tag,
-            "fox",
-            Schema.encodeSync(SchemaBinary.toCodec(CharacterRow.payload))(
-              CharacterRow.set({
-                id: "another-character",
-                name: "Other",
-                species: "fox",
-                status: "active",
-                isArchived: false,
-              }).payload,
-            ),
-          ),
+          arbitraryEntry(CharacterRow.tag, "fox", mismatchedCharacterPayload),
           arbitraryEntry(
             CharacterRow.tag,
             "another-character",
-            Schema.encodeSync(SchemaBinary.toCodec(CharacterRow.payload))(
-              CharacterRow.set({
-                id: "fox",
-                name: "Fox",
-                species: "fox",
-                status: "active",
-                isArchived: false,
-              }).payload,
-            ),
+            mismatchedKeyPayload,
           ),
           arbitraryEntry(
             "CharacterDocumentUpdated.v1",
             "fox",
-            Schema.encodeSync(SchemaBinary.toCodec(CharacterDocumentUpdated))({
-              characterId: "another-character",
-              update: new Uint8Array([1]),
-            }),
+            mismatchedDocumentPayload,
           ),
         ]
         for (const entry of invalid)
@@ -366,8 +370,7 @@ describe("authorization", () => {
 
   it.live("records rejected-write timestamps from the Effect clock", () =>
     Effect.gen(function* () {
-      const timestamp = Date.UTC(2025, 0, 2, 3, 4, 5)
-      yield* TestClock.setTime(timestamp)
+      yield* TestClock.setTime(rejectionAt.getTime())
       const { server } = yield* setup
 
       yield* Effect.result(
@@ -379,8 +382,8 @@ describe("authorization", () => {
       )
 
       const [rejection] = yield* server.current.db.select().from(syncRejections)
-      expect(rejection?.firstAt).toEqual(new Date(timestamp))
-      expect(rejection?.lastAt).toEqual(new Date(timestamp))
+      expect(rejection?.firstAt).toEqual(rejectionAt)
+      expect(rejection?.lastAt).toEqual(rejectionAt)
     }).pipe(Effect.provide(TestClock.layer())),
   )
 
@@ -413,7 +416,8 @@ describe("authorization", () => {
         )
 
         // Shared state (other replicas + server projection) never saw Charlie's writes.
-        expect((yield* characterOf(alice))?.name).toBe("Fox")
+        const aliceCharacter = yield* characterOf(alice)
+        expect(aliceCharacter?.name).toBe("Fox")
         expect(bio(alice)).toBe("A fox with blue eyes.")
         const [row] = yield* server.current.db
           .select()
@@ -423,9 +427,11 @@ describe("authorization", () => {
 
         // Observed client behaviour: Charlie's own replica keeps the rejected edits applied
         // ("contaminated"), and they stay pending forever: EventLog retries the batch.
-        expect((yield* characterOf(charlie))?.name).toBe("Charlie was here")
+        const charlieCharacter = yield* characterOf(charlie)
+        expect(charlieCharacter?.name).toBe("Charlie was here")
         expect(bio(charlie)).toContain("HACKED")
-        expect(yield* charlie.countPending).toBe(2)
+        const charliePending = yield* charlie.countPending
+        expect(charliePending).toBe(2)
       }),
   )
 
@@ -474,7 +480,8 @@ describe("authorization", () => {
             check(() => expect(c?.species).toBe("Fennec")),
           ),
         )
-        expect(yield* alice.countPending).toBe(2)
+        const alicePending = yield* alice.countPending
+        expect(alicePending).toBe(2)
 
         // Re-granting unblocks the queue, and the old edits land — there is no expiry.
         yield* setRole("owner")

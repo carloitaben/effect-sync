@@ -38,6 +38,11 @@ class TestPersistenceError extends Schema.TaggedError<
   { readonly brand: unique symbol }
 >()("TestPersistenceError", { message: Schema.String }) {}
 
+class ReplayTestError extends Schema.TaggedError<
+  ReplayTestError,
+  { readonly brand: unique symbol }
+>()("ReplayTestError", { cause: Schema.Defect() }) {}
+
 const RowEvent = EventRow.make("TestRow.v1", {
   key: "id",
   schema: TestRow,
@@ -129,7 +134,11 @@ const makeReplica = (
         conflicts: ReadonlyArray<EventJournal.Entry>,
         coldReplay = false,
       ) =>
+        // The native replay function carries an intrinsic unknown error; map it immediately below.
+        // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context -- native makeReplayFromRemote E; mapped to ReplayTestError
         replay({ entry, conflicts }).pipe(
+          // Native replay exposes an unknown error; give the test boundary a tagged shape.
+          Effect.mapError((cause) => new ReplayTestError({ cause })),
           Effect.provideService(
             CurrentApplySource,
             coldReplay ? "cold-replay" : "replay",
@@ -180,11 +189,12 @@ describe("journal replay through native EventLog handlers", () => {
               }
             }),
         )
+        const remoteProjection = yield* Semaphore.make(1)
         const remote = yield* makeReplica(
           remoteJournal,
           identity,
           makeAppliedEntries(),
-          yield* Semaphore.make(1),
+          remoteProjection,
           () => Effect.void,
         )
 
@@ -214,7 +224,7 @@ describe("journal replay through native EventLog handlers", () => {
           localJournal,
           localApplied,
           local.replay,
-          localProjection.withPermit,
+          (effect) => localProjection.withPermit(effect),
           Stream.fromQueue(recoveryHints),
           (entries) =>
             Queue.offer(recoveryCompleted, entries.length).pipe(Effect.asVoid),
@@ -282,7 +292,8 @@ describe("journal replay through native EventLog handlers", () => {
 
         yield* Deferred.succeed(releaseReplay, undefined)
         yield* Fiber.join(liveFiber)
-        expect(yield* Queue.take(recoveryCompleted)).toBe(2)
+        const firstRecovery = yield* Queue.take(recoveryCompleted)
+        expect(firstRecovery).toBe(2)
         expect(
           applications.filter(
             (application) => application.id === missedEntry.idString,
@@ -293,14 +304,14 @@ describe("journal replay through native EventLog handlers", () => {
             (application) => application.name === "live write",
           ),
         ).toHaveLength(1)
-        expect(yield* SubscriptionRef.get(local.values)).toEqual(
-          row("live write"),
-        )
+        const liveRow = yield* SubscriptionRef.get(local.values)
+        expect(liveRow).toEqual(row("live write"))
 
         // A further ordinary recovery event rereads but does not replay either
         // entry again: the native handler marked applied IDs on successful use.
         yield* Queue.offer(recoveryHints, undefined)
-        expect(yield* Queue.take(recoveryCompleted)).toBe(3)
+        const secondRecovery = yield* Queue.take(recoveryCompleted)
+        expect(secondRecovery).toBe(3)
         expect(applications).toHaveLength(3)
       }),
   )
@@ -313,11 +324,12 @@ describe("journal replay through native EventLog handlers", () => {
           Effect.provide(EventLogEncryption.layerSubtle),
         )
         const sourceJournal = yield* EventJournal.makeMemory
+        const sourceProjection = yield* Semaphore.make(1)
         const source = yield* makeReplica(
           sourceJournal,
           identity,
           makeAppliedEntries(),
-          yield* Semaphore.make(1),
+          sourceProjection,
           () => Effect.void,
         )
         yield* source.client({
@@ -351,22 +363,24 @@ describe("journal replay through native EventLog handlers", () => {
               effect: () => Effect.void,
             })
             const applied = makeAppliedEntries()
+            const replicaProjection = yield* Semaphore.make(1)
             const replica = yield* makeReplica(
               journal,
               identity,
               applied,
-              yield* Semaphore.make(1),
+              replicaProjection,
               () => Effect.void,
             )
             const projection = yield* Semaphore.make(1)
             const completions = yield* Queue.unbounded<number>()
+            const recoveryHints = yield* Queue.dropping<void>(1)
             const coordinator = yield* makeJournalReplay(
               "native-row-cold-replay",
               journal,
               applied,
               replica.replay,
-              projection.withPermit,
-              Stream.fromQueue(yield* Queue.dropping<void>(1)),
+              (effect) => projection.withPermit(effect),
+              Stream.fromQueue(recoveryHints),
               (entries) =>
                 Queue.offer(completions, entries.length).pipe(Effect.asVoid),
               "native row refresh failed",
@@ -377,12 +391,10 @@ describe("journal replay through native EventLog handlers", () => {
 
         const raw = yield* makeLocal(false)
         const cold = yield* makeLocal(true)
-        expect(yield* SubscriptionRef.get(raw.replica.values)).toEqual(
-          row("recreated"),
-        )
-        expect(yield* SubscriptionRef.get(cold.replica.values)).toEqual(
-          yield* SubscriptionRef.get(raw.replica.values),
-        )
+        const rawRow = yield* SubscriptionRef.get(raw.replica.values)
+        const coldRow = yield* SubscriptionRef.get(cold.replica.values)
+        expect(rawRow).toEqual(row("recreated"))
+        expect(coldRow).toEqual(rawRow)
         expect(cold.replica.applicationIds.length).toBeLessThan(
           raw.replica.applicationIds.length,
         )
@@ -424,11 +436,12 @@ describe("journal replay through native EventLog handlers", () => {
         yield* importLate(cold.journal)
         raw.coordinator.signal()
         cold.coordinator.signal()
-        expect(yield* Queue.take(raw.completions)).toBe(originals.length + 2)
-        expect(yield* Queue.take(cold.completions)).toBe(originals.length + 2)
-        expect(yield* SubscriptionRef.get(cold.replica.values)).toEqual(
-          row("recreated"),
-        )
+        const rawCompletions = yield* Queue.take(raw.completions)
+        const coldCompletions = yield* Queue.take(cold.completions)
+        expect(rawCompletions).toBe(originals.length + 2)
+        expect(coldCompletions).toBe(originals.length + 2)
+        const afterLate = yield* SubscriptionRef.get(cold.replica.values)
+        expect(afterLate).toEqual(row("recreated"))
         expect(
           cold.replica.applicationIds.filter((id) =>
             originals.some((entry) => entry.idString === id),
@@ -460,19 +473,18 @@ describe("journal replay through native EventLog handlers", () => {
         cold.coordinator.signal()
         yield* Queue.take(raw.completions)
         yield* Queue.take(cold.completions)
-        expect(yield* SubscriptionRef.get(cold.replica.values)).toEqual(
-          row("newer recreate"),
-        )
-        expect(yield* SubscriptionRef.get(cold.replica.values)).toEqual(
-          yield* SubscriptionRef.get(raw.replica.values),
-        )
+        const coldNewerRow = yield* SubscriptionRef.get(cold.replica.values)
+        const rawNewerRow = yield* SubscriptionRef.get(raw.replica.values)
+        expect(coldNewerRow).toEqual(row("newer recreate"))
+        expect(coldNewerRow).toEqual(rawNewerRow)
 
         const restartApplied = makeAppliedEntries()
+        const restartProjection = yield* Semaphore.make(1)
         const restarted = yield* makeReplica(
           cold.journal,
           identity,
           restartApplied,
-          yield* Semaphore.make(1),
+          restartProjection,
           () => Effect.void,
         )
         yield* makeJournalReplay(
@@ -486,9 +498,8 @@ describe("journal replay through native EventLog handlers", () => {
           "native row restart failed",
           restarted.compactors,
         )
-        expect(yield* SubscriptionRef.get(restarted.values)).toEqual(
-          row("newer recreate"),
-        )
+        const restartedRow = yield* SubscriptionRef.get(restarted.values)
+        expect(restartedRow).toEqual(row("newer recreate"))
         expect(
           (yield* cold.journal.entries).map((entry) => entry.idString).sort(),
         ).toEqual(
@@ -507,11 +518,12 @@ describe("journal replay through native EventLog handlers", () => {
           Effect.provide(EventLogEncryption.layerSubtle),
         )
         const sourceJournal = yield* EventJournal.makeMemory
+        const sourceProjection = yield* Semaphore.make(1)
         const source = yield* makeReplica(
           sourceJournal,
           identity,
           makeAppliedEntries(),
-          yield* Semaphore.make(1),
+          sourceProjection,
           () => Effect.void,
         )
         yield* source.client({
@@ -565,7 +577,7 @@ describe("journal replay through native EventLog handlers", () => {
           journal,
           applied,
           apply,
-          projection.withPermit,
+          (effect) => projection.withPermit(effect),
           undefined,
           undefined,
           "cold replay failed",
@@ -573,7 +585,8 @@ describe("journal replay through native EventLog handlers", () => {
         ).pipe(Effect.flip)
         expect(failed).toBe("after partial apply")
         expect(originals.every((entry) => !applied.has(entry))).toBe(true)
-        expect(yield* SubscriptionRef.get(replica.values)).toEqual({
+        const partiallyAppliedRow = yield* SubscriptionRef.get(replica.values)
+        expect(partiallyAppliedRow).toEqual({
           id: "two",
           name: "second",
         })
@@ -584,14 +597,15 @@ describe("journal replay through native EventLog handlers", () => {
           journal,
           applied,
           replica.replay,
-          projection.withPermit,
+          (effect) => projection.withPermit(effect),
           undefined,
           undefined,
           "cold replay retry failed",
           replica.compactors,
         )
         expect(originals.every((entry) => applied.has(entry))).toBe(true)
-        expect(yield* SubscriptionRef.get(replica.values)).toEqual({
+        const retriedRow = yield* SubscriptionRef.get(replica.values)
+        expect(retriedRow).toEqual({
           id: "two",
           name: "second",
         })

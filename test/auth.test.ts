@@ -1,111 +1,56 @@
-import { createServer as createTcpServer } from "node:net"
 import { describe, expect, it } from "@effect/vitest"
 import { and, eq } from "drizzle-orm"
-import * as Context from "effect/Context"
 import * as DateTime from "effect/DateTime"
 import * as Effect from "effect/Effect"
-import * as Exit from "effect/Exit"
-import * as Layer from "effect/Layer"
+import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import * as Queue from "effect/Queue"
 import * as Schema from "effect/Schema"
-import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as Auth from "../src/auth/Auth.ts"
 import { demoAccounts } from "../src/auth/demoAccounts.ts"
-import * as Database from "../src/server/db/Database.ts"
 import {
   characterAccess,
   characterProjection,
   sessions,
   syncRejections,
 } from "../src/server/db/schema.ts"
-import * as Server from "../src/server/Server.ts"
-import { prepareDatabase, tempDbFile, testAuthConfig } from "./harness.ts"
+import {
+  cookieHeader,
+  isoAt,
+  request,
+  setCookieHeaders,
+  withHttpServer,
+} from "./authHttp.ts"
 
-const availablePort = Effect.tryPromise({
-  try: () =>
-    new Promise<number>((resolve, reject) => {
-      const server = createTcpServer()
-      server.once("error", reject)
-      server.listen(0, "127.0.0.1", () => {
-        const address = server.address()
-        if (address === null || typeof address === "string") {
-          server.close()
-          reject(new Error("could not reserve an HTTP test port"))
-          return
-        }
-        server.close((error) =>
-          error === undefined ? resolve(address.port) : reject(error),
-        )
-      })
-    }),
-  catch: (cause) => cause,
-})
-
-const startHttpServer = Effect.gen(function* () {
-  const filename = tempDbFile()
-  yield* prepareDatabase(filename)
-  const port = yield* availablePort
-  const baseURL = `http://localhost:${port}`
-  const scope = yield* Scope.make()
-  const context = yield* Layer.buildWithScope(
-    Server.layer({ filename, port, auth: { ...testAuthConfig, baseURL } }),
-    scope,
-  )
-  return {
-    baseURL,
-    auth: Context.get(context, Auth.Auth),
-    db: Context.get(context, Database.Database),
-    close: Scope.close(scope, Exit.void),
-  }
-})
-
-type TestHttpServer = Effect.Success<typeof startHttpServer>
-
-const withHttpServer = <A, E>(
-  use: (server: TestHttpServer) => Effect.Effect<A, E, Scope.Scope>,
-) =>
-  Effect.scoped(
-    Effect.acquireRelease(startHttpServer, (server) => server.close).pipe(
-      Effect.flatMap(use),
-    ),
-  )
-
-const cookieHeader = (response: Response) =>
-  response.headers
-    .getSetCookie()
-    .map((cookie) => cookie.split(";", 1)[0])
-    .join("; ")
-
-const signIn = async (
-  baseURL: string,
-  account: (typeof demoAccounts)[number],
-) => {
-  const response = await fetch(`${baseURL}${Auth.AUTH_PATH}/sign-in/email`, {
-    method: "POST",
-    headers: {
-      origin: "http://localhost:3000",
-      "content-type": "application/json",
-    },
-    body: JSON.stringify({
+const signIn = (baseURL: string, account: (typeof demoAccounts)[number]) =>
+  Effect.gen(function* () {
+    const response = yield* request(
+      `${baseURL}${Auth.AUTH_PATH}/sign-in/email`,
+      {
+        method: "POST",
+        headers: {
+          origin: "http://localhost:3000",
+        },
+        body: {
+          email: account.email,
+          password: account.password,
+        },
+      },
+    )
+    expect(response.status).toBe(200)
+    const result =
+      yield* HttpClientResponse.schemaBodyJson(SignInResponse)(response)
+    expect(result.user).toMatchObject({
+      id: account.id,
       email: account.email,
-      password: account.password,
-    }),
+    })
+    const setCookies = setCookieHeaders(response)
+    expect(setCookies.join(";")).toContain("HttpOnly")
+    expect(setCookies.join(";")).toContain("SameSite=Lax")
+    const cookie = cookieHeader(response)
+    expect(cookie).not.toBe("")
+    return cookie
   })
-  expect(response.status).toBe(200)
-  const body = await response.json()
-  const result = Schema.decodeUnknownSync(SignInResponse)(body)
-  expect(result.user).toMatchObject({
-    id: account.id,
-    email: account.email,
-  })
-  const setCookies = response.headers.getSetCookie()
-  expect(setCookies.join(";")).toContain("HttpOnly")
-  expect(setCookies.join(";")).toContain("SameSite=Lax")
-  const cookie = cookieHeader(response)
-  expect(cookie).not.toBe("")
-  return cookie
-}
 
 const SignInResponse = Schema.Struct({
   token: Schema.String,
@@ -143,6 +88,12 @@ const ListedUser = Schema.Struct({
   email: Schema.String,
 })
 
+const DirectoryResponse = Schema.Struct({
+  _tag: Schema.String,
+  userId: Schema.String,
+  rows: Schema.Array(Schema.Unknown),
+})
+
 describe("server authentication", () => {
   it.live(
     "uses seeded accounts, validates DB sessions, renews sessions, and publishes logout revocation",
@@ -156,105 +107,102 @@ describe("server authentication", () => {
             ),
             Effect.forkScoped,
           )
-          const cookie = yield* Effect.tryPromise(() =>
-            signIn(server.baseURL, demoAccounts[0]),
-          )
-          const response = yield* Effect.tryPromise(() =>
-            fetch(`${server.baseURL}${Auth.AUTH_PATH}/get-session`, {
+          const cookie = yield* signIn(server.baseURL, demoAccounts[0])
+          const response = yield* request(
+            `${server.baseURL}${Auth.AUTH_PATH}/get-session`,
+            {
               headers: {
                 origin: "http://localhost:3000",
                 cookie,
               },
-            }),
+            },
           )
           expect(response.status).toBe(200)
-          const sessionResult = yield* Effect.flatMap(
-            Effect.tryPromise(() => response.json()),
-            Schema.decodeUnknownEffect(SessionResponse),
-          )
+          const sessionResult =
+            yield* HttpClientResponse.schemaBodyJson(SessionResponse)(response)
           expect(sessionResult.user).toMatchObject({
             id: "alice",
             email: "alice@example.test",
           })
+          const currentTime = yield* DateTime.now
+          const currentMillis = DateTime.toEpochMillis(currentTime)
           const expiresAt = Date.parse(sessionResult.session.expiresAt)
           expect(expiresAt).toBeGreaterThan(
-            Date.now() + 29 * 24 * 60 * 60 * 1000,
+            currentMillis + 29 * 24 * 60 * 60 * 1000,
           )
-          expect(expiresAt).toBeLessThan(Date.now() + 31 * 24 * 60 * 60 * 1000)
+          expect(expiresAt).toBeLessThan(
+            currentMillis + 31 * 24 * 60 * 60 * 1000,
+          )
 
-          const now = Date.now()
-          const nearExpiry = now + 28 * 24 * 60 * 60 * 1000
+          const nearExpiry = currentMillis + 28 * 24 * 60 * 60 * 1000
           yield* server.db
             .update(sessions)
             .set({
-              updatedAt: new Date(now - 2 * 24 * 60 * 60 * 1000).toISOString(),
-              expiresAt: new Date(nearExpiry).toISOString(),
+              updatedAt: isoAt(currentMillis - 2 * 24 * 60 * 60 * 1000),
+              expiresAt: isoAt(nearExpiry),
             })
             .where(eq(sessions.id, sessionResult.session.id))
-          const renewedResponse = yield* Effect.tryPromise(() =>
-            fetch(`${server.baseURL}${Auth.AUTH_PATH}/get-session`, {
+          const renewedResponse = yield* request(
+            `${server.baseURL}${Auth.AUTH_PATH}/get-session`,
+            {
               headers: {
                 origin: "http://localhost:3000",
                 cookie,
               },
-            }),
+            },
           )
-          const renewed = yield* Effect.flatMap(
-            Effect.tryPromise(() => renewedResponse.json()),
-            Schema.decodeUnknownEffect(SessionResponse),
-          )
+          const renewed =
+            yield* HttpClientResponse.schemaBodyJson(SessionResponse)(
+              renewedResponse,
+            )
           expect(Date.parse(renewed.session.expiresAt)).toBeGreaterThan(
             nearExpiry + 24 * 60 * 60 * 1000,
           )
 
           yield* server.db
             .update(sessions)
-            .set({ expiresAt: new Date(0).toISOString() })
+            .set({ expiresAt: isoAt(0) })
             .where(eq(sessions.id, sessionResult.session.id))
-          const expired = yield* Effect.tryPromise(() =>
-            fetch(`${server.baseURL}${Auth.AUTH_PATH}/get-session`, {
+          const expired = yield* request(
+            `${server.baseURL}${Auth.AUTH_PATH}/get-session`,
+            {
               headers: {
                 origin: "http://localhost:3000",
                 cookie,
               },
-            }),
+            },
           )
-          expect(yield* Effect.tryPromise(() => expired.json())).toBeNull()
-          const meAfterExpiry = yield* Effect.tryPromise(() =>
-            fetch(`${server.baseURL}/me`, { headers: { cookie } }),
-          )
+          const expiredBody = yield* expired.json
+          expect(expiredBody).toBeNull()
+          const meAfterExpiry = yield* request(`${server.baseURL}/me`, {
+            headers: { cookie },
+          })
           expect(meAfterExpiry.status).toBe(401)
 
-          const freshCookie = yield* Effect.tryPromise(() =>
-            signIn(server.baseURL, demoAccounts[0]),
-          )
-          const logout = yield* Effect.tryPromise(() =>
-            fetch(`${server.baseURL}${Auth.AUTH_PATH}/sign-out`, {
+          const freshCookie = yield* signIn(server.baseURL, demoAccounts[0])
+          const logout = yield* request(
+            `${server.baseURL}${Auth.AUTH_PATH}/sign-out`,
+            {
               method: "POST",
               headers: {
                 origin: "http://localhost:3000",
                 cookie: freshCookie,
               },
-            }),
+            },
           )
           expect(logout.status).toBe(200)
-          expect(
-            yield* Effect.flatMap(
-              Effect.tryPromise(() => logout.json()),
-              Schema.decodeUnknownEffect(
-                Schema.Struct({ success: Schema.Boolean }),
-              ),
-            ),
-          ).toEqual({ success: true })
-          expect(yield* Queue.take(events)).toMatchObject({
+          const logoutBody = yield* HttpClientResponse.schemaBodyJson(
+            Schema.Struct({ success: Schema.Boolean }),
+          )(logout)
+          expect(logoutBody).toEqual({ success: true })
+          const revocation = yield* Queue.take(events)
+          expect(revocation).toMatchObject({
             sessionId: expect.any(String),
             userId: "alice",
           })
-          const meAfterLogout = yield* Effect.tryPromise(() =>
-            fetch(`${server.baseURL}/me`, {
-              headers: { cookie: freshCookie },
-            }),
-          )
+          const meAfterLogout = yield* request(`${server.baseURL}/me`, {
+            headers: { cookie: freshCookie },
+          })
           expect(meAfterLogout.status).toBe(401)
         }),
       ),
@@ -263,20 +211,18 @@ describe("server authentication", () => {
   it.live("blocks unauthenticated debug routes and disables signup", () =>
     withHttpServer((server) =>
       Effect.gen(function* () {
-        const preflight = yield* Effect.tryPromise(() =>
-          fetch(`${server.baseURL}/me`, {
-            method: "OPTIONS",
-            headers: {
-              origin: "http://localhost:3000",
-              "access-control-request-method": "GET",
-              "access-control-request-headers": "content-type",
-            },
-          }),
-        )
-        expect(preflight.headers.get("access-control-allow-origin")).toBe(
+        const preflight = yield* request(`${server.baseURL}/me`, {
+          method: "OPTIONS",
+          headers: {
+            origin: "http://localhost:3000",
+            "access-control-request-method": "GET",
+            "access-control-request-headers": "content-type",
+          },
+        })
+        expect(preflight.headers["access-control-allow-origin"]).toBe(
           "http://localhost:3000",
         )
-        expect(preflight.headers.get("access-control-allow-credentials")).toBe(
+        expect(preflight.headers["access-control-allow-credentials"]).toBe(
           "true",
         )
 
@@ -290,24 +236,14 @@ describe("server authentication", () => {
           ["/eventlog", "GET"],
         ] as const
         for (const [path, method] of unauthorizedRoutes) {
-          const response = yield* Effect.tryPromise(() =>
-            fetch(`${server.baseURL}${path}`, {
-              method,
-              headers: {
-                ...(method === "POST"
-                  ? { "content-type": "application/json" }
-                  : {}),
-                ...(path === "/eventlog"
-                  ? { origin: "http://localhost:3000" }
-                  : {}),
-              },
-              ...(method === "POST"
-                ? {
-                    body: "{}",
-                  }
-                : {}),
-            }),
-          )
+          const response = yield* request(`${server.baseURL}${path}`, {
+            method,
+            headers: {
+              origin:
+                path === "/eventlog" ? "http://localhost:3000" : undefined,
+            },
+            ...(method === "POST" ? { body: {} } : {}),
+          })
           expect(response.status, path).toBe(401)
         }
 
@@ -319,15 +255,15 @@ describe("server authentication", () => {
           "/update-user",
           "/delete-user",
         ]) {
-          const response = yield* Effect.tryPromise(() =>
-            fetch(`${server.baseURL}${Auth.AUTH_PATH}${path}`, {
+          const response = yield* request(
+            `${server.baseURL}${Auth.AUTH_PATH}${path}`,
+            {
               method: "POST",
               headers: {
                 origin: "http://localhost:3000",
-                "content-type": "application/json",
               },
-              body: "{}",
-            }),
+              body: {},
+            },
           )
           expect(response.status, path).toBe(404)
         }
@@ -340,85 +276,71 @@ describe("server authentication", () => {
     () =>
       withHttpServer((server) =>
         Effect.gen(function* () {
-          const ownerCookie = yield* Effect.tryPromise(() =>
-            signIn(server.baseURL, demoAccounts[0]),
-          )
-          const editorCookie = yield* Effect.tryPromise(() =>
-            signIn(server.baseURL, demoAccounts[1]),
-          )
-          const viewerCookie = yield* Effect.tryPromise(() =>
-            signIn(server.baseURL, demoAccounts[2]),
-          )
+          const ownerCookie = yield* signIn(server.baseURL, demoAccounts[0])
+          const editorCookie = yield* signIn(server.baseURL, demoAccounts[1])
+          const viewerCookie = yield* signIn(server.baseURL, demoAccounts[2])
 
           for (const [cookie, role] of [
             [ownerCookie, "owner"],
             [editorCookie, "editor"],
             [viewerCookie, "viewer"],
           ] as const) {
-            const me = yield* Effect.tryPromise(() =>
-              fetch(`${server.baseURL}/me`, { headers: { cookie } }),
-            )
+            const me = yield* request(`${server.baseURL}/me`, {
+              headers: { cookie },
+            })
             expect(me.status).toBe(200)
-            const body = yield* Effect.flatMap(
-              Effect.tryPromise(() => me.json()),
-              Schema.decodeUnknownEffect(MeResponse),
-            )
+            const body =
+              yield* HttpClientResponse.schemaBodyJson(MeResponse)(me)
             expect(body.access).toContainEqual({ characterId: "fox", role })
           }
 
-          const listedUsers = yield* Effect.tryPromise(() =>
-            fetch(`${server.baseURL}/users`, {
-              headers: { cookie: ownerCookie },
-            }),
-          )
+          const listedUsers = yield* request(`${server.baseURL}/users`, {
+            headers: { cookie: ownerCookie },
+          })
           expect(listedUsers.status).toBe(200)
-          const listed = yield* Effect.flatMap(
-            Effect.tryPromise(() => listedUsers.json()),
-            Schema.decodeUnknownEffect(Schema.Array(ListedUser)),
-          )
+          const listed = yield* HttpClientResponse.schemaBodyJson(
+            Schema.Array(ListedUser),
+          )(listedUsers)
           expect(listed).toHaveLength(3)
           for (const user of listed) {
             expect(Object.keys(user).sort()).toEqual(["email", "id", "name"])
           }
 
           for (const cookie of [editorCookie, viewerCookie]) {
-            const listResponse = yield* Effect.tryPromise(() =>
-              fetch(`${server.baseURL}/users`, { headers: { cookie } }),
-            )
+            const listResponse = yield* request(`${server.baseURL}/users`, {
+              headers: { cookie },
+            })
             expect(listResponse.status).toBe(403)
-            const permissionResponse = yield* Effect.tryPromise(() =>
-              fetch(`${server.baseURL}/dev/permissions`, {
+            const permissionResponse = yield* request(
+              `${server.baseURL}/dev/permissions`,
+              {
                 method: "POST",
                 headers: {
                   cookie,
                   origin: "http://localhost:3000",
-                  "content-type": "application/json",
                 },
-                body: JSON.stringify({
+                body: {
                   characterId: "fox",
                   userId: "charlie",
                   role: "editor",
-                }),
-              }),
+                },
+              },
             )
             expect(permissionResponse.status).toBe(403)
           }
 
-          const changed = yield* Effect.tryPromise(() =>
-            fetch(`${server.baseURL}/dev/permissions`, {
-              method: "POST",
-              headers: {
-                cookie: ownerCookie,
-                origin: "http://localhost:3000",
-                "content-type": "application/json",
-              },
-              body: JSON.stringify({
-                characterId: "fox",
-                userId: "charlie",
-                role: "editor",
-              }),
-            }),
-          )
+          const changed = yield* request(`${server.baseURL}/dev/permissions`, {
+            method: "POST",
+            headers: {
+              cookie: ownerCookie,
+              origin: "http://localhost:3000",
+            },
+            body: {
+              characterId: "fox",
+              userId: "charlie",
+              role: "editor",
+            },
+          })
           expect(changed.status).toBe(200)
           const [charlieAccess] = yield* server.db
             .select()
@@ -437,9 +359,7 @@ describe("server authentication", () => {
   it.live("decodes persisted rejection timestamps through the HTTP query", () =>
     withHttpServer((server) =>
       Effect.gen(function* () {
-        const cookie = yield* Effect.tryPromise(() =>
-          signIn(server.baseURL, demoAccounts[0]),
-        )
+        const cookie = yield* signIn(server.baseURL, demoAccounts[0])
         const timestamp = Date.UTC(2026, 0, 2, 3, 4, 5)
         yield* server.db.insert(syncRejections).values({
           publicKey: "test-device",
@@ -452,18 +372,23 @@ describe("server authentication", () => {
           lastAt: DateTime.toDateUtc(DateTime.makeUnsafe(timestamp)),
         })
 
-        const response = yield* Effect.tryPromise(() =>
-          fetch(`${server.baseURL}/sync/rejections?storeId=character%3Afox`, {
+        const response = yield* request(
+          `${server.baseURL}/sync/rejections?storeId=character%3Afox`,
+          {
             headers: { cookie },
-          }),
+          },
         )
         expect(response.status).toBe(200)
-        const [row] = yield* Effect.tryPromise(() => response.json())
-        const expected = DateTime.toDateUtc(
-          DateTime.makeUnsafe(timestamp),
-        ).toISOString()
-        expect(row.firstAt).toBe(expected)
-        expect(row.lastAt).toBe(expected)
+        const [row] = yield* HttpClientResponse.schemaBodyJson(
+          Schema.Array(
+            Schema.Struct({
+              firstAt: Schema.String,
+              lastAt: Schema.String,
+            }),
+          ),
+        )(response)
+        const expected = isoAt(timestamp)
+        expect(row).toMatchObject({ firstAt: expected, lastAt: expected })
       }),
     ),
   )
@@ -472,27 +397,20 @@ describe("server authentication", () => {
     () =>
       withHttpServer((server) =>
         Effect.gen(function* () {
-          const alice = yield* Effect.tryPromise(() =>
-            signIn(server.baseURL, demoAccounts[0]),
-          )
-          const bob = yield* Effect.tryPromise(() =>
-            signIn(server.baseURL, demoAccounts[1]),
-          )
-          const charlie = yield* Effect.tryPromise(() =>
-            signIn(server.baseURL, demoAccounts[2]),
-          )
+          const alice = yield* signIn(server.baseURL, demoAccounts[0])
+          const bob = yield* signIn(server.baseURL, demoAccounts[1])
+          const charlie = yield* signIn(server.baseURL, demoAccounts[2])
           yield* server.db
             .update(characterProjection)
             .set({ name: "100%_Fox", species: "Arctic Fox", status: "active" })
             .where(eq(characterProjection.id, "fox"))
 
-          const all = yield* Effect.tryPromise(() =>
-            fetch(`${server.baseURL}/directory`, {
-              headers: { cookie: alice },
-            }),
-          )
+          const all = yield* request(`${server.baseURL}/directory`, {
+            headers: { cookie: alice },
+          })
           expect(all.status).toBe(200)
-          const rows = yield* Effect.tryPromise(() => all.json())
+          const rows =
+            yield* HttpClientResponse.schemaBodyJson(DirectoryResponse)(all)
           expect(rows).toMatchObject({
             _tag: "Snapshot",
             userId: "alice",
@@ -503,12 +421,14 @@ describe("server authentication", () => {
           })
           expect(rows.rows).toHaveLength(2)
 
-          const bobSnapshot = yield* Effect.tryPromise(() =>
-            fetch(`${server.baseURL}/directory`, { headers: { cookie: bob } }),
-          )
-          expect(
-            yield* Effect.tryPromise(() => bobSnapshot.json()),
-          ).toMatchObject({
+          const bobSnapshot = yield* request(`${server.baseURL}/directory`, {
+            headers: { cookie: bob },
+          })
+          const bobDirectory =
+            yield* HttpClientResponse.schemaBodyJson(DirectoryResponse)(
+              bobSnapshot,
+            )
+          expect(bobDirectory).toMatchObject({
             _tag: "Snapshot",
             userId: "bob",
             rows: [
@@ -517,50 +437,59 @@ describe("server authentication", () => {
             ],
           })
 
-          const literalSearch = yield* Effect.tryPromise(() =>
-            fetch(`${server.baseURL}/directory?search=%25_`, {
+          const literalSearch = yield* request(
+            `${server.baseURL}/directory?search=%25_`,
+            {
               headers: { cookie: alice },
-            }),
+            },
           )
-          expect(
-            yield* Effect.tryPromise(() => literalSearch.json()),
-          ).toMatchObject({
+          const literalResults =
+            yield* HttpClientResponse.schemaBodyJson(DirectoryResponse)(
+              literalSearch,
+            )
+          expect(literalResults).toMatchObject({
             _tag: "Query",
             userId: "alice",
             rows: [{ id: "fox" }],
           })
-          const emptySearch = yield* Effect.tryPromise(() =>
-            fetch(`${server.baseURL}/directory?search=`, {
+          const emptySearch = yield* request(
+            `${server.baseURL}/directory?search=`,
+            {
               headers: { cookie: alice },
-            }),
+            },
           )
-          expect(
-            yield* Effect.tryPromise(() => emptySearch.json()),
-          ).toMatchObject({
+          const emptyResults =
+            yield* HttpClientResponse.schemaBodyJson(DirectoryResponse)(
+              emptySearch,
+            )
+          expect(emptyResults).toMatchObject({
             _tag: "Query",
             userId: "alice",
           })
-          const filtered = yield* Effect.tryPromise(() =>
-            fetch(`${server.baseURL}/directory?status=active&sort=species`, {
-              headers: { cookie: alice },
-            }),
-          )
-          expect(yield* Effect.tryPromise(() => filtered.json())).toMatchObject(
+          const filtered = yield* request(
+            `${server.baseURL}/directory?status=active&sort=species`,
             {
-              _tag: "Query",
-              userId: "alice",
-              rows: [{ id: "fox", species: "Arctic Fox", status: "active" }],
+              headers: { cookie: alice },
             },
           )
+          const filteredResults =
+            yield* HttpClientResponse.schemaBodyJson(DirectoryResponse)(
+              filtered,
+            )
+          expect(filteredResults).toMatchObject({
+            _tag: "Query",
+            userId: "alice",
+            rows: [{ id: "fox", species: "Arctic Fox", status: "active" }],
+          })
 
-          const viewerRows = yield* Effect.tryPromise(() =>
-            fetch(`${server.baseURL}/directory`, {
-              headers: { cookie: charlie },
-            }),
-          )
-          expect(
-            yield* Effect.tryPromise(() => viewerRows.json()),
-          ).toMatchObject({
+          const viewerRows = yield* request(`${server.baseURL}/directory`, {
+            headers: { cookie: charlie },
+          })
+          const viewerDirectory =
+            yield* HttpClientResponse.schemaBodyJson(DirectoryResponse)(
+              viewerRows,
+            )
+          expect(viewerDirectory).toMatchObject({
             _tag: "Snapshot",
             userId: "charlie",
             rows: [
@@ -576,29 +505,27 @@ describe("server authentication", () => {
                 eq(characterAccess.userId, "charlie"),
               ),
             )
-          const afterRemoval = yield* Effect.tryPromise(() =>
-            fetch(`${server.baseURL}/directory`, {
-              headers: { cookie: charlie },
-            }),
-          )
-          expect(
-            yield* Effect.tryPromise(() => afterRemoval.json()),
-          ).toMatchObject({
+          const afterRemoval = yield* request(`${server.baseURL}/directory`, {
+            headers: { cookie: charlie },
+          })
+          const remainingDirectory =
+            yield* HttpClientResponse.schemaBodyJson(DirectoryResponse)(
+              afterRemoval,
+            )
+          expect(remainingDirectory).toMatchObject({
             _tag: "Snapshot",
             userId: "charlie",
             rows: [{ id: "wolf", role: "viewer" }],
           })
-          const invalid = yield* Effect.tryPromise(() =>
-            fetch(`${server.baseURL}/directory?status=bogus`, {
+          const invalid = yield* request(
+            `${server.baseURL}/directory?status=bogus`,
+            {
               headers: { cookie: alice },
-            }),
+            },
           )
           expect(invalid.status).toBe(400)
-          expect(
-            yield* Effect.tryPromise(() =>
-              fetch(`${server.baseURL}/directory`),
-            ).pipe(Effect.map((response) => response.status)),
-          ).toBe(401)
+          const unauthenticated = yield* request(`${server.baseURL}/directory`)
+          expect(unauthenticated.status).toBe(401)
         }),
       ),
   )

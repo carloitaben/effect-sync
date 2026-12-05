@@ -1,4 +1,11 @@
-import { expect, goOnline, openAs, openInContext, test } from "./fixtures.ts"
+import {
+  expect,
+  goOffline,
+  goOnline,
+  openAs,
+  openInContext,
+  test,
+} from "./fixtures.ts"
 
 test("email/password login rejects invalid credentials and opens an owner session", async ({
   browser,
@@ -51,11 +58,185 @@ test("owners grant viewer access and viewer controls stay read-only", async ({
     }>
     expect(bobAccess.some((entry) => entry.characterId === "fox")).toBe(false)
     await bob.reload()
-    await expect(bob.getByText(/server role: no access/)).toBeVisible({
+    await expect(
+      bob.getByText("You no longer have permission to access this character."),
+    ).toBeVisible({
       timeout: 15_000,
     })
-    await expect(bob.getByTestId("name")).toBeDisabled()
+    await expect(bob.getByTestId("name")).toHaveCount(0)
     await expect(bob.getByLabel("Email")).toHaveCount(0)
+  } finally {
+    await owner.context().close()
+    await bob.context().close()
+  }
+})
+
+test("downgrading an offline editor to viewer discards pending scalar and Yjs edits", async ({
+  browser,
+  server,
+}) => {
+  const owner = await openAs(browser, server, "alice")
+  const bobContext = await browser.newContext()
+  const bob = await openInContext(bobContext, server, "bob")
+  const bobOtherTab = await openInContext(bobContext, server, "bob")
+  try {
+    const access = owner.getByRole("region", { name: "Character access" })
+    await access.getByLabel("Existing user").selectOption("bob")
+    await access.getByLabel("Access role").selectOption("editor")
+    await access.getByRole("button", { name: "Grant/update access" }).click()
+    await goOffline(bob)
+    await bob.getByTestId("name").fill("Bob stale scalar")
+    const bio = bob.getByTestId("bio")
+    await bio.click()
+    await bio.evaluate((element: HTMLTextAreaElement) => {
+      element.setSelectionRange(11, 15)
+    })
+    await bob.keyboard.type("stale")
+    await expect(bob.getByTestId("pending")).not.toHaveText("pending: 0")
+
+    await access.getByLabel("Access role").selectOption("viewer")
+    await access.getByRole("button", { name: "Grant/update access" }).click()
+    const directory = bob.getByRole("region", { name: "Character directory" })
+    await directory.getByRole("button", { name: "Refresh" }).click()
+    await expect(
+      bob
+        .getByRole("dialog")
+        .getByText("You no longer have permission to access this character."),
+    ).toBeVisible()
+    await expect(bob.getByTestId("name")).toHaveValue("Fox")
+    await expect(bob.getByTestId("bio")).toHaveValue("A fox with blue eyes.")
+    await expect(bob.getByTestId("name")).toBeDisabled()
+    await expect(bob.getByTestId("pending")).toHaveText("pending: 0")
+    // A downgraded character resumes normal read-only sync instead of
+    // preserving the editor's manual offline choice.
+    await expect(bob.getByTestId("sync-label")).toHaveText("synchronized", {
+      timeout: 20_000,
+    })
+
+    // The user may pause again; a repeated viewer snapshot must not undo it.
+    await bob.getByTestId("toggle-online").click()
+    await expect(bob.getByTestId("sync-label")).toHaveText("offline (manual)")
+    const repeatedSnapshot = bob.waitForResponse(
+      (response) =>
+        response.request().method() === "GET" &&
+        new URL(response.url()).pathname === "/directory",
+    )
+    await directory.getByRole("button", { name: "Refresh" }).click()
+    await repeatedSnapshot
+    await bob.waitForTimeout(1000)
+    await expect(bob.getByTestId("sync-label")).toHaveText("offline (manual)")
+    await bob.getByTestId("toggle-online").click()
+    await expect(bob.getByTestId("sync-label")).toHaveText("synchronized", {
+      timeout: 20_000,
+    })
+
+    await access.getByLabel("Access role").selectOption("editor")
+    await access.getByRole("button", { name: "Grant/update access" }).click()
+    await directory.getByRole("button", { name: "Refresh" }).click()
+    await expect(bob.getByTestId("name")).toHaveValue("Fox")
+    await expect(bob.getByTestId("bio")).toHaveValue("A fox with blue eyes.")
+    await expect(bob.getByTestId("pending")).toHaveText("pending: 0")
+    await expect(bobOtherTab.getByTestId("name")).toHaveValue("Fox")
+    await expect(bobOtherTab.getByTestId("bio")).toHaveValue(
+      "A fox with blue eyes.",
+    )
+    expect(
+      await (
+        await owner.context().request.get(`${server.url}/characters/fox`)
+      ).json(),
+    ).toMatchObject({ name: "Fox" })
+  } finally {
+    await owner.context().close()
+    await bobContext.close()
+  }
+})
+
+test("a reset in one tab discards another tab's stale journal without uploading", async ({
+  browser,
+  server,
+}) => {
+  const owner = await openAs(browser, server, "alice")
+  const bobContext = await browser.newContext()
+  const bob = await openInContext(bobContext, server, "bob")
+  const bobOtherTab = await openInContext(bobContext, server, "bob")
+  try {
+    const access = owner.getByRole("region", { name: "Character access" })
+    await access.getByLabel("Existing user").selectOption("bob")
+    await access.getByLabel("Access role").selectOption("editor")
+    await access.getByRole("button", { name: "Grant/update access" }).click()
+
+    await goOffline(bobOtherTab)
+    await bobOtherTab.getByTestId("name").fill("Bob other stale")
+    await expect(bobOtherTab.getByTestId("pending")).not.toHaveText(
+      "pending: 0",
+    )
+
+    await access.getByLabel("Access role").selectOption("viewer")
+    await access.getByRole("button", { name: "Grant/update access" }).click()
+    await bob
+      .getByRole("region", { name: "Character directory" })
+      .getByRole("button", { name: "Refresh" })
+      .click()
+    await expect(
+      bob
+        .getByRole("dialog")
+        .getByText("You no longer have permission to access this character."),
+    ).toBeVisible({ timeout: 15_000 })
+
+    // The other tab learns about the generation change, rebuilds, and shows
+    // the accepted server copy. Its pending edit must never upload.
+    await expect(bobOtherTab.getByTestId("name")).toHaveValue("Fox", {
+      timeout: 20_000,
+    })
+    await expect(bobOtherTab.getByTestId("pending")).toHaveText("pending: 0")
+    await expect(bobOtherTab.getByTestId("bio")).toHaveValue(
+      "A fox with blue eyes.",
+      { timeout: 20_000 },
+    )
+    expect(
+      await (
+        await owner.context().request.get(`${server.url}/characters/fox`)
+      ).json(),
+    ).toMatchObject({ name: "Fox" })
+  } finally {
+    await owner.context().close()
+    await bobContext.close()
+  }
+})
+
+test("revoking access while offline hides editor and discards edits before restoration", async ({
+  browser,
+  server,
+}) => {
+  const owner = await openAs(browser, server, "alice")
+  const bob = await openAs(browser, server, "bob")
+  try {
+    const access = owner.getByRole("region", { name: "Character access" })
+    await access.getByLabel("Existing user").selectOption("bob")
+    await goOffline(bob)
+    await bob.getByTestId("name").fill("Revoked stale edit")
+    await expect(bob.getByTestId("pending")).not.toHaveText("pending: 0")
+    await access.getByRole("button", { name: "Remove access" }).click()
+    const directory = bob.getByRole("region", { name: "Character directory" })
+    await directory.getByRole("button", { name: "Refresh" }).click()
+    await expect(
+      bob
+        .getByRole("dialog")
+        .getByText("You no longer have permission to access this character."),
+    ).toBeVisible()
+    await expect(bob.locator("form.editor")).toHaveCount(0)
+    await expect(bob.locator(".debug")).toHaveCount(0)
+
+    await access.getByLabel("Access role").selectOption("editor")
+    await access.getByRole("button", { name: "Grant/update access" }).click()
+    await directory.getByRole("button", { name: "Refresh" }).click()
+    await expect(bob.getByTestId("name")).toHaveValue("Fox")
+    await expect(bob.getByTestId("pending")).toHaveText("pending: 0")
+    expect(
+      await (
+        await owner.context().request.get(`${server.url}/characters/fox`)
+      ).json(),
+    ).toMatchObject({ name: "Fox" })
   } finally {
     await owner.context().close()
     await bob.context().close()

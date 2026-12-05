@@ -1,5 +1,7 @@
 import * as Cause from "effect/Cause"
+import * as Clock from "effect/Clock"
 import * as Context from "effect/Context"
+import * as Data from "effect/Data"
 import * as Effect from "effect/Effect"
 import { Base64 } from "effect/encoding"
 import { EventJournal, EventLog, EventLogRemote } from "effect/eventlog"
@@ -12,7 +14,11 @@ import * as Semaphore from "effect/Semaphore"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import { decodeRemoteId, inspectPendingEntries } from "./JournalReplay.ts"
-import type { ReplicaAddress, ReplicaPlatform } from "./ReplicaPlatform.ts"
+import type {
+  ReplicaAddress,
+  ReplicaLease,
+  ReplicaPlatform,
+} from "./ReplicaPlatform.ts"
 
 export type Connection = "disconnected" | "connecting" | "connected"
 
@@ -47,6 +53,11 @@ export interface ConnectionPolicy {
     unavailable: boolean,
   ) => Effect.Effect<void>
   readonly isAuthenticationUnavailable?: (error: unknown) => boolean
+  /**
+   * Character replicas whose journal already holds pending local entries wait
+   * for an access decision before opening the transport.
+   */
+  readonly gateOnPendingAccess?: boolean
 }
 
 export interface SyncStatusOptions {
@@ -56,6 +67,7 @@ export interface SyncStatusOptions {
   readonly registry: EventLog.Registry["Service"]
   readonly journal: EventJournal.EventJournal["Service"]
   readonly address: ReplicaAddress
+  readonly lease: ReplicaLease
   readonly database: string
   readonly diagnostics: DiagnosticsRef
   readonly transport?: SubscriptionRef.SubscriptionRef<
@@ -67,12 +79,27 @@ export interface SyncStatusOptions {
 const limited = (items: ReadonlyArray<string>, item: string) =>
   [item, ...items].slice(0, 40)
 
+class SyncStatusPlatformFailure extends Data.TaggedError(
+  "SyncStatusPlatformFailure",
+)<{
+  readonly operation: "register-identity" | "remote-layer"
+  readonly cause: unknown
+}> {}
+
 /** Per-replica connection, pending and diagnostic state; the transport itself stays account-scoped. */
 export const make = Effect.fn("SyncStatus.make")(function* (
   options: SyncStatusOptions,
 ) {
-  const { platform, identity, registry, journal, address, userId, policy } =
-    options
+  const {
+    platform,
+    identity,
+    registry,
+    journal,
+    address,
+    lease,
+    userId,
+    policy,
+  } = options
   const scope = yield* Scope.Scope
   const storageLayer = yield* Layer.buildWithScope(platform.persistent, scope)
   const sessionLayer = yield* Layer.buildWithScope(platform.session, scope)
@@ -80,6 +107,22 @@ export const make = Effect.fn("SyncStatus.make")(function* (
   const session = Context.get(sessionLayer, KeyValueStore.KeyValueStore)
   const remoteKey = address.remoteIdKey
   const storedRemoteId = yield* persistent.get(remoteKey)
+  // A journal that still holds unacknowledged local entries may predate an
+  // access change. Do not open the transport until access is resolved.
+  const startPending =
+    storedRemoteId === undefined
+      ? yield* journal.entries.pipe(
+          Effect.map((entries) => entries.length),
+          Effect.orElseSucceed(() => 0),
+        )
+      : yield* decodeRemoteId(storedRemoteId).pipe(
+          Effect.flatMap((remoteId) =>
+            inspectPendingEntries(journal, remoteId),
+          ),
+          Effect.map((entries) => entries.length),
+          Effect.orElseSucceed(() => 1),
+        )
+  const gated = policy?.gateOnPendingAccess === true && startPending > 0
   const sync = yield* SubscriptionRef.make<SyncState>({
     wantsOnline: true,
     connection: "disconnected",
@@ -102,11 +145,12 @@ export const make = Effect.fn("SyncStatus.make")(function* (
       connection,
       pending: connection === "connected" ? undefined : value.pending,
     }))
-  const accessAllowed = yield* SubscriptionRef.make(true)
+  const accessAllowed = yield* SubscriptionRef.make(!gated)
   const controls = yield* Semaphore.make(1)
   const connection = yield* FiberHandle.make()
   let refreshNow: Effect.Effect<void> = Effect.void
   let remoteActive = false
+  // The remote layer's native acquisition error is mapped at build below.
   const connectionLayer = platform
     .remote({
       onConnect: setConnection("connected"),
@@ -122,10 +166,20 @@ export const make = Effect.fn("SyncStatus.make")(function* (
       }))
       yield* Effect.logWarning("replica connection failed", cause)
       const error = Cause.findErrorOption(cause)
-      if (policy !== undefined && error._tag === "Some") {
+      const authenticationError =
+        error._tag === "Some" &&
+        error.value instanceof SyncStatusPlatformFailure
+          ? error.value.cause
+          : error._tag === "Some"
+            ? error.value
+            : undefined
+      if (policy !== undefined && authenticationError !== undefined) {
         const unavailable =
-          policy.isAuthenticationUnavailable?.(error.value) ?? false
-        if (policy.isAuthenticationFailure?.(error.value) || unavailable) {
+          policy.isAuthenticationUnavailable?.(authenticationError) ?? false
+        if (
+          policy.isAuthenticationFailure?.(authenticationError) ||
+          unavailable
+        ) {
           yield* policy.onAuthenticationFailure?.(unavailable) ?? Effect.void
         }
       }
@@ -137,12 +191,27 @@ export const make = Effect.fn("SyncStatus.make")(function* (
       (yield* session.get(policy.offlineKey)) !== undefined
     )
       return
+    yield* lease.assertCurrent
     yield* setConnection("connecting")
-    yield* platform.registerIdentity(userId, identity)
-    const remote = Context.get(
-      yield* Layer.build(connectionLayer),
-      EventLogRemote.EventLogRemote,
+    // ReplicaPlatform.registerIdentity declares unknown; preserve it in a tagged boundary error.
+    // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context
+    yield* platform.registerIdentity(userId, identity).pipe(
+      Effect.mapError(
+        (cause) =>
+          new SyncStatusPlatformFailure({
+            operation: "register-identity",
+            cause,
+          }),
+      ),
     )
+    // Layer.build exposes the remote's native acquisition error; map it now.
+    const remoteContext = yield* Layer.build(connectionLayer).pipe(
+      Effect.mapError(
+        (cause) =>
+          new SyncStatusPlatformFailure({ operation: "remote-layer", cause }),
+      ),
+    )
+    const remote = Context.get(remoteContext, EventLogRemote.EventLogRemote)
     yield* persistent.set(remoteKey, Base64.encode(remote.id))
     yield* SubscriptionRef.update(diagnostics, (value) => ({
       ...value,
@@ -201,12 +270,15 @@ export const make = Effect.fn("SyncStatus.make")(function* (
   )
   const disconnect = controls.withPermit(
     Effect.gen(function* () {
+      // Record the preference first, but only publish "offline" once the
+      // transport has actually stopped. Publishing earlier let a write that
+      // landed in the interrupt window upload after the UI said offline.
       if (policy !== undefined) yield* session.set(policy.offlineKey, "1")
+      yield* FiberHandle.clear(connection)
       yield* SubscriptionRef.update(sync, (value) => ({
         ...value,
         wantsOnline: false,
       }))
-      yield* FiberHandle.clear(connection)
     }),
   )
   const setAccessAllowed = (allowed: boolean) =>
@@ -225,13 +297,36 @@ export const make = Effect.fn("SyncStatus.make")(function* (
         }
       }),
     )
+  /**
+   * Stop the transport without recording manual offline intent. A sign-out
+   * flush uses this instead of `disconnect` so it cannot make the next
+   * sign-in silently stay offline.
+   */
+  const pause = controls.withPermit(FiberHandle.clear(connection))
+  /**
+   * Clear only this replica's manual offline marker and declare sync intent
+   * online, without opening a transport. A confirmed viewer rebuild calls
+   * this before replacing the activation, so the read-only replacement opens
+   * and syncs normally. A later manual pause is a new user choice.
+   */
+  const resumeOnline = controls.withPermit(
+    Effect.gen(function* () {
+      if (policy !== undefined) yield* session.remove(policy.offlineKey)
+      yield* SubscriptionRef.update(sync, (value) => ({
+        ...value,
+        wantsOnline: true,
+      }))
+    }).pipe(
+      Effect.catchTag("KeyValueStoreError", (error) =>
+        Effect.logWarning("could not clear manual offline intent", error),
+      ),
+    ),
+  )
   const countPending = Effect.gen(function* () {
     const { remoteId } = yield* SubscriptionRef.get(diagnostics)
     if (remoteId === undefined) return undefined
-    return (yield* inspectPendingEntries(
-      journal,
-      yield* decodeRemoteId(remoteId),
-    )).length
+    const decodedRemoteId = yield* decodeRemoteId(remoteId)
+    return (yield* inspectPendingEntries(journal, decodedRemoteId)).length
   })
   const refresh = Effect.gen(function* () {
     const seenRevision = revision
@@ -243,7 +338,7 @@ export const make = Effect.fn("SyncStatus.make")(function* (
     )
     const pending = yield* countPending
     if (pending === undefined || seenRevision !== revision) return
-    const now = Date.now()
+    const now = yield* Clock.currentTimeMillis
     yield* SubscriptionRef.update(sync, (value) => {
       const synced = value.connection === "connected" && pending === 0
       const progressed =
@@ -266,18 +361,22 @@ export const make = Effect.fn("SyncStatus.make")(function* (
     Effect.repeat(Schedule.spaced("1 second")),
     Effect.forkScoped,
   )
-  if (!offlineOnOpen) yield* connect
-  else
+  if (offlineOnOpen)
     yield* SubscriptionRef.update(sync, (value) => ({
       ...value,
       wantsOnline: false,
     }))
+  else if (!gated) yield* connect
+  // A gated replica waits for a resolved access decision, which calls
+  // setAccessAllowed and starts the transport only when uploads are safe.
   return {
     sync,
     diagnostics,
     connect,
     disconnect,
     setAccessAllowed,
+    pause,
+    resumeOnline,
     countPending,
     invalidatePending: bumpRevision.pipe(
       Effect.andThen(

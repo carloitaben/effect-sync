@@ -18,7 +18,7 @@ export const bindTextarea = (
   ytext: Y.Text,
 ): (() => void) => {
   const doc = ytext.doc!
-  let value = ytext.toString()
+  let value = ytext.toJSON()
   textarea.value = value
 
   let selection:
@@ -65,7 +65,7 @@ export const bindTextarea = (
     if (transaction.origin === LOCAL_INPUT) return
     const focused = document.activeElement === textarea
     if (focused && selection === undefined) saveSelection()
-    value = ytext.toString()
+    value = ytext.toJSON()
     textarea.value = value
     if (focused && selection !== undefined) {
       const start = Y.createAbsolutePositionFromRelativePosition(

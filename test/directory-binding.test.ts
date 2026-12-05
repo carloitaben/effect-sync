@@ -6,11 +6,14 @@ import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as KeyValueStore from "effect/persistence/KeyValueStore"
 import * as Queue from "effect/Queue"
+import * as AsyncResult from "effect/reactivity/AsyncResult"
+import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import { TestClock } from "effect/testing"
 import { makeClientDirectory } from "../src/directory/Client.ts"
 import * as DirectoryRuntime from "../src/directory/Runtime.ts"
 import type { SyncState } from "../src/sync/CharacterReplica.ts"
+import type { CharacterRuntime } from "../src/sync/CharacterRuntime.ts"
 
 const memory = () => {
   const values = new Map<string, string>()
@@ -66,7 +69,7 @@ describe("active-character directory binding", () => {
             },
           }).pipe(Effect.provide(memory()))
 
-          yield* service.refreshSnapshot()
+          yield* service.refreshSnapshot
           deferred = true
 
           // scalarCommits starts at zero for every CharacterReplica activation
@@ -108,7 +111,7 @@ describe("active-character directory binding", () => {
             publishProjection: () => Effect.void,
             refresh: () =>
               Effect.gen(function* () {
-                yield* service.refreshSnapshot().pipe(Effect.ignore)
+                yield* service.refreshSnapshot.pipe(Effect.ignore)
                 yield* Queue.offer(refreshes, undefined)
               }),
           }
@@ -120,6 +123,8 @@ describe("active-character directory binding", () => {
                 scalarCommits: SubscriptionRef.get(scalarCommits),
                 scalarCommitChanges: SubscriptionRef.changes(scalarCommits),
                 syncChanges: SubscriptionRef.changes(sync),
+                journalEmpty: Effect.succeed(false),
+                countPending: Effect.succeed(0),
               },
               "fox",
             ).pipe(Effect.andThen(Effect.never)),
@@ -132,7 +137,7 @@ describe("active-character directory binding", () => {
           // This request began before the local commit and can only return the
           // old canonical row.
           const preEditRequest = yield* Effect.forkScoped(
-            service.refreshSnapshot(),
+            service.refreshSnapshot,
           )
           const preEditRequestId = yield* Queue.take(requests)
           expect(preEditRequestId).toBe(1)
@@ -169,7 +174,7 @@ describe("active-character directory binding", () => {
           userId: "alice",
           fetchSnapshot: () => Effect.succeed(snapshot(canonical)),
         }).pipe(Effect.provide(memory()))
-        yield* service.refreshSnapshot()
+        yield* service.refreshSnapshot
         canonical = { ...fox, name: "Canonical after ack" }
 
         const scalarCommits = yield* SubscriptionRef.make(1)
@@ -215,7 +220,7 @@ describe("active-character directory binding", () => {
           refresh: () =>
             Effect.gen(function* () {
               refreshCount += 1
-              yield* service.refreshSnapshot().pipe(Effect.ignore)
+              yield* service.refreshSnapshot.pipe(Effect.ignore)
             }),
         }
 
@@ -226,6 +231,8 @@ describe("active-character directory binding", () => {
               scalarCommits: SubscriptionRef.get(scalarCommits),
               scalarCommitChanges: SubscriptionRef.changes(scalarCommits),
               syncChanges: SubscriptionRef.changes(sync),
+              journalEmpty: Effect.succeed(false),
+              countPending: Effect.succeed(0),
             },
             "fox",
           ).pipe(Effect.andThen(Effect.never)),
@@ -243,5 +250,125 @@ describe("active-character directory binding", () => {
         expect(state.pendingIds).toEqual([])
       }),
     ).pipe(Effect.provide(TestClock.layer())),
+  )
+})
+
+describe("destructive access gating", () => {
+  type GateEvent =
+    | { readonly kind: "allow"; readonly allowed: boolean }
+    | {
+        readonly kind: "resolved"
+        readonly access: DirectoryRuntime.ResolvedEditorAccess
+      }
+
+  const fixture = (journalEmpty: boolean) =>
+    Effect.gen(function* () {
+      const events = yield* Queue.unbounded<GateEvent>()
+      const state = yield* SubscriptionRef.make({
+        snapshotRows: [],
+        overlays: [],
+        rows: [],
+        pendingIds: [],
+        error: undefined,
+        loading: false,
+        snapshotKnown: true,
+        snapshotRevision: 1,
+        snapshotAttempt: 1,
+      })
+      const directory = {
+        service: {
+          state,
+          membership: () =>
+            Effect.succeed({
+              _tag: "ConfirmedMember" as const,
+              role: "viewer" as const,
+              revision: 1,
+            }),
+          applyLocalProjection: () => Effect.void,
+          clearLocalProjection: () => Effect.void,
+          query: () => Effect.succeed([]),
+          knownIds: Effect.succeed([]),
+          refreshSnapshot: Effect.void,
+        },
+        reader: { read: () => Effect.succeed({ _tag: "NotCached" as const }) },
+        refresh: () => Effect.void,
+        project: () => Effect.void,
+        reportFailure: () => Effect.void,
+        publishProjection: () => Effect.void,
+        publishReset: () => Effect.void,
+        clearCharacterProjection: () => Effect.void,
+      } as unknown as DirectoryRuntime.DirectoryRuntime
+      const replica = {
+        countPending: Effect.fail("inspection failed"),
+        journalEmpty: Effect.succeed(journalEmpty),
+        setAccessAllowed: (allowed: boolean) =>
+          Queue.offer(events, { kind: "allow" as const, allowed }),
+        scalarCommits: Effect.succeed(0),
+        scalarCommitChanges: Stream.empty,
+        syncChanges: Stream.empty,
+      } as unknown as CharacterRuntime
+      yield* DirectoryRuntime.observeActiveCharacter({
+        replica,
+        characterId: "fox",
+        directories: Stream.make(AsyncResult.success(directory)),
+        authority: Stream.make(
+          Option.some({
+            _tag: "Current" as const,
+            permission: {
+              _tag: "Member" as const,
+              role: "owner" as const,
+              refreshError: undefined,
+            },
+          }),
+        ),
+        onResolvedAccess: (access) =>
+          Queue.offer(events, { kind: "resolved" as const, access }),
+      })
+      const take = () => Queue.take(events)
+      const takeConfirmed = Effect.gen(function* () {
+        const seen: Array<GateEvent> = []
+        while (true) {
+          const event = yield* take()
+          seen.push(event)
+          if (
+            event.kind === "resolved" &&
+            event.access.accessLoss === "Confirmed"
+          ) {
+            return { seen, access: event.access }
+          }
+        }
+      })
+      return { takeConfirmed }
+    })
+
+  it.live(
+    "denies before a failing inspection and still reports the confirmed loss",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { takeConfirmed } = yield* fixture(false)
+          const { seen } = yield* takeConfirmed
+          expect(seen.slice(-2)).toMatchObject([
+            { kind: "allow", allowed: false },
+            { kind: "resolved", access: { accessLoss: "Confirmed" } },
+          ])
+        }),
+      ),
+  )
+
+  it.live(
+    "re-enables a read-only viewer after the rebuilt journal is empty",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { takeConfirmed } = yield* fixture(true)
+          const { seen } = yield* takeConfirmed
+          expect(seen.slice(-3)).toMatchObject([
+            { kind: "allow", allowed: false },
+            { kind: "allow", allowed: true },
+            { kind: "resolved", access: { accessLoss: "Confirmed" } },
+          ])
+        }),
+      ),
   )
 })

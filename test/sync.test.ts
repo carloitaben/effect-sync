@@ -2,8 +2,17 @@ import { describe, expect, it } from "@effect/vitest"
 import { eq } from "drizzle-orm"
 import * as Effect from "effect/Effect"
 import { EventJournal } from "effect/eventlog"
+import * as Layer from "effect/Layer"
 import * as Y from "yjs"
+import {
+  openReplicaGeneration,
+  resetReplicaGeneration,
+  type LockManager,
+  type ReplicaGenerationStore,
+} from "../src/replication/ReplicaFence.ts"
+import type { ReplicaLease } from "../src/replication/ReplicaPlatform.ts"
 import { characterProjection } from "../src/server/db/schema.ts"
+import { makeReplicaLeaseGuard } from "../src/sync/BrowserPlatform.ts"
 import {
   characterOf,
   check,
@@ -13,6 +22,7 @@ import {
   prepareDatabase,
   startServer,
   tempDbFile,
+  type TestServer,
 } from "./harness.ts"
 
 const setup = Effect.gen(function* () {
@@ -39,7 +49,154 @@ const setup = Effect.gen(function* () {
 const bio = (r: { doc: { getText(name: string): { toJSON(): string } } }) =>
   r.doc.getText("bio").toJSON()
 
+const makeGenerationDevice = (server: { current: TestServer }) =>
+  Effect.gen(function* () {
+    const base = yield* makeDevice(server)
+    const generations = new Map<string, string>()
+    // Like IndexedDB, each physical database persists independently across scopes.
+    const journals = new Map<string, EventJournal.EventJournal["Service"]>()
+    const locks: LockManager = {
+      request: async <A>(
+        _name: string,
+        _options: {
+          readonly mode: "shared" | "exclusive"
+          readonly signal?: AbortSignal
+        },
+        callback: () => A | PromiseLike<A>,
+      ) => callback(),
+    }
+    const store: ReplicaGenerationStore = {
+      read: async (logicalDatabase) => generations.get(logicalDatabase),
+      write: async (logicalDatabase, generation) => {
+        generations.set(logicalDatabase, generation)
+      },
+    }
+    const platform = {
+      ...base.platform,
+      acquireReplicaLease: (logicalDatabase: string) =>
+        Effect.map(
+          openReplicaGeneration(locks, store, logicalDatabase),
+          (generationLease): ReplicaLease => {
+            const guard = makeReplicaLeaseGuard(
+              locks,
+              store,
+              logicalDatabase,
+              generationLease,
+            )
+            return {
+              logicalDatabase,
+              database: generationLease.database,
+              generation: generationLease.generation,
+              guard,
+              assertCurrent: guard(Effect.void),
+              reset: resetReplicaGeneration(locks, store, logicalDatabase),
+            }
+          },
+        ),
+      journal: (lease: ReplicaLease) =>
+        Layer.unwrap(
+          Effect.map(EventJournal.makeMemory, (created) => {
+            let journal = journals.get(lease.database)
+            if (journal === undefined) {
+              journal = created
+              journals.set(lease.database, journal)
+            }
+            return Layer.succeed(EventJournal.EventJournal, journal)
+          }),
+        ),
+    }
+    return platform
+  })
+
 describe("sync", () => {
+  it.live(
+    "reopens a new generation from accepted server history without old pending writes",
+    () =>
+      Effect.gen(function* () {
+        const { server } = yield* setup
+        const platform = yield* makeGenerationDevice(server)
+        const config = { userId: "alice", characterId: "fox" }
+        const first = yield* openReplica(config, platform)
+
+        yield* eventually(
+          Effect.flatMap(first.sync, (sync) =>
+            check(() => {
+              expect(sync.connection).toBe("connected")
+              expect(sync.pending).toBe(0)
+            }),
+          ),
+        )
+        yield* first.patch({ name: "Accepted by server" })
+        first.doc.getText("bio").insert(0, "accepted document history")
+        yield* eventually(
+          Effect.flatMap(first.sync, (sync) =>
+            check(() => expect(sync.pending).toBe(0)),
+          ),
+        )
+        yield* eventually(
+          check(() =>
+            expect(bio(first)).toContain("accepted document history"),
+          ),
+        )
+
+        yield* first.disconnect
+        yield* first.patch({ name: "Old pending value" })
+        first.doc.getText("bio").insert(0, "old pending document")
+        yield* eventually(
+          Effect.flatMap(first.docStats, (stats) =>
+            check(() => expect(stats.pendingDurable).toBe(0)),
+          ),
+        )
+        yield* eventually(
+          Effect.flatMap(characterOf(first), (character) =>
+            check(() => expect(character?.name).toBe("Old pending value")),
+          ),
+        )
+        const pendingBeforeReset = yield* first.countPending
+        expect(pendingBeforeReset).toBeGreaterThan(0)
+        // Keep the logical remote metadata, but select an empty physical journal.
+        const resetMarker = yield* first.reset
+        expect(resetMarker).toBe("1")
+        const resetExit = yield* Effect.exit(first.assertCurrent)
+        expect(resetExit).toMatchObject({
+          _tag: "Failure",
+        })
+        yield* first.close
+
+        const reopened = yield* openReplica(config, platform)
+        yield* reopened.connect
+        yield* eventually(
+          Effect.flatMap(characterOf(reopened), (character) =>
+            check(() => expect(character?.name).toBe("Accepted by server")),
+          ),
+        )
+        yield* eventually(
+          check(() =>
+            expect(bio(reopened)).toContain("accepted document history"),
+          ),
+        )
+        yield* eventually(
+          Effect.flatMap(reopened.sync, (sync) =>
+            check(() => {
+              expect(sync.connection).toBe("connected")
+              expect(sync.pending).toBe(0)
+            }),
+          ),
+        )
+        expect(bio(reopened)).not.toContain("old pending document")
+        const pendingAfterReopen = yield* reopened.countPending
+        expect(pendingAfterReopen).toBe(0)
+
+        const [row] = yield* server.current.db
+          .select()
+          .from(characterProjection)
+          .where(eq(characterProjection.id, "fox"))
+        expect(row?.name).toBe("Accepted by server")
+        yield* reopened.close
+        yield* server.current.close
+      }),
+  )
+
   it.live(
     "Character graphs isolate instances and restore offline Yjs edits",
     () =>

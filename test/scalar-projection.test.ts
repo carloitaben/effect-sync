@@ -11,10 +11,10 @@ import { UserPreferenceAssignment } from "../src/preferences/Preferences.ts"
 const fixture = Effect.gen(function* () {
   const identity = yield* EventLog.makeIdentity
   const project = yield* makeCharacterScalarProjector(identity, "fox")
-  const encodeCharacter = Schema.encodeSync(
+  const encodeCharacter = Schema.encodeEffect(
     SchemaBinary.toCodec(CharacterRow.payload),
   )
-  const encodePreference = Schema.encodeSync(
+  const encodePreference = Schema.encodeEffect(
     SchemaBinary.toCodec(UserPreferenceAssignment.payload),
   )
   const entry = (
@@ -30,17 +30,21 @@ const fixture = Effect.gen(function* () {
     status: "draft" as const,
     isArchived: false,
   }
+  const setPayload = yield* encodeCharacter(CharacterRow.set(row).payload)
+  const patchPayload = yield* encodeCharacter(
+    CharacterRow.patch("fox", { name: "Vixen" }).payload,
+  )
   const set = entry(
     EventJournal.makeEntryIdUnsafe({ msecs: 1000 }),
     "CharacterRow.v1",
     "fox",
-    encodeCharacter(CharacterRow.set(row).payload),
+    setPayload,
   )
   const patch = entry(
     EventJournal.makeEntryIdUnsafe({ msecs: 2000 }),
     "CharacterRow.v1",
     "fox",
-    encodeCharacter(CharacterRow.patch("fox", { name: "Vixen" }).payload),
+    patchPayload,
   )
   return {
     identity,
@@ -73,21 +77,23 @@ describe("character scalar projection", () => {
     () =>
       Effect.gen(function* () {
         const f = yield* fixture
+        const olderPayload = yield* f.encodeCharacter(
+          CharacterRow.patch("fox", { species: "arctic fox" }).payload,
+        )
+        const newerPayload = yield* f.encodeCharacter(
+          CharacterRow.patch("fox", { name: "Vixen" }).payload,
+        )
         const older = new EventJournal.Entry({
           id: EventJournal.makeEntryIdUnsafe({ msecs: 1500 }),
           event: "CharacterRow.v1",
           primaryKey: "fox",
-          payload: f.encodeCharacter(
-            CharacterRow.patch("fox", { species: "arctic fox" }).payload,
-          ),
+          payload: olderPayload,
         })
         const newer = new EventJournal.Entry({
           id: EventJournal.makeEntryIdUnsafe({ msecs: 2500 }),
           event: "CharacterRow.v1",
           primaryKey: "fox",
-          payload: f.encodeCharacter(
-            CharacterRow.patch("fox", { name: "Vixen" }).payload,
-          ),
+          payload: newerPayload,
         })
         const entries = [newer, f.set, older]
         const once = yield* f.project(entries)
@@ -104,14 +110,19 @@ describe("character scalar projection", () => {
   it.live("remove leaves no row; empty history returns None", () =>
     Effect.gen(function* () {
       const f = yield* fixture
+      const removedPayload = yield* f.encodeCharacter(
+        CharacterRow.remove("fox").payload,
+      )
       const removed = new EventJournal.Entry({
         id: EventJournal.makeEntryIdUnsafe({ msecs: 3000 }),
         event: "CharacterRow.v1",
         primaryKey: "fox",
-        payload: f.encodeCharacter(CharacterRow.remove("fox").payload),
+        payload: removedPayload,
       })
-      expect(yield* f.project([])).toEqual(Option.none())
-      expect(yield* f.project([removed, f.set])).toEqual(Option.none())
+      const emptyHistory = yield* f.project([])
+      expect(emptyHistory).toEqual(Option.none())
+      const removedHistory = yield* f.project([removed, f.set])
+      expect(removedHistory).toEqual(Option.none())
     }).pipe(Effect.provide(EventLogEncryption.layerSubtle)),
   )
 
@@ -124,20 +135,22 @@ describe("character scalar projection", () => {
         "fox",
         new Uint8Array([0, 0]),
       )
+      const preferencePayload = yield* f.encodePreference(
+        UserPreferenceAssignment.set({
+          setting: "showMatureContent",
+          value: true,
+        }).payload,
+      )
       const preference = f.entry(
         EventJournal.makeEntryIdUnsafe({ msecs: 1200 }),
         "UserPreferenceAssignment.v1",
         "showMatureContent",
-        f.encodePreference(
-          UserPreferenceAssignment.set({
-            setting: "showMatureContent",
-            value: true,
-          }).payload,
-        ),
+        preferencePayload,
       )
       const entries = [document, preference, f.set]
       const before = [...entries]
-      expect(Option.getOrThrow(yield* f.project(entries))).toEqual(f.row)
+      const result = yield* f.project(entries)
+      expect(Option.getOrThrow(result)).toEqual(f.row)
       expect(entries).toEqual(before)
     }).pipe(Effect.provide(EventLogEncryption.layerSubtle)),
   )

@@ -93,6 +93,14 @@ const preferenceJournalFor = (server: SyncServer, userId: string) =>
     preferencesJournalDatabaseFor(userId),
   )
 
+/** The browser replica stores a logical database under its generation suffix. */
+const preferenceJournalInPage = (page: Page, logicalDatabase: string) =>
+  page.evaluate((logical) => {
+    const generation =
+      window.localStorage.getItem(`replica-generation:${logical}`) ?? "0"
+    return `${logical}:${generation}`
+  }, logicalDatabase)
+
 type EventLogSocketStats = {
   readonly created: number
   readonly active: number
@@ -157,8 +165,14 @@ test("defaults, local persistence, shared offline tabs, and account isolation", 
     const second = await openPreferences(device, server)
     const peer = await openPreferences(peerDevice, server)
     const bob = await openPreferences(bobDevice, server, "bob")
-    const aliceJournal = preferenceJournalFor(server, "alice")
-    const bobJournal = preferenceJournalFor(server, "bob")
+    const aliceJournal = await preferenceJournalInPage(
+      first,
+      preferenceJournalFor(server, "alice"),
+    )
+    const bobJournal = await preferenceJournalInPage(
+      bob,
+      preferenceJournalFor(server, "bob"),
+    )
 
     await expect(preference(first, "showMatureContent")).not.toBeChecked()
     await expect(preference(first, "blurSensitiveImages")).toBeChecked()
@@ -247,7 +261,18 @@ test("preferences recover from IndexedDB on focus after a cross-tab journal hint
       window.__journalRecoveryListeners = recoveryListeners
       window.__journalRecoveryEvents = observedEvents
       window.__journalRecoveryCallbacks = invokedCallbacks
-      const add = EventTarget.prototype.addEventListener
+      // Capture the native method before overriding the prototype; reading it
+      // dynamically would recurse into the override below.
+      const nativeAdd = Reflect.get(
+        EventTarget.prototype,
+        "addEventListener",
+      ) as EventTarget["addEventListener"]
+      const add = (
+        target: EventTarget,
+        type: string,
+        listener: EventListenerOrEventListenerObject | null,
+        options?: boolean | AddEventListenerOptions,
+      ) => nativeAdd.call(target, type, listener, options)
       EventTarget.prototype.addEventListener = function (
         type,
         listener,
@@ -268,17 +293,22 @@ test("preferences recover from IndexedDB on focus after a cross-tab journal hint
             if (typeof listener === "function") listener.call(this, event)
             else listener.handleEvent(event)
           }
-          return add.call(this, type, wrapped, options)
+          return add(this, type, wrapped, options)
         }
-        return add.call(this, type, listener, options)
+        return add(this, type, listener, options)
       }
       window.__holdJournalRecovery = true
     },
-    `effect-eventlog-hints:${preferenceJournalFor(server, "alice")}`,
+    // Generation 0 for a fresh context; the physical store appends the suffix.
+    `effect-eventlog-hints:${preferenceJournalFor(server, "alice")}:0`,
   )
 
   const first = await openPreferences(context, server)
   const second = await openPreferences(context, server)
+  const aliceJournal = await preferenceJournalInPage(
+    first,
+    preferenceJournalFor(server, "alice"),
+  )
   const setting = preference(first, "showMatureContent")
   await expect(preference(second, "showMatureContent")).not.toBeChecked()
   for (const event of ["focus", "pageshow", "visibilitychange"]) {
@@ -306,15 +336,8 @@ test("preferences recover from IndexedDB on focus after a cross-tab journal hint
     await expect
       .poll(() => first.evaluate(() => window.__droppedJournalHint))
       .toBe(true)
-    await expect
-      .poll(() =>
-        journalEntryCount(first, preferenceJournalFor(server, "alice")),
-      )
-      .toBe(1)
-    const [committedEntry] = await journalEntries(
-      first,
-      preferenceJournalFor(server, "alice"),
-    )
+    await expect.poll(() => journalEntryCount(first, aliceJournal)).toBe(1)
+    const [committedEntry] = await journalEntries(first, aliceJournal)
     expect(committedEntry).toBeDefined()
     if (committedEntry === undefined) {
       throw new Error("expected a committed preference journal entry")

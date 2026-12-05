@@ -23,6 +23,7 @@ import {
   startServer,
   tempDbFile,
 } from "./harness.ts"
+import { testReplicaLease } from "./replicaLease.ts"
 
 const openPreferences = (userId: string, platform: ReplicaPlatform) =>
   Effect.gen(function* () {
@@ -94,8 +95,10 @@ describe("Preferences EventLog integration", () => {
         const readEntries = (platform: ReplicaPlatform) =>
           EventJournal.EventJournal.use((journal) => journal.entries).pipe(
             // The test platform widens journal acquisition failure to unknown.
-            // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context
-            Effect.provide(platform.journal(database)),
+            Effect.provide(
+              // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context -- test platform widens the journal error to unknown
+              platform.journal(testReplicaLease(database)),
+            ),
             Effect.orDie,
           )
         const original = yield* readEntries(ownerDevice.platform)
