@@ -28,6 +28,9 @@ const encodeCharacter = Schema.encodeSync(
 const encodeDocument = Schema.encodeSync(
   SchemaBinary.toCodec(CharacterDocumentUpdated),
 )
+const encodeKey = Schema.encodeSync(
+  Schema.fromJsonString(Schema.Tuple([Schema.String, OutfitId])),
+)
 
 const entry = (
   msecs: number,
@@ -50,19 +53,15 @@ const replayOutfits = (entries: ReadonlyArray<EventJournal.Entry>) =>
     >()
     const handler = EventRow.handler(OutfitRow, {
       set: (row) =>
-        Effect.sync(() =>
-          rows.set(JSON.stringify([row.characterId, row.id]), row),
-        ),
+        Effect.sync(() => rows.set(encodeKey([row.characterId, row.id]), row)),
       patch: (key, fields) =>
         Effect.sync(() => {
-          const compositeKey = JSON.stringify([key.characterId, key.id])
+          const compositeKey = encodeKey([key.characterId, key.id])
           const row = rows.get(compositeKey)
           if (row !== undefined) rows.set(compositeKey, { ...row, ...fields })
         }),
       remove: (key) =>
-        Effect.sync(() =>
-          rows.delete(JSON.stringify([key.characterId, key.id])),
-        ),
+        Effect.sync(() => rows.delete(encodeKey([key.characterId, key.id]))),
     })
     for (const item of entries) {
       if (item.event !== OutfitRow.tag) continue
@@ -125,8 +124,8 @@ describe("CharacterCompaction", () => {
     "compacts OutfitRow by composite key, preserving replay results and unrelated events",
     () =>
       Effect.gen(function* () {
-        const foxKey = JSON.stringify(["fox", outfitId])
-        const owlKey = JSON.stringify(["owl", outfitId])
+        const foxKey = encodeKey(["fox", outfitId])
+        const owlKey = encodeKey(["owl", outfitId])
         const events = [
           entry(
             1,
@@ -196,7 +195,9 @@ describe("CharacterCompaction", () => {
           events[4],
           events[5],
         ])
-        expect(yield* replayOutfits(events)).toEqual(yield* replayOutfits(kept))
+        const replayed = yield* replayOutfits(events)
+        const replayedAfterCompaction = yield* replayOutfits(kept)
+        expect(replayed).toEqual(replayedAfterCompaction)
         const latestPatchEntry = kept[1]
         if (latestPatchEntry === undefined) {
           throw new Error("Expected the latest outfit patch to be retained")

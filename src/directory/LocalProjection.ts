@@ -75,9 +75,12 @@ export const makeLocalProjectionReader = (
           })
           const address = resolveReplicaAddress(logicalDatabase, options)
           const database = address.database
+          const journalScope = yield* Scope.Scope
           const journalContext = yield* Layer.buildWithScope(
+            // Native platform journal erases E; immediately map it to a tagged boundary error.
+            // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context
             platform.journal(database),
-            yield* Scope.Scope,
+            journalScope,
           ).pipe(
             Effect.mapError(
               (cause) =>

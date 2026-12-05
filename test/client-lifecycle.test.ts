@@ -19,6 +19,7 @@ import {
   replicaAddressForDatabase,
   type ReplicaPlatform,
 } from "../src/replication/ReplicaPlatform.ts"
+import { testReplicaLease } from "./replicaLease.ts"
 
 class LocalConfig extends Context.Service<LocalConfig, string>()(
   "ClientLifecycleTest/LocalConfig",
@@ -119,6 +120,8 @@ void checkLocalRequirements
 const owner = Effect.map(EventJournal.makeMemory, (journal) => {
   const platform: ReplicaPlatform = {
     resolveAddress: replicaAddressForDatabase,
+    acquireReplicaLease: (database) =>
+      Effect.succeed(testReplicaLease(database)),
     journal: () => Layer.succeed(EventJournal.EventJournal, journal),
     remote: () => Layer.effect(EventLogRemote.EventLogRemote, Effect.never),
     registerIdentity: () => Effect.void,

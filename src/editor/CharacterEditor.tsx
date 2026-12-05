@@ -4,7 +4,7 @@ import * as AsyncResult from "effect/reactivity/AsyncResult"
 import * as Schema from "effect/Schema"
 import { useEffect, useRef, useState } from "react"
 import type { PermissionStatus } from "../auth/PermissionStatus.ts"
-import { BookmarkRow } from "../bookmarks/Bookmarks.ts"
+import { BookmarkRow, type Bookmark } from "../bookmarks/Bookmarks.ts"
 import { useBookmarks } from "../bookmarks/useBookmarks.ts"
 import {
   type Character,
@@ -186,13 +186,10 @@ function LoadedBookmarkToggle({
 }: {
   characterId: string
   saved: boolean
-  set: (bookmark: import("../bookmarks/Bookmarks.ts").Bookmark) => void
+  set: (bookmark: Bookmark) => void
   remove: (characterId: string) => void
   failureAction: "save" | "remove"
-  writeResult: import("effect/reactivity/AsyncResult").AsyncResult<
-    void,
-    unknown
-  >
+  writeResult: AsyncResult.AsyncResult<void, unknown>
 }) {
   return (
     <>

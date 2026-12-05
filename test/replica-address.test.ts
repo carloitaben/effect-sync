@@ -18,6 +18,39 @@ const storage = () => {
 }
 
 describe("replica local addresses", () => {
+  it("reports blocked journal discard with a tagged failure", async () => {
+    const address = resolveReplicaAddress("character-journal:fox", {
+      serverUrl: "https://primary.test",
+      userId: "alice",
+    })
+    const localStorage = storage()
+    localStorage.values.set(address.discardKey, "1")
+    vi.stubGlobal("indexedDB", {
+      deleteDatabase: () => {
+        const request = {} as IDBOpenDBRequest
+        Object.defineProperty(request, "onblocked", {
+          set: (handler: ((event: Event) => void) | null) => {
+            handler?.(new Event("blocked"))
+          },
+        })
+        return request
+      },
+    })
+
+    try {
+      await expect(
+        Effect.runPromise(
+          BrowserPlatform.discardIfScheduled(
+            address.database,
+            localStorage.service,
+          ),
+        ),
+      ).rejects.toBeInstanceOf(BrowserPlatform.ReplicaJournalDiscardFailed)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it("isolates equal resource databases by server and account", () => {
     const logicalDatabase = "character-journal:fox"
     const alicePrimary = resolveReplicaAddress(logicalDatabase, {

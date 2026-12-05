@@ -125,7 +125,8 @@ describe("Character replica replay serialization", () => {
         joinLocal = Fiber.join(localFiber).pipe(Effect.ignore)
         yield* Deferred.await(localHandlerEntered)
         yield* Effect.yieldNow
-        expect(Option.isNone(yield* Deferred.poll(localCompleted))).toBe(true)
+        const completedEarly = yield* Deferred.poll(localCompleted)
+        expect(Option.isNone(completedEarly)).toBe(true)
 
         yield* Deferred.succeed(releaseRead, undefined)
         const completed = yield* Effect.all(

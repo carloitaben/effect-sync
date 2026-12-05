@@ -1,8 +1,8 @@
-import { createServer as createTcpServer } from "node:net"
 import { NodeSocket } from "@effect/platform-node"
 import { describe, expect, it } from "@effect/vitest"
 import { and, eq, sql } from "drizzle-orm"
 import * as Context from "effect/Context"
+import * as DateTime from "effect/DateTime"
 import * as Duration from "effect/Duration"
 import * as Effect from "effect/Effect"
 import { Base64 } from "effect/encoding"
@@ -14,103 +14,62 @@ import {
   EventLogSessionAuth,
 } from "effect/eventlog"
 import * as Exit from "effect/Exit"
+import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
 import * as Result from "effect/Result"
 import { RpcClient, RpcSerialization } from "effect/rpc"
+import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Auth from "../src/auth/Auth.ts"
 import { demoAccounts } from "../src/auth/demoAccounts.ts"
 import { SessionRpcAuthUnavailable } from "../src/auth/SessionRpc.ts"
 import { authenticatedEventLogRpcs } from "../src/auth/SessionRpc.ts"
-import * as Database from "../src/server/db/Database.ts"
 import { characterAccess, sessions } from "../src/server/db/schema.ts"
-import * as Server from "../src/server/Server.ts"
-import { prepareDatabase, tempDbFile, testAuthConfig } from "./harness.ts"
+import { cookieHeader, isoAt, request, withHttpServer } from "./authHttp.ts"
 
-const availablePort = Effect.tryPromise({
-  try: () =>
-    new Promise<number>((resolve, reject) => {
-      const server = createTcpServer()
-      server.once("error", reject)
-      server.listen(0, "127.0.0.1", () => {
-        const address = server.address()
-        if (address === null || typeof address === "string") {
-          server.close()
-          reject(new Error("could not reserve an HTTP test port"))
-          return
-        }
-        server.close((error) =>
-          error === undefined ? resolve(address.port) : reject(error),
-        )
-      })
-    }),
-  catch: (cause) => cause,
+class IdentityRegistrationFailed extends Schema.TaggedError<
+  IdentityRegistrationFailed,
+  { readonly brand: unique symbol }
+>()("IdentityRegistrationFailed", {
+  status: Schema.Int,
+}) {}
+
+const SessionResponse = Schema.Struct({
+  session: Schema.Struct({
+    id: Schema.String,
+    expiresAt: Schema.String,
+  }),
 })
 
-const startHttpServer = Effect.gen(function* () {
-  const filename = tempDbFile()
-  yield* prepareDatabase(filename)
-  const port = yield* availablePort
-  const baseURL = `http://localhost:${port}`
-  const scope = yield* Scope.make()
-  const context = yield* Layer.buildWithScope(
-    Server.layer({ filename, port, auth: { ...testAuthConfig, baseURL } }),
-    scope,
-  )
-  return {
-    baseURL,
-    db: Context.get(context, Database.Database),
-    close: Scope.close(scope, Exit.void),
-  }
-})
-
-type TestHttpServer = Effect.Success<typeof startHttpServer>
-
-const withHttpServer = <A, E>(
-  use: (server: TestHttpServer) => Effect.Effect<A, E, Scope.Scope>,
-) =>
-  Effect.scoped(
-    Effect.acquireRelease(startHttpServer, (server) => server.close).pipe(
-      Effect.flatMap(use),
-    ),
-  )
-
-const cookieHeader = (response: Response) =>
-  response.headers
-    .getSetCookie()
-    .map((cookie) => cookie.split(";", 1)[0])
-    .join("; ")
-
-const signIn = async (
-  baseURL: string,
-  account: (typeof demoAccounts)[number],
-) => {
-  const response = await fetch(`${baseURL}${Auth.AUTH_PATH}/sign-in/email`, {
-    method: "POST",
-    headers: {
-      origin: "http://localhost:3000",
-      "content-type": "application/json",
-    },
-    body: JSON.stringify({
-      email: account.email,
-      password: account.password,
-    }),
+const signIn = (baseURL: string, account: (typeof demoAccounts)[number]) =>
+  Effect.gen(function* () {
+    const response = yield* request(
+      `${baseURL}${Auth.AUTH_PATH}/sign-in/email`,
+      {
+        method: "POST",
+        headers: {
+          origin: "http://localhost:3000",
+        },
+        body: {
+          email: account.email,
+          password: account.password,
+        },
+      },
+    )
+    expect(response.status).toBe(200)
+    return cookieHeader(response)
   })
-  if (!response.ok) throw new Error(`sign-in failed: ${response.status}`)
-  return cookieHeader(response)
-}
 
 const sessionId = (baseURL: string, cookie: string) =>
-  Effect.tryPromise(async () => {
-    const response = await fetch(`${baseURL}${Auth.AUTH_PATH}/get-session`, {
+  Effect.gen(function* () {
+    const response = yield* request(`${baseURL}${Auth.AUTH_PATH}/get-session`, {
       headers: { cookie },
     })
-    if (!response.ok) throw new Error(`get-session failed: ${response.status}`)
-    const body = (await response.json()) as {
-      session: { id: string }
-    }
+    expect(response.status).toBe(200)
+    const body =
+      yield* HttpClientResponse.schemaBodyJson(SessionResponse)(response)
     return body.session.id
   })
 
@@ -121,24 +80,19 @@ const registerIdentity = (baseURL: string, cookie: string) =>
     )
     const signingPublicKey =
       yield* EventLogSessionAuth.deriveSigningPublicKey(identity)
-    const response = yield* Effect.tryPromise(() =>
-      fetch(`${baseURL}/identities`, {
-        method: "POST",
-        headers: {
-          cookie,
-          origin: "http://localhost:3000",
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({
-          publicKey: identity.publicKey,
-          signingPublicKey: Base64.encode(signingPublicKey),
-        }),
-      }),
-    )
-    if (!response.ok) {
-      return yield* Effect.fail(
-        new Error(`identity registration failed: ${response.status}`),
-      )
+    const response = yield* request(`${baseURL}/identities`, {
+      method: "POST",
+      headers: {
+        cookie,
+        origin: "http://localhost:3000",
+      },
+      body: {
+        publicKey: identity.publicKey,
+        signingPublicKey: Base64.encode(signingPublicKey),
+      },
+    })
+    if (response.status < 200 || response.status >= 300) {
+      return yield* new IdentityRegistrationFailed({ status: response.status })
     }
     return identity
   })
@@ -253,11 +207,9 @@ describe("native WebSocket RPC authentication", () => {
     () =>
       withHttpServer((server) =>
         Effect.gen(function* () {
-          const unauthenticated = yield* Effect.tryPromise(() =>
-            fetch(`${server.baseURL}/eventlog`, {
-              headers: { origin: "http://localhost:3000" },
-            }),
-          )
+          const unauthenticated = yield* request(`${server.baseURL}/eventlog`, {
+            headers: { origin: "http://localhost:3000" },
+          })
           expect(unauthenticated.status).toBe(401)
           const unauthenticatedSocket = yield* Effect.exit(
             Effect.flatMap(
@@ -271,17 +223,13 @@ describe("native WebSocket RPC authentication", () => {
           )
           expect(Exit.isFailure(unauthenticatedSocket)).toBe(true)
 
-          const cookie = yield* Effect.tryPromise(() =>
-            signIn(server.baseURL, demoAccounts[0]),
-          )
-          const attackerOrigin = yield* Effect.tryPromise(() =>
-            fetch(`${server.baseURL}/eventlog`, {
-              headers: {
-                cookie,
-                origin: "https://attacker.example",
-              },
-            }),
-          )
+          const cookie = yield* signIn(server.baseURL, demoAccounts[0])
+          const attackerOrigin = yield* request(`${server.baseURL}/eventlog`, {
+            headers: {
+              cookie,
+              origin: "https://attacker.example",
+            },
+          })
           expect(attackerOrigin.status).toBe(403)
           for (const origin of ["https://attacker.example", null] as const) {
             const rejectedOrigin = yield* Effect.exit(
@@ -296,13 +244,11 @@ describe("native WebSocket RPC authentication", () => {
             )
             expect(Exit.isFailure(rejectedOrigin)).toBe(true)
           }
-          const ambiguousCookie = yield* Effect.tryPromise(() =>
-            fetch(`${server.baseURL}/me`, {
-              headers: {
-                cookie: `${cookie}; better-auth.session_token=attacker`,
-              },
-            }),
-          )
+          const ambiguousCookie = yield* request(`${server.baseURL}/me`, {
+            headers: {
+              cookie: `${cookie}; better-auth.session_token=attacker`,
+            },
+          })
           expect(ambiguousCookie.status).toBe(401)
           yield* withRpcConnection(server.baseURL, cookie, ({ client }) =>
             Effect.gen(function* () {
@@ -331,9 +277,7 @@ describe("native WebSocket RPC authentication", () => {
     () =>
       withHttpServer((server) =>
         Effect.gen(function* () {
-          const cookie = yield* Effect.tryPromise(() =>
-            signIn(server.baseURL, demoAccounts[0]),
-          )
+          const cookie = yield* signIn(server.baseURL, demoAccounts[0])
           yield* withRpcConnection(server.baseURL, cookie, ({ client }) =>
             Effect.gen(function* () {
               expect((yield* client["EventLog.Hello"]()).remoteId).toBeTruthy()
@@ -386,12 +330,8 @@ describe("native WebSocket RPC authentication", () => {
     () =>
       withHttpServer((server) =>
         Effect.gen(function* () {
-          const aliceCookie = yield* Effect.tryPromise(() =>
-            signIn(server.baseURL, demoAccounts[0]),
-          )
-          const bobCookie = yield* Effect.tryPromise(() =>
-            signIn(server.baseURL, demoAccounts[1]),
-          )
+          const aliceCookie = yield* signIn(server.baseURL, demoAccounts[0])
+          const bobCookie = yield* signIn(server.baseURL, demoAccounts[1])
           const bobIdentity = yield* registerIdentity(server.baseURL, bobCookie)
 
           yield* withRemote(server.baseURL, bobCookie, ({ remote }) =>
@@ -406,55 +346,55 @@ describe("native WebSocket RPC authentication", () => {
                 "5 seconds",
               )
 
-              const changed = yield* Effect.tryPromise(() =>
-                fetch(`${server.baseURL}/dev/permissions`, {
+              const changed = yield* request(
+                `${server.baseURL}/dev/permissions`,
+                {
                   method: "DELETE",
                   headers: {
                     cookie: aliceCookie,
                     origin: "http://localhost:3000",
-                    "content-type": "application/json",
                   },
-                  body: JSON.stringify({
+                  body: {
                     characterId: "fox",
                     userId: "bob",
-                  }),
-                }),
+                  },
+                },
               )
               expect(changed.status).toBe(200)
 
               const streamFailure = yield* waitForStreamFailure(changes)
               expect(Option.isSome(streamFailure)).toBe(true)
 
-              const invited = yield* Effect.tryPromise(() =>
-                fetch(`${server.baseURL}/dev/permissions`, {
+              const invited = yield* request(
+                `${server.baseURL}/dev/permissions`,
+                {
                   method: "POST",
                   headers: {
                     cookie: aliceCookie,
                     origin: "http://localhost:3000",
-                    "content-type": "application/json",
                   },
-                  body: JSON.stringify({
+                  body: {
                     characterId: "fox",
                     userId: "bob",
                     role: "editor",
-                  }),
-                }),
+                  },
+                },
               )
               expect(invited.status).toBe(200)
 
-              const nonOwnerRemoval = yield* Effect.tryPromise(() =>
-                fetch(`${server.baseURL}/dev/permissions`, {
+              const nonOwnerRemoval = yield* request(
+                `${server.baseURL}/dev/permissions`,
+                {
                   method: "DELETE",
                   headers: {
                     cookie: bobCookie,
                     origin: "http://localhost:3000",
-                    "content-type": "application/json",
                   },
-                  body: JSON.stringify({
+                  body: {
                     characterId: "fox",
                     userId: "charlie",
-                  }),
-                }),
+                  },
+                },
               )
               expect(nonOwnerRemoval.status).toBe(403)
             }),
@@ -468,33 +408,26 @@ describe("native WebSocket RPC authentication", () => {
     () =>
       withHttpServer((server) =>
         Effect.gen(function* () {
-          const aliceCookie = yield* Effect.tryPromise(() =>
-            signIn(server.baseURL, demoAccounts[0]),
-          )
-          const bobCookie = yield* Effect.tryPromise(() =>
-            signIn(server.baseURL, demoAccounts[1]),
-          )
+          const aliceCookie = yield* signIn(server.baseURL, demoAccounts[0])
+          const bobCookie = yield* signIn(server.baseURL, demoAccounts[1])
           const requestPermission = (
             method: "POST" | "DELETE",
             cookie: string,
             userId: string,
             role?: "editor" | "owner" | "viewer",
           ) =>
-            Effect.tryPromise(() =>
-              fetch(`${server.baseURL}/dev/permissions`, {
-                method,
-                headers: {
-                  cookie,
-                  origin: "http://localhost:3000",
-                  "content-type": "application/json",
-                },
-                body: JSON.stringify({
-                  characterId: "fox",
-                  userId,
-                  ...(role === undefined ? {} : { role }),
-                }),
-              }),
-            )
+            request(`${server.baseURL}/dev/permissions`, {
+              method,
+              headers: {
+                cookie,
+                origin: "http://localhost:3000",
+              },
+              body: {
+                characterId: "fox",
+                userId,
+                ...(role === undefined ? {} : { role }),
+              },
+            })
 
           const demoteOwner = yield* requestPermission(
             "POST",
@@ -503,7 +436,10 @@ describe("native WebSocket RPC authentication", () => {
             "editor",
           )
           expect(demoteOwner.status).toBe(403)
-          expect(yield* Effect.tryPromise(() => demoteOwner.json())).toEqual({
+          const demoteBody = yield* HttpClientResponse.schemaBodyJson(
+            Schema.Struct({ error: Schema.String }),
+          )(demoteOwner)
+          expect(demoteBody).toEqual({
             error: "forbidden",
           })
 
@@ -513,7 +449,10 @@ describe("native WebSocket RPC authentication", () => {
             "alice",
           )
           expect(removeOwner.status).toBe(403)
-          expect(yield* Effect.tryPromise(() => removeOwner.json())).toEqual({
+          const removeBody = yield* HttpClientResponse.schemaBodyJson(
+            Schema.Struct({ error: Schema.String }),
+          )(removeOwner)
+          expect(removeBody).toEqual({
             error: "forbidden",
           })
 
@@ -603,12 +542,8 @@ describe("native WebSocket RPC authentication", () => {
     () =>
       withHttpServer((server) =>
         Effect.gen(function* () {
-          const aliceCookie = yield* Effect.tryPromise(() =>
-            signIn(server.baseURL, demoAccounts[0]),
-          )
-          const bobCookie = yield* Effect.tryPromise(() =>
-            signIn(server.baseURL, demoAccounts[1]),
-          )
+          const aliceCookie = yield* signIn(server.baseURL, demoAccounts[0])
+          const bobCookie = yield* signIn(server.baseURL, demoAccounts[1])
           const aliceIdentity = yield* registerIdentity(
             server.baseURL,
             aliceCookie,
@@ -658,39 +593,43 @@ describe("native WebSocket RPC authentication", () => {
                     "5 seconds",
                   )
 
-                  const ambiguousLogout = yield* Effect.tryPromise(() =>
-                    fetch(`${server.baseURL}${Auth.AUTH_PATH}/sign-out`, {
+                  const ambiguousLogout = yield* request(
+                    `${server.baseURL}${Auth.AUTH_PATH}/sign-out`,
+                    {
                       method: "POST",
                       headers: {
                         origin: "http://localhost:3000",
                         cookie: `${aliceCookie}; better-auth.session_token=attacker`,
                       },
-                    }),
+                    },
                   )
                   expect(ambiguousLogout.status).toBe(400)
-                  expect(
-                    yield* Effect.tryPromise(() => ambiguousLogout.json()),
-                  ).toEqual({ error: "ambiguous session cookie" })
-                  const stillLoggedIn = yield* Effect.tryPromise(() =>
-                    fetch(`${server.baseURL}/me`, {
-                      headers: { cookie: aliceCookie },
-                    }),
-                  )
+                  const ambiguousBody =
+                    yield* HttpClientResponse.schemaBodyJson(
+                      Schema.Struct({ error: Schema.String }),
+                    )(ambiguousLogout)
+                  expect(ambiguousBody).toEqual({
+                    error: "ambiguous session cookie",
+                  })
+                  const stillLoggedIn = yield* request(`${server.baseURL}/me`, {
+                    headers: { cookie: aliceCookie },
+                  })
                   expect(stillLoggedIn.status).toBe(200)
-                  expect(
-                    Option.isNone(
-                      yield* waitForStreamFailure(changes, "100 millis"),
-                    ),
-                  ).toBe(true)
+                  const prematureFailure = yield* waitForStreamFailure(
+                    changes,
+                    "100 millis",
+                  )
+                  expect(Option.isNone(prematureFailure)).toBe(true)
 
-                  const logout = yield* Effect.tryPromise(() =>
-                    fetch(`${server.baseURL}${Auth.AUTH_PATH}/sign-out`, {
+                  const logout = yield* request(
+                    `${server.baseURL}${Auth.AUTH_PATH}/sign-out`,
+                    {
                       method: "POST",
                       headers: {
                         origin: "http://localhost:3000",
                         cookie: aliceCookie,
                       },
-                    }),
+                    },
                   )
                   expect(logout.status).toBe(200)
 
@@ -704,8 +643,9 @@ describe("native WebSocket RPC authentication", () => {
                   const otherSession = yield* bob.client["EventLog.Hello"]()
                   expect(otherSession.remoteId).toBeTruthy()
 
-                  const freshAliceSessionCookie = yield* Effect.tryPromise(() =>
-                    signIn(server.baseURL, demoAccounts[0]),
+                  const freshAliceSessionCookie = yield* signIn(
+                    server.baseURL,
+                    demoAccounts[0],
                   )
                   const staleAfterRelogin = yield* Effect.result(
                     alice.client["EventLog.Hello"](),
@@ -723,15 +663,15 @@ describe("native WebSocket RPC authentication", () => {
   it.live("expires a session and terminates its active Changes stream", () =>
     withHttpServer((server) =>
       Effect.gen(function* () {
-        const cookie = yield* Effect.tryPromise(() =>
-          signIn(server.baseURL, demoAccounts[0]),
-        )
+        const cookie = yield* signIn(server.baseURL, demoAccounts[0])
         const identity = yield* registerIdentity(server.baseURL, cookie)
         const id = yield* sessionId(server.baseURL, cookie)
-        const expiry = Date.now() + 750
+        const currentTime = yield* DateTime.now
+        const currentMillis = DateTime.toEpochMillis(currentTime)
+        const expiry = currentMillis + 750
         yield* server.db
           .update(sessions)
-          .set({ expiresAt: new Date(expiry).toISOString() })
+          .set({ expiresAt: isoAt(expiry) })
           .where(eq(sessions.id, id))
 
         yield* withRpcConnection(server.baseURL, cookie, ({ client }) =>
@@ -773,18 +713,17 @@ describe("native WebSocket RPC authentication", () => {
     () =>
       withHttpServer((server) =>
         Effect.gen(function* () {
-          const cookie = yield* Effect.tryPromise(() =>
-            signIn(server.baseURL, demoAccounts[0]),
-          )
+          const cookie = yield* signIn(server.baseURL, demoAccounts[0])
           const identity = yield* registerIdentity(server.baseURL, cookie)
           const id = yield* sessionId(server.baseURL, cookie)
-          const now = Date.now()
+          const currentTime = yield* DateTime.now
+          const now = DateTime.toEpochMillis(currentTime)
           const oldExpiry = now + 750
           yield* server.db
             .update(sessions)
             .set({
-              updatedAt: new Date(now - 2 * 24 * 60 * 60 * 1000).toISOString(),
-              expiresAt: new Date(oldExpiry).toISOString(),
+              updatedAt: isoAt(now - 2 * 24 * 60 * 60 * 1000),
+              expiresAt: isoAt(oldExpiry),
             })
             .where(eq(sessions.id, id))
 
@@ -800,15 +739,17 @@ describe("native WebSocket RPC authentication", () => {
                 "5 seconds",
               )
 
-              const refreshed = yield* Effect.tryPromise(() =>
-                fetch(`${server.baseURL}${Auth.AUTH_PATH}/get-session`, {
+              const refreshed = yield* request(
+                `${server.baseURL}${Auth.AUTH_PATH}/get-session`,
+                {
                   headers: { cookie },
-                }),
+                },
               )
               expect(refreshed.status).toBe(200)
-              const session = (yield* Effect.tryPromise(() =>
-                refreshed.json(),
-              )) as { readonly session: { readonly expiresAt: string } }
+              const session =
+                yield* HttpClientResponse.schemaBodyJson(SessionResponse)(
+                  refreshed,
+                )
               expect(Date.parse(session.session.expiresAt)).toBeGreaterThan(
                 oldExpiry + 24 * 60 * 60 * 1000,
               )
@@ -819,19 +760,19 @@ describe("native WebSocket RPC authentication", () => {
               )
               expect(Option.isNone(prematureFailure)).toBe(true)
 
-              const logout = yield* Effect.tryPromise(() =>
-                fetch(`${server.baseURL}${Auth.AUTH_PATH}/sign-out`, {
+              const logout = yield* request(
+                `${server.baseURL}${Auth.AUTH_PATH}/sign-out`,
+                {
                   method: "POST",
                   headers: {
                     origin: "http://localhost:3000",
                     cookie,
                   },
-                }),
+                },
               )
               expect(logout.status).toBe(200)
-              expect(Option.isSome(yield* waitForStreamFailure(changes))).toBe(
-                true,
-              )
+              const streamFailure = yield* waitForStreamFailure(changes)
+              expect(Option.isSome(streamFailure)).toBe(true)
             }),
           )
         }),

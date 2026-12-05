@@ -14,7 +14,7 @@ import * as Definition from "./Definition.ts"
 import * as Mutation from "./Mutation.ts"
 import * as Query from "./Query.ts"
 import * as Replica from "./Replica.ts"
-import type { ReplicaPlatform } from "./ReplicaPlatform.ts"
+import type { ReplicaLeaseError, ReplicaPlatform } from "./ReplicaPlatform.ts"
 
 export class Owner extends Context.Service<
   Owner,
@@ -70,7 +70,11 @@ const controls = (
     | "connect"
     | "disconnect"
     | "setAccessAllowed"
+    | "pause"
+    | "resumeOnline"
     | "countPending"
+    | "journalEmpty"
+    | "lease"
   >,
 ) => ({
   storeId: native.storeId,
@@ -82,7 +86,12 @@ const controls = (
   connect: native.connect,
   disconnect: native.disconnect,
   setAccessAllowed: native.setAccessAllowed,
+  pause: native.pause,
+  resumeOnline: native.resumeOnline,
   countPending: native.countPending,
+  journalEmpty: native.journalEmpty,
+  reset: native.lease.reset,
+  assertCurrent: native.lease.assertCurrent,
 })
 
 const publicContext = <Services>(context: Context.Context<Services>) =>
@@ -126,14 +135,17 @@ type ClientSpace = {
     payload: Q["payloadSchema"]["Type"],
   ) => Effect.Effect<
     Q["successSchema"]["Type"],
-    Q["errorSchema"]["Type"] | UnknownOperation
+    Q["errorSchema"]["Type"] | UnknownOperation | ReplicaLeaseError
   >
   readonly mutate: <M extends Mutation.Any>(
     operation: M,
     payload: Mutation.Payload<M>,
   ) => Effect.Effect<
     Mutation.Success<M>,
-    Mutation.Rejection<M> | EventJournal.EventJournalError | UnknownOperation
+    | Mutation.Rejection<M>
+    | EventJournal.EventJournalError
+    | UnknownOperation
+    | ReplicaLeaseError
   >
 }
 
@@ -278,7 +290,7 @@ const makeClient = <
       payload: D["payloadSchema"]["Type"],
     ): Effect.Effect<
       D["successSchema"]["Type"],
-      D["errorSchema"]["Type"] | UnknownOperation
+      D["errorSchema"]["Type"] | UnknownOperation | ReplicaLeaseError
     > => {
       const execute = queries.get(operation)
       if (execute === undefined)
@@ -291,14 +303,17 @@ const makeClient = <
       const invoke = execute as (input: {
         readonly payload: D["payloadSchema"]["Type"]
       }) => Effect.Effect<D["successSchema"]["Type"], D["errorSchema"]["Type"]>
-      return invoke({ payload })
+      return native.lease.guard(invoke({ payload }))
     }
     const mutate = <D extends Mutation.Any>(
       operation: D,
       payload: Mutation.Payload<D>,
     ): Effect.Effect<
       Mutation.Success<D>,
-      Mutation.Rejection<D> | EventJournal.EventJournalError | UnknownOperation
+      | Mutation.Rejection<D>
+      | EventJournal.EventJournalError
+      | UnknownOperation
+      | ReplicaLeaseError
     > => {
       if (
         !definition.mutations.some(

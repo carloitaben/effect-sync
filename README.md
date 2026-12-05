@@ -29,15 +29,35 @@ Scalars live in `CharacterRow.v1` events. Text edits are binary Yjs updates insi
 
 Discard scheduling accepts an already-resolved `ReplicaAddress`: resolve the feature's logical journal name once using the account resolver, then pass the address to `BrowserPlatform.scheduleDiscard`. Replica startup consumes the discard flag; directory journal reads do not.
 
+### Access changes and local reset
+
+Journal operations are fenced by an immutable generation lease in [`ReplicaFence.ts`](src/replication/ReplicaFence.ts). The platform binds that physical generation's journal through `journal(lease)`; reads and writes re-check the lease under a shared Web Lock, and a reset advances the generation under an exclusive Web Lock so an old activation fails closed instead of reading or writing the replacement database. Advancing the generation selects a new physical database but leaves the old database and its history in storage: the reset is a logical discard, not secure erasure. Cross-tab reset messages are invalidation hints: another tab rebuilds only after its own lease proves stale.
+
+```text
+confirmed viewer or no-access evidence
+  ├─ advance the character journal generation (old leases fail closed)
+  ├─ select a replacement incarnation, then close the old activation
+  ├─ rebuild empty (read-only for a viewer, hidden for no access)
+  └─ refetch the accepted directory snapshot (retry later if unavailable)
+```
+
+A confirmed viewer or no-access result resets that character's whole local journal generation, for example after an editor is downgraded or removed. A viewer rebuild is read-only and shows a revocation notice when the tab had editor access; no access keeps the editor and debug surfaces hidden behind a non-dismissible dialog. Pending entries from the discarded generation cannot upload later, including after editor access is granted again: the rebuilt activation starts on the new generation, not the old pending journal.
+
+A viewer replacement resumes ordinary read-only sync once for each confirmed reset, even if that character was manually offline, so it can receive accepted state. The resume clears only that character's stored offline marker and does not run again for a failed reset retry or a later viewer snapshot. The user may pause it again, and repeated viewer snapshots do not undo that pause. A no-access reset does not clear the marker, so a later re-grant starts from the stored offline intent.
+
+Only fresh evidence can reset. A destructive loss requires a current session authority; the evidence can be that authority or a complete directory snapshot newer than the authority observation. Cached or expired session evidence, no snapshot, or re-emitting the same authority cannot reset. Session expiry is therefore not revocation. If the accepted snapshot refetch after a reset fails, the UI reports the failure and retries when access updates; it does not claim that an unavailable network copy is canonical.
+
+Access notices are native `<dialog>` elements opened with `show()`, not `showModal()`, so the directory and read-only editor remain usable behind them. Informational notices dismiss on Escape or Dismiss; the no-access notice does not.
+
 ### Server and authentication
 
 [`src/server/Server.ts`](src/server/Server.ts) serves native unencrypted EventLog RPC over `/eventlog` and also serves HTTP routes. `SqlEventLogServerUnencrypted` stores accepted events in `effect_*` tables. Character and outfit handlers write their SQL projections in the same transaction as the event insert; Drizzle shares Effect's `SqliteClient`. Preferences and bookmarks are journal-only on the server.
 
 A Better Auth session identifies the user. Each browser creates a key pair and registers it through `POST /identities`. Character owners and editors can write; viewers are read-only. Access lives in SQL, not events. Debug routes require a valid session, and `/dev/permissions` also requires the character's owner role.
 
-The server uses `better-auth-effect`'s native `EffectSqlAdapter`; the browser uses the Better Auth client SDK for sign-in, session checks, and sign-out. Only the seeded demo accounts can sign in; there is no signup, password recovery, or dev-login bypass. Owners can grant, change, or revoke access for existing users. Access changes are server-enforced and are not queued offline.
+The server uses `better-auth-effect`'s native `EffectSqlAdapter`; the browser uses the Better Auth client SDK for sign-in, session checks, and sign-out. Only the seeded demo accounts can sign in; there is no signup, password recovery, or dev-login bypass. Owners can grant, change, or revoke access for existing users. Access changes are server-enforced and are not queued offline; a confirmed viewer or no-access result resets the affected character's local journal generation as described above.
 
-Sessions last 30 days and are extended after a day by an auth request. Checks are request-driven, with no background or tab-focus polling. If the session expires, the cached account remains editable offline; reconnect and sign in again as the same account to resume sync. Explicit sign-out is online-only and gives pending edits up to two seconds to flush before it signs out on the server, even if flushing fails. It preserves journals and broadcasts sign-out to tabs in the same browser session.
+Sessions last 30 days and are extended after a day by an auth request. Checks are request-driven, with no background or tab-focus polling. If the session expires, the cached account remains editable offline; reconnect and sign in again as the same account to resume sync. Session expiry is not access revocation and does not reset the journal. Explicit sign-out is online-only and gives pending edits up to two seconds to flush before it signs out on the server, even if flushing fails. The sign-out flush stops the transport without recording manual offline intent, so the next sign-in does not start offline. It preserves journals and broadcasts sign-out to tabs in the same browser session.
 
 The **Saved references** list stores target IDs only. If a target is missing or access is revoked, the UI hides its metadata but still allows removal. Bookmark authorization checks ownership of the bookmark store, not access to the target.
 
@@ -77,7 +97,7 @@ flowchart TD
   Contracts["ApplicationReplicaContract<br/>feature definitions + descriptors"]
   Policy["ResourcePolicy<br/>store routing + validation"]
   Browser["BrowserReplica<br/>bound resource + handlers"]
-  Replica["Replica<br/>journal, replay + sync lifecycle"]
+  Replica["Replica<br/>journal(lease), replay + sync lifecycle"]
   Atom["ReplicaAtom<br/>query + mutation atoms"]
   Store["ServerStore<br/>native handlers + authorization"]
   Server["SyncServer<br/>RPC server layer"]
@@ -157,7 +177,10 @@ Define store metadata with `ReplicaDescriptor.make`; [`BookmarksDescriptor.ts`](
 
 ```ts
 const readBookmarks = ReadBookmarks.toLayer(
-  Effect.map(Projection, (projection) => () => SubscriptionRef.get(projection.ref)),
+  Effect.map(
+    Projection,
+    (projection) => () => SubscriptionRef.get(projection.ref),
+  ),
 )
 
 const writeBookmark = WriteBookmark.toLayer(
@@ -195,7 +218,7 @@ export const layer = <E, R>(
 
 ### 3. Wire read-only queries and concurrent commands
 
-In [`ReplicaRuntime.ts`](src/sync/ReplicaRuntime.ts), `browserOwner` and `rawKey` refer to the app's account owner family and its encoded account key. Each graph gets its store ID from the same account key:
+In [`ReplicaRuntime.ts`](src/sync/ReplicaRuntime.ts), `browserOwner` and `rawKey` refer to the app's account owner family and its encoded account key. The app builds the graph family with `makeReplicaAtoms({ platformFor, gateOnPendingAccess })`; its options are one object, not positional arguments. Each graph gets its store ID from the same account key:
 
 ```ts
 const bookmarksLayer = Atom.family((rawKey: string) =>
@@ -263,9 +286,10 @@ Use focused Vitest integration tests with native EventLog: writes/readback, jour
 
 ## Known limitations and production hardening
 
-- **Rejected writes:** a refused upload stays applied locally and pending; it may block later writes in that store. There is no rollback or rebase.
+- **Rejected writes:** a refused or invalid upload stays applied locally and pending; it may block later writes in that store. There is no selective rollback or rebase. Native transport retries uploads automatically where the failure is transient, but a retry does not turn a permanent rejection into accepted state. Confirmed access loss is separate: it discards the whole character journal generation rather than selected events.
+- **Access reset:** a confirmed viewer or no-access reset is a logical discard. It advances the generation and fences old activations, but the old IndexedDB generation may remain until browser eviction; it is not secure erase. The reset discards local state only; it cannot undo writes the server already accepted, and a later refetch does not become authoritative for past accepted events. The accepted snapshot refetch can fail after the local discard, in which case the UI reports the failure and retries, and does not claim a canonical remote copy while unavailable.
 - **Replay and retention:** boot and catch-up reread the full journal and applied-entry tracking grows with the instance lifetime. Native row compaction shapes remote delivery. Contiguous Yjs updates merge in the ordinary unencrypted SQL server subscriber backlog and in a temporary local cold-replay view, not in remote-history compaction. Cold replay marks original IDs only after the view replays successfully. Neither path prunes stored history, changes local pending entries, or reduces journal read I/O.
-- **Freshness:** connection and pending status are diagnostic, not a guarantee of pull freshness. Cross-tab hints trigger durable journal rereads rather than sharing live in-memory state; missed hints recover on a later hint or wake.
+- **Freshness:** connection and pending status are diagnostic, not a guarantee of pull freshness. A reset's resumed read-only sync is not a freshness guarantee. Cross-tab hints trigger durable journal rereads rather than sharing live in-memory state; missed hints recover on a later hint or wake.
 - **Compatibility:** versioned event tags do not imply upcasting, old-client support, or migration of existing local journals and pending writes.
 - **Native boundaries:** `effect/eventlog` is unstable. The pinned native decoder aliases erase types during heterogeneous lookup, so the checked descriptor keeps localized assertions. Authorization SQL/codec infrastructure failures become defects, not permission denials.
 
@@ -324,7 +348,7 @@ pnpm test:e2e                                           # Playwright vs dev app
 E2E_PROD=1 APP_PORT=3300 pnpm test:e2e offline-shell    # production offline reload
 ```
 
-After the review fixes, `pnpm test` passed 194 tests across 39 files and `pnpm typecheck` passed. Earlier refactor verification also passed lint, format check, `git diff --check`, and build; lint/build reported advisory warnings. Development E2E passed 34 and skipped 1 production-only case; isolated production offline-shell passed 1. Build and E2E have not been rerun since the review fixes. Earlier browser runs had unexplained fixture startup and login timeouts that were not reproduced or shown fixed. See [the refactor report](REPLICATION_REFACTOR_REPORT.md#8-tests-and-validation-evidence) for verification details and diagnostic artifacts.
+Final verification on the isolated clean branch `feat/character-access-reset` (2026-12-05, based on `faf7cd4`): `NODE_OPTIONS=--expose-gc pnpm test` passed 243 tests across 43 files; `pnpm typecheck` passed; `pnpm lint` passed with 0 warnings and 0 errors (also under `--deny-warnings`); `pnpm format:check` passed over 158 files and `git diff --check` passed. The full development Playwright suite passed 37 tests and skipped 1 production-only case. The production offline-shell run passed 1; its webServer command (`pnpm build && PORT=3858 pnpm start`) built the app with only the existing advisory chunk-size, module-level-directive, and `debugName` warnings. Playwright used isolated SQLite fixture servers and temporary ports per test; no shared production data. No login or fixture startup timeout occurred. See [the refactor report](REPLICATION_REFACTOR_REPORT.md#8-tests-and-validation-evidence) for verification details and boundaries.
 
 ## Layout
 
@@ -332,7 +356,7 @@ After the review fixes, `pnpm test` passed 194 tests across 39 files and `pnpm t
 src/character/   character/outfit definitions, handlers, resource policy
 src/bookmarks/   private bookmark definition, handlers, replica, UI
 src/preferences/ preference definition, handlers, resource descriptor
-src/replication/ operation definitions, browser/server Layers, replay and status
+src/replication/ operation definitions, browser/server Layers, replay, status, journal generation fence
 src/sync/        account activation, browser platform, character adapter, Yjs bridge
 src/directory/   directory snapshot, read-only journal projection, access binding
 src/server/      application composition, authorization, HTTP, SQLite

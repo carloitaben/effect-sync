@@ -2,6 +2,7 @@ import { createServer as createTcpServer } from "node:net"
 import { describe, expect, it } from "@effect/vitest"
 import * as Cause from "effect/Cause"
 import * as Context from "effect/Context"
+import * as Data from "effect/Data"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
@@ -13,6 +14,10 @@ import * as Client from "../src/auth/Client.ts"
 import { demoAccounts } from "../src/auth/demoAccounts.ts"
 import * as Server from "../src/server/Server.ts"
 import { prepareDatabase, tempDbFile, testAuthConfig } from "./harness.ts"
+
+class TestTransportError extends Data.TaggedError("TestTransportError")<{
+  readonly cause: unknown
+}> {}
 
 const availablePort = Effect.tryPromise({
   try: () =>
@@ -31,7 +36,7 @@ const availablePort = Effect.tryPromise({
         )
       })
     }),
-  catch: (cause) => cause,
+  catch: (cause) => new TestTransportError({ cause }),
 })
 
 const withHttpServer = <A, E>(
@@ -104,7 +109,9 @@ describe("Better Auth SDK client", () => {
           const context = yield* Layer.build(Client.layer)
           const client = Context.get(context, Client.Client)
           expect(credentials).toHaveLength(0)
-          const assertAborted = (effect: Effect.Effect<unknown, unknown>) =>
+          const assertAborted = <A>(
+            effect: Effect.Effect<A, Client.HttpFailure | Client.DecodeFailure>,
+          ) =>
             Effect.gen(function* () {
               let resolveStarted!: (signal: AbortSignal | null) => void
               const started = new Promise<AbortSignal | null>(
@@ -116,7 +123,7 @@ describe("Better Auth SDK client", () => {
               const fiber = yield* effect.pipe(Effect.forkChild)
               const signal = yield* Effect.tryPromise({
                 try: () => started,
-                catch: (cause) => cause,
+                catch: (cause) => new TestTransportError({ cause }),
               })
               expect(signal).toBeInstanceOf(AbortSignal)
               yield* Fiber.interrupt(fiber)
@@ -177,7 +184,8 @@ describe("Better Auth SDK client", () => {
           yield* assertAborted(client.signOut(baseURL))
 
           yield* client.signOut(baseURL)
-          expect(yield* client.session(baseURL)).toBeNull()
+          const signedOutSession = yield* client.session(baseURL)
+          expect(signedOutSession).toBeNull()
         }),
       ),
   )

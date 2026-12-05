@@ -1,5 +1,7 @@
 import { BrowserSocket } from "@effect/platform-browser"
 import * as BrowserKeyValueStore from "@effect/platform-browser/BrowserKeyValueStore"
+import * as Context from "effect/Context"
+import * as Data from "effect/Data"
 import * as Effect from "effect/Effect"
 import { Base64 } from "effect/encoding"
 import {
@@ -20,13 +22,30 @@ import * as Stream from "effect/Stream"
 import * as AuthClient from "../auth/Client.ts"
 import * as SessionRpc from "../auth/SessionRpc.ts"
 import {
+  openReplicaGeneration,
+  ReplicaGenerationInvalid,
+  type ReplicaGenerationLease,
+  type ReplicaGenerationStore,
+  type LockManager,
+  resetReplicaGeneration,
+  withReplicaLease,
+} from "../replication/ReplicaFence.ts"
+import {
   IdentityLockUnavailable,
   replicaAddressForDatabase,
   type ReplicaAddress,
 } from "../replication/ReplicaPlatform.ts"
-import type { AccountReplicaPlatform } from "../replication/ReplicaPlatform.ts"
+import type {
+  AccountReplicaPlatform,
+  ReplicaLease,
+} from "../replication/ReplicaPlatform.ts"
 import { makeJournalHintPoster } from "./JournalHints.ts"
 import { ServerApiFailure, request } from "./serverApi.ts"
+
+class HeldReplicaGenerations extends Context.Reference<ReadonlySet<string>>(
+  "BrowserPlatform/HeldReplicaGenerations",
+  { defaultValue: () => new Set() },
+) {}
 
 const toRpcClientError = (cause: unknown) =>
   cause instanceof RpcClientError
@@ -257,7 +276,7 @@ const withIdentityLock = <A, E>(
         Effect.fail(
           new IdentityLockUnavailable({
             account,
-            cause: new Error("Web Locks API is unavailable"),
+            cause: "Web Locks API is unavailable",
           }),
         ),
       )
@@ -313,6 +332,62 @@ const recoveryHints: Stream.Stream<void> =
         { concurrency: 3, bufferSize: 1 },
       ).pipe(Stream.map(() => undefined))
 
+const generations = {
+  read: async (name: string) =>
+    window.localStorage.getItem(`replica-generation:${name}`) ?? undefined,
+  write: async (name: string, value: string) => {
+    window.localStorage.setItem(`replica-generation:${name}`, value)
+  },
+}
+
+const replicaLockManager = () =>
+  typeof navigator === "undefined" ? undefined : navigator.locks
+
+export const makeReplicaLeaseGuard = (
+  locks: LockManager | undefined,
+  store: ReplicaGenerationStore,
+  logicalName: string,
+  lease: ReplicaGenerationLease,
+) => {
+  const guard = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    Effect.flatMap(HeldReplicaGenerations, (held) =>
+      held.has(logicalName)
+        ? effect
+        : withReplicaLease(
+            locks,
+            store,
+            logicalName,
+            lease,
+            Effect.provideService(
+              effect,
+              HeldReplicaGenerations,
+              new Set([...held, logicalName]),
+            ),
+          ),
+    )
+  return guard
+}
+
+const acquireReplicaLease = (
+  logicalName: string,
+): Effect.Effect<
+  ReplicaLease,
+  IdentityLockUnavailable | ReplicaGenerationInvalid
+> =>
+  Effect.gen(function* () {
+    const locks = replicaLockManager()
+    const lease = yield* openReplicaGeneration(locks, generations, logicalName)
+    const guard = makeReplicaLeaseGuard(locks, generations, logicalName, lease)
+    return {
+      logicalDatabase: logicalName,
+      generation: lease.generation,
+      database: lease.database,
+      guard,
+      assertCurrent: guard(Effect.void),
+      reset: resetReplicaGeneration(locks, generations, logicalName),
+    }
+  })
+
 /** DEV ONLY crude recovery: drop this replica's journal on next boot and re-sync from the server. */
 export const scheduleDiscard = (address: ReplicaAddress) =>
   KeyValueStore.KeyValueStore.pipe(
@@ -323,60 +398,127 @@ export const scheduleDiscard = (address: ReplicaAddress) =>
 export const discardIfScheduled = (
   database: string,
   storage: KeyValueStore.KeyValueStore,
+  logicalDatabase = database,
 ) =>
   Effect.gen(function* () {
-    const address = replicaAddressForDatabase(database)
+    const address = replicaAddressForDatabase(logicalDatabase)
     if ((yield* storage.get(address.discardKey)) === undefined) return
-    yield* Effect.callback<void, Error>((resume) => {
+    yield* Effect.callback<void, ReplicaJournalDiscardFailed>((resume) => {
       const request = indexedDB.deleteDatabase(database)
       request.onsuccess = () => resume(Effect.void)
       request.onerror = () =>
-        resume(Effect.fail(new Error(`could not delete ${database}`)))
+        resume(
+          Effect.fail(
+            new ReplicaJournalDiscardFailed({
+              database,
+              reason: "delete-failed",
+              cause: request.error,
+            }),
+          ),
+        )
       request.onblocked = () =>
-        resume(Effect.fail(new Error(`${database} is open elsewhere`)))
+        resume(
+          Effect.fail(
+            new ReplicaJournalDiscardFailed({
+              database,
+              reason: "blocked",
+            }),
+          ),
+        )
     })
     yield* storage.remove(address.discardKey)
     yield* storage.remove(address.remoteIdKey)
   })
 
-const decorateJournal = (
-  database: string,
-): Layer.Layer<EventJournal.EventJournal, unknown> =>
+export class ReplicaJournalDiscardFailed extends Data.TaggedError(
+  "ReplicaJournalDiscardFailed",
+)<{
+  readonly database: string
+  readonly reason: "delete-failed" | "blocked"
+  readonly cause?: unknown
+}> {}
+
+export const fenceJournal = (
+  journal: EventJournal.EventJournal["Service"],
+  lease: ReplicaLease,
+  post: Effect.Effect<void> = Effect.void,
+): EventJournal.EventJournal["Service"] => {
+  const fenced = <A, E, R>(method: string, effect: Effect.Effect<A, E, R>) =>
+    lease
+      .guard(effect)
+      .pipe(
+        Effect.mapError((cause) =>
+          cause instanceof IdentityLockUnavailable ||
+          cause instanceof ReplicaGenerationInvalid
+            ? new EventJournal.EventJournalError({ method, cause })
+            : cause,
+        ),
+      )
+  return EventJournal.EventJournal.of({
+    ...journal,
+    entries: fenced("entries", journal.entries),
+    entriesById: (ids) => fenced("entriesById", journal.entriesById(ids)),
+    write: (options) =>
+      fenced("write", journal.write(options)).pipe(Effect.tap(() => post)),
+    writeMany: (options) =>
+      fenced("writeMany", journal.writeMany(options)).pipe(
+        Effect.tap(() => post),
+      ),
+    writeFromRemote: (options) =>
+      fenced("writeFromRemote", journal.writeFromRemote(options)).pipe(
+        Effect.tap(() => post),
+      ),
+    withRemoteUncommited: (remoteId, callback) =>
+      fenced(
+        "withRemoteUncommited",
+        journal.withRemoteUncommited(remoteId, callback),
+      ),
+    writeRemoteAcks: (options) =>
+      fenced("writeRemoteAcks", journal.writeRemoteAcks(options)),
+    nextRemoteSequence: (remoteId) =>
+      fenced("nextRemoteSequence", journal.nextRemoteSequence(remoteId)),
+    destroy: fenced("destroy", journal.destroy),
+    withLock: journal.withLock,
+  })
+}
+
+const decorateJournal = (database: string, lease: ReplicaLease) =>
   Layer.effect(
     EventJournal.EventJournal,
     Effect.gen(function* () {
       const post = yield* makeJournalHintPoster(database)
       const journal = yield* EventJournal.EventJournal
-      return EventJournal.EventJournal.of({
-        ...journal,
-        // Hint only after the durable write commits. Local writes and imported
-        // remote entries both need other tabs of this profile to reread the
-        // shared journal: their in-memory projections do not see this write.
-        writeMany: (options) =>
-          journal.writeMany(options).pipe(Effect.tap(() => post)),
-        writeFromRemote: (options) =>
-          journal.writeFromRemote(options).pipe(Effect.tap(() => post)),
-      })
+      return fenceJournal(journal, lease, post)
     }),
   ).pipe(Layer.provide(EventJournal.layerIndexedDb({ database })))
 
 /** Read-only directory access uses the same native stores without scheduled discard side effects. */
 export const localProjection = {
   persistent: BrowserKeyValueStore.layerLocalStorage,
-  journal: (database: string) => EventJournal.layerIndexedDb({ database }),
+  journal: (database: string) =>
+    Layer.unwrap(
+      Effect.map(acquireReplicaLease(database), (lease) =>
+        decorateJournal(lease.database, lease),
+      ),
+    ),
 }
 
 export const make = (serverUrl: string): AccountReplicaPlatform => ({
   resolveAddress: replicaAddressForDatabase,
+  acquireReplicaLease,
   recoveryHints,
   withIdentityLock,
   directoryJournal: localProjection.journal,
-  journal: (database) =>
+  journal: (lease) =>
     Layer.unwrap(
       Effect.gen(function* () {
         const storage = yield* KeyValueStore.KeyValueStore
-        yield* discardIfScheduled(database, storage)
-        return decorateJournal(database)
+        yield* discardIfScheduled(
+          lease.database,
+          storage,
+          lease.logicalDatabase,
+        )
+        return decorateJournal(lease.database, lease)
       }),
     ).pipe(Layer.provide(BrowserKeyValueStore.layerLocalStorage)),
   protocol: (hooks) =>

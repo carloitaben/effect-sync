@@ -13,6 +13,7 @@ import { TestClock } from "effect/testing"
 import { replicaAddressForDatabase } from "../src/replication/ReplicaPlatform.ts"
 import * as CharacterReplica from "../src/sync/CharacterReplica.ts"
 import { openReplica } from "./harness.ts"
+import { testReplicaLease } from "./replicaLease.ts"
 
 it.effect("discards a pending count read before a local edit", () =>
   Effect.gen(function* () {
@@ -70,6 +71,8 @@ it.effect("discards a pending count read before a local edit", () =>
     }
     const platform: CharacterReplica.ReplicaPlatform = {
       resolveAddress: replicaAddressForDatabase,
+      acquireReplicaLease: (database) =>
+        Effect.succeed(testReplicaLease(database)),
       journal: () => Layer.succeed(EventJournal.EventJournal, journal),
       persistent: Layer.succeed(KeyValueStore.KeyValueStore, persistent),
       session: Layer.succeed(KeyValueStore.KeyValueStore, session),

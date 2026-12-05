@@ -113,6 +113,61 @@ const state = Atom.make<State>({
 })
 const runtime = Atom.runtime(Client.layer)
 
+/**
+ * Two independent orders at the auth lifecycle boundary.
+ *
+ * `intentEpoch` orders explicit authority changes - sign-in, sign-out, remote
+ * logout and role mutations - by the moment they were initiated.
+ * `observationRevision` orders passive session checks.
+ *
+ * A passive check may only write while no explicit intent is in flight and
+ * both captured orders still match. An explicit change may only write while no
+ * later explicit intent has superseded it; its completion then claims a fresh
+ * epoch so a passive check that overlapped it cannot later restore a
+ * pre-change access view or a pre-logout session.
+ */
+let intentEpoch = 0
+let observationRevision = 0
+let inFlightIntent: number | undefined
+
+const beginIntent = () => {
+  const intent = ++intentEpoch
+  inFlightIntent = intent
+  return intent
+}
+
+const finishIntent = (intent: number) => {
+  if (intent !== intentEpoch) return false
+  intentEpoch++
+  inFlightIntent = undefined
+  return true
+}
+
+const releaseIntent = (intent: number) => {
+  if (inFlightIntent === intent) inFlightIntent = undefined
+}
+
+type Observation = {
+  readonly intent: number
+  readonly revision: number
+}
+
+const beginObservation = (): Observation => ({
+  intent: intentEpoch,
+  revision: ++observationRevision,
+})
+
+const observationCurrent = (observation: Observation) =>
+  inFlightIntent === undefined &&
+  observation.intent === intentEpoch &&
+  observation.revision === observationRevision
+
+/** Runs an explicit change with an intent that is released on every exit. */
+const withIntent = <A, E, R>(use: (intent: number) => Effect.Effect<A, E, R>) =>
+  Effect.acquireUseRelease(Effect.sync(beginIntent), use, (intent) =>
+    Effect.sync(() => releaseIntent(intent)),
+  )
+
 export const authState = state
 
 const loadSession = (serverUrl: string) =>
@@ -131,6 +186,7 @@ const loadSession = (serverUrl: string) =>
 const checkSession = runtime.fn(
   (serverUrl: string, get) =>
     Effect.gen(function* () {
+      const observation = beginObservation()
       const hint = readHint(serverUrl)
       const current = get(state)
       const currentAccount =
@@ -139,12 +195,16 @@ const checkSession = runtime.fn(
         current._tag === "Expired"
           ? current.account
           : undefined
-      if (currentAccount?.serverUrl !== serverUrl) {
+      if (
+        observationCurrent(observation) &&
+        currentAccount?.serverUrl !== serverUrl
+      ) {
         get.set(state, { _tag: "Checking", serverUrl, hint })
       }
       yield* loadSession(serverUrl).pipe(
         Effect.matchEffect({
           onFailure: (error) => {
+            if (!observationCurrent(observation)) return Effect.void
             const message = describe(error)
             if (hint === undefined) {
               get.set(state, { _tag: "Unavailable", serverUrl, error: message })
@@ -177,6 +237,7 @@ const checkSession = runtime.fn(
             return Effect.void
           },
           onSuccess: (result) => {
+            if (!observationCurrent(observation)) return Effect.void
             if (result === null) {
               if (hint === undefined) {
                 get.set(state, {
@@ -223,57 +284,71 @@ const signIn = runtime.fn(
     },
     get,
   ) =>
-    Effect.gen(function* () {
-      const client = yield* Client.Client
-      const session = yield* client.signIn(
-        input.serverUrl,
-        input.email,
-        input.password,
-      )
-      const current = get(state)
-      const requiredAccount =
-        current._tag === "Expired" || current._tag === "Offline"
-          ? current.account
-          : undefined
-      if (
-        requiredAccount !== undefined &&
-        requiredAccount.user.id !== session.user.id
-      ) {
-        yield* client.signOut(input.serverUrl).pipe(Effect.ignore)
-        return yield* new WrongAccount({
-          message: `Sign in as ${requiredAccount.user.email} to sync this journal.`,
+    withIntent((intent) =>
+      Effect.gen(function* () {
+        const prior = get(state)
+        const client = yield* Client.Client
+        const session = yield* client.signIn(
+          input.serverUrl,
+          input.email,
+          input.password,
+        )
+        const current = get(state)
+        const requiredAccount =
+          current._tag === "Expired" || current._tag === "Offline"
+            ? current.account
+            : undefined
+        if (
+          requiredAccount !== undefined &&
+          requiredAccount.user.id !== session.user.id
+        ) {
+          yield* client.signOut(input.serverUrl).pipe(Effect.ignore)
+          // The revoke is this attempt's authority. Restore the view the
+          // account is still bound to so a passive check during the revoke
+          // cannot leave the wrong account signed in.
+          if (finishIntent(intent)) get.set(state, prior)
+          return yield* new WrongAccount({
+            message: `Sign in as ${requiredAccount.user.email} to sync this journal.`,
+          })
+        }
+        const me = yield* client.me(input.serverUrl)
+        const account = { serverUrl: input.serverUrl, user: session.user }
+        if (!finishIntent(intent)) return account
+        writeHint(account)
+        writeAccessHint(account, me.access)
+        get.set(state, {
+          _tag: "SignedIn",
+          account,
+          access: me.access,
+          sessionId: session.sessionId,
         })
-      }
-      const me = yield* client.me(input.serverUrl)
-      const account = { serverUrl: input.serverUrl, user: session.user }
-      writeHint(account)
-      writeAccessHint(account, me.access)
-      get.set(state, {
-        _tag: "SignedIn",
-        account,
-        access: me.access,
-        sessionId: session.sessionId,
-      })
-      signal({ _tag: "session-changed", serverUrl: input.serverUrl })
-      return account
-    }),
+        signal({ _tag: "session-changed", serverUrl: input.serverUrl })
+        return account
+      }),
+    ),
 )
 
 const signOut = runtime.fn((serverUrl: string, get) =>
-  Effect.gen(function* () {
-    const client = yield* Client.Client
-    yield* client.signOut(serverUrl)
-    clearHint(serverUrl)
-    get.set(state, { _tag: "SignedOut", serverUrl, error: undefined })
-    signal({ _tag: "signed-out", serverUrl })
-  }),
+  withIntent((intent) =>
+    Effect.gen(function* () {
+      const client = yield* Client.Client
+      yield* client.signOut(serverUrl)
+      if (!finishIntent(intent)) return
+      clearHint(serverUrl)
+      get.set(state, { _tag: "SignedOut", serverUrl, error: undefined })
+      signal({ _tag: "signed-out", serverUrl })
+    }),
+  ),
 )
 
 const remoteLogout = runtime.fn((serverUrl: string, get) =>
-  Effect.sync(() => {
-    clearHint(serverUrl)
-    get.set(state, { _tag: "SignedOut", serverUrl, error: undefined })
-  }),
+  withIntent((intent) =>
+    Effect.sync(() => {
+      if (!finishIntent(intent)) return
+      clearHint(serverUrl)
+      get.set(state, { _tag: "SignedOut", serverUrl, error: undefined })
+    }),
+  ),
 )
 
 const markUnavailable = runtime.fn((serverUrl: string, get) =>
@@ -304,21 +379,24 @@ const changeRole = runtime.fn(
     },
     get,
   ) =>
-    Effect.gen(function* () {
-      const client = yield* Client.Client
-      yield* client.setRole(
-        input.serverUrl,
-        input.characterId,
-        input.userId,
-        input.role,
-      )
-      const me = yield* client.me(input.serverUrl)
-      const current = get(state)
-      if (current._tag === "SignedIn") {
-        writeAccessHint(current.account, me.access)
-        get.set(state, { ...current, access: me.access })
-      }
-    }),
+    withIntent((intent) =>
+      Effect.gen(function* () {
+        const client = yield* Client.Client
+        yield* client.setRole(
+          input.serverUrl,
+          input.characterId,
+          input.userId,
+          input.role,
+        )
+        const me = yield* client.me(input.serverUrl)
+        if (!finishIntent(intent)) return
+        const current = get(state)
+        if (current._tag === "SignedIn") {
+          writeAccessHint(current.account, me.access)
+          get.set(state, { ...current, access: me.access })
+        }
+      }),
+    ),
 )
 
 const removeAccess = runtime.fn(
@@ -330,20 +408,23 @@ const removeAccess = runtime.fn(
     },
     get,
   ) =>
-    Effect.gen(function* () {
-      const client = yield* Client.Client
-      yield* client.removeAccess(
-        input.serverUrl,
-        input.characterId,
-        input.userId,
-      )
-      const me = yield* client.me(input.serverUrl)
-      const current = get(state)
-      if (current._tag === "SignedIn") {
-        writeAccessHint(current.account, me.access)
-        get.set(state, { ...current, access: me.access })
-      }
-    }),
+    withIntent((intent) =>
+      Effect.gen(function* () {
+        const client = yield* Client.Client
+        yield* client.removeAccess(
+          input.serverUrl,
+          input.characterId,
+          input.userId,
+        )
+        const me = yield* client.me(input.serverUrl)
+        if (!finishIntent(intent)) return
+        const current = get(state)
+        if (current._tag === "SignedIn") {
+          writeAccessHint(current.account, me.access)
+          get.set(state, { ...current, access: me.access })
+        }
+      }),
+    ),
 )
 
 export const atoms = {

@@ -20,6 +20,7 @@ import * as Option from "effect/Option"
 import * as KeyValueStore from "effect/persistence/KeyValueStore"
 import { RpcTest } from "effect/rpc"
 import * as Schedule from "effect/Schedule"
+import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import * as Stream from "effect/Stream"
@@ -45,9 +46,17 @@ import { identities } from "../src/server/db/schema.ts"
 import { runSeed } from "../src/server/seed.ts"
 import { EventLogStorage } from "../src/server/Server.ts"
 import * as CharacterReplica from "../src/sync/CharacterReplica.ts"
+import { testReplicaLease } from "./replicaLease.ts"
 
 export const tempDbFile = () =>
   join(mkdtempSync(join(tmpdir(), "sync-spike-")), "server.db")
+
+const testIdentityCreatedAt = new Date(0)
+
+class ReplicaSetupError extends Schema.TaggedError<
+  ReplicaSetupError,
+  { readonly brand: unique symbol }
+>()("ReplicaSetupError", { cause: Schema.Defect() }) {}
 
 export const testAuthConfig: Auth.AuthConfig = {
   secret: "test-only-not-a-production-secret-0123456789abcdef0123456789abcdef",
@@ -116,16 +125,16 @@ export const startServer = (filename: string) =>
         identity: EventLog.Identity["Service"],
       ) =>
         Effect.gen(function* () {
-          const signingPublicKey = Base64.encode(
-            yield* EventLogSessionAuth.deriveSigningPublicKey(identity),
-          )
+          const signingKey =
+            yield* EventLogSessionAuth.deriveSigningPublicKey(identity)
+          const signingPublicKey = Base64.encode(signingKey)
           yield* db
             .insert(identities)
             .values({
               publicKey: identity.publicKey,
               userId,
               signingPublicKey,
-              createdAt: new Date(),
+              createdAt: testIdentityCreatedAt,
             })
             .onConflictDoNothing()
         }),
@@ -160,11 +169,13 @@ export const makeDevice = (server: { current: TestServer }) =>
     const identityLocks = new Map<string, Semaphore.Semaphore>()
     const platform: CharacterReplica.ReplicaPlatform = {
       resolveAddress: replicaAddressForDatabase,
+      acquireReplicaLease: (database) =>
+        Effect.succeed(testReplicaLease(database)),
       recoveryHints: Stream.empty,
       withIdentityLock: (account, effect) => {
         let lock = identityLocks.get(account)
         if (lock === undefined) {
-          lock = Effect.runSync(Semaphore.make(1))
+          lock = Semaphore.makeUnsafe(1)
           identityLocks.set(account, lock)
         }
         return lock.withPermit(effect)
@@ -201,22 +212,26 @@ export const openReplica = (
       userId: config.userId,
       platform: {
         ...platform,
-        journal: (database) =>
+        journal: (lease) =>
           Layer.effect(
             EventJournal.EventJournal,
             Effect.tap(EventJournal.EventJournal, (native) =>
               Deferred.succeed(journal, native),
             ),
-          ).pipe(Layer.provide(platform.journal(database))),
+            // Pinned EventLog's layer exposes unknown; openReplica maps that failure with its cause intact.
+            // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context -- native journal E maps to ReplicaSetupError
+          ).pipe(Layer.provide(platform.journal(lease))),
       },
     })
+    // The pinned EventLog layer exposes unknown; preserve it in the tagged setup error.
+    // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context -- native layer E is unknown; mapped to ReplicaSetupError below
     const context = yield* Layer.buildWithScope(
       CharacterReplica.layer(
         CharacterReplica.owner(account, config.characterId),
         config.characterId,
       ),
       scope,
-    )
+    ).pipe(Effect.mapError((cause) => new ReplicaSetupError({ cause })))
     const space = yield* Context.get(context, BrowserReplica.Service).space(
       storeIdFor(config.characterId),
     )

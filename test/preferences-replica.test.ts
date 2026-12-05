@@ -16,11 +16,13 @@ import * as BrowserReplica from "../src/replication/BrowserReplica.ts"
 import * as Replica from "../src/replication/Replica.ts"
 import {
   replicaAddressForDatabase,
+  type ReplicaLease,
   type ReplicaPlatform,
 } from "../src/replication/ReplicaPlatform.ts"
 import * as CharacterReplica from "../src/sync/CharacterReplica.ts"
 import * as PreferencesReplica from "../src/sync/PreferencesReplica.ts"
 import { check, eventually } from "./harness.ts"
+import { testReplicaLease } from "./replicaLease.ts"
 
 const makePlatform = Effect.sync(() => {
   const journals = new Map<string, EventJournal.EventJournal["Service"]>()
@@ -41,15 +43,17 @@ const makePlatform = Effect.sync(() => {
   })
   const platform = {
     resolveAddress: replicaAddressForDatabase,
-    journal: (database: string) =>
+    acquireReplicaLease: (database: string) =>
+      Effect.succeed(testReplicaLease(database)),
+    journal: (lease: ReplicaLease) =>
       Layer.effect(
         EventJournal.EventJournal,
         Effect.acquireRelease(
           Effect.gen(function* () {
-            let journal = journals.get(database)
+            let journal = journals.get(lease.database)
             if (journal === undefined) {
               journal = yield* EventJournal.makeMemory
-              journals.set(database, journal)
+              journals.set(lease.database, journal)
             }
             activeJournals++
             return journal

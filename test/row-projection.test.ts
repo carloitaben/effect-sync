@@ -10,6 +10,9 @@ import { makeMapProjection } from "../src/replication/RowProjection.ts"
 const characterId = "fox"
 const outfitId = Schema.decodeSync(OutfitId)("formal")
 const encode = Schema.encodeSync(SchemaBinary.toCodec(OutfitRow.payload))
+const encodeKey = Schema.encodeSync(
+  Schema.fromJsonString(Schema.Tuple([Schema.String, OutfitId])),
+)
 
 const entry = (
   msecs: number,
@@ -18,7 +21,7 @@ const entry = (
   new EventJournal.Entry({
     id: EventJournal.makeEntryIdUnsafe({ msecs }),
     event: OutfitRow.tag,
-    primaryKey: JSON.stringify([characterId, outfitId]),
+    primaryKey: encodeKey([characterId, outfitId]),
     payload: encode(payload),
   })
 
@@ -28,7 +31,7 @@ describe("RowProjection", () => {
     () =>
       Effect.gen(function* () {
         const projection = yield* makeMapProjection<Outfit, string>((row) =>
-          JSON.stringify([row.characterId, row.id]),
+          encodeKey([row.characterId, row.id]),
         )
         const key = { characterId, id: outfitId }
         const storeId = EventLogMessage.StoreId.make("character:fox")
@@ -36,11 +39,11 @@ describe("RowProjection", () => {
           set: projection.set,
           patch: (rowKey, fields) =>
             projection.patch(
-              JSON.stringify([rowKey.characterId, rowKey.id]),
+              encodeKey([rowKey.characterId, rowKey.id]),
               fields,
             ),
           remove: (rowKey) =>
-            projection.remove(JSON.stringify([rowKey.characterId, rowKey.id])),
+            projection.remove(encodeKey([rowKey.characterId, rowKey.id])),
         })
         const run = (
           msecs: number,
@@ -57,30 +60,34 @@ describe("RowProjection", () => {
         yield* projection.set(staleRow)
         yield* run(1, OutfitRow.set({ ...key, name: "Formal" }).payload)
         const replaced = yield* projection.get(
-          JSON.stringify([characterId, outfitId]),
+          encodeKey([characterId, outfitId]),
         )
         expect(replaced).toEqual({ ...key, name: "Formal" })
         yield* run(2, OutfitRow.set({ ...key, name: "Travel" }).payload)
-        expect(
-          yield* projection.get(JSON.stringify([characterId, outfitId])),
-        ).toEqual({
+        const afterTravel = yield* projection.get(
+          encodeKey([characterId, outfitId]),
+        )
+        expect(afterTravel).toEqual({
           ...key,
           name: "Travel",
         })
 
         yield* run(3, OutfitRow.patch(key, { name: "Missing patch" }).payload)
-        expect(yield* projection.all).toHaveLength(1)
+        const afterMissingPatch = yield* projection.all
+        expect(afterMissingPatch).toHaveLength(1)
         yield* run(4, OutfitRow.patch(key, { name: "Evening" }).payload)
-        expect(
-          yield* projection.get(JSON.stringify([characterId, outfitId])),
-        ).toEqual({
+        const afterEvening = yield* projection.get(
+          encodeKey([characterId, outfitId]),
+        )
+        expect(afterEvening).toEqual({
           ...key,
           name: "Evening",
         })
 
         yield* run(5, OutfitRow.remove(key).payload)
         yield* run(6, OutfitRow.remove(key).payload)
-        expect(yield* projection.all).toEqual([])
+        const afterRemovals = yield* projection.all
+        expect(afterRemovals).toEqual([])
 
         const viewKeys = Object.keys(projection.view).sort()
         expect(viewKeys).toEqual(["all", "changes", "get"])
@@ -95,8 +102,10 @@ describe("RowProjection", () => {
       const first = yield* makeProjection()
       const second = yield* makeProjection()
       yield* first.set({ id: "one" })
-      expect(yield* first.all).toEqual([{ id: "one" }])
-      expect(yield* second.all).toEqual([])
+      const firstRows = yield* first.all
+      expect(firstRows).toEqual([{ id: "one" }])
+      const secondRows = yield* second.all
+      expect(secondRows).toEqual([])
     }),
   )
 })

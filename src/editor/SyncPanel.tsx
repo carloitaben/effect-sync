@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react"
+import * as BrowserKeyValueStore from "@effect/platform-browser/BrowserKeyValueStore"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import * as AsyncResult from "effect/reactivity/AsyncResult"
@@ -6,6 +7,7 @@ import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import { useCallback, useEffect, useState } from "react"
 import { CharacterDescriptor } from "../character/CharacterDescriptor.ts"
+import { clearCachedLocalProjection } from "../directory/Client.ts"
 import { resolveReplicaAddress } from "../replication/ReplicaPlatform.ts"
 import { scheduleDiscard } from "../sync/BrowserPlatform.ts"
 import type { SyncState } from "../sync/CharacterReplica.ts"
@@ -87,6 +89,8 @@ export function SyncStatus({
 }) {
   const syncResult = useAtomValue(replica.sync)
   const docStatsResult = useAtomValue(replica.docStats)
+  const now = useNow(1000)
+  const navigatorOnline = useNavigatorOnline()
   if (
     !AsyncResult.isSuccess(syncResult) ||
     !AsyncResult.isSuccess(docStatsResult)
@@ -109,8 +113,6 @@ export function SyncStatus({
   }
   const sync = syncResult.value
   const docStats = docStatsResult.value
-  const now = useNow(1000)
-  const navigatorOnline = useNavigatorOnline()
   const label = labelOf(sync, now)
   return (
     <section className="status" data-testid="sync-status" data-state={label}>
@@ -164,28 +166,6 @@ export function DebugPanel({
 }) {
   const debugResult = useAtomValue(replica.debug)
   const docStatsResult = useAtomValue(replica.docStats)
-  if (
-    !AsyncResult.isSuccess(debugResult) ||
-    !AsyncResult.isSuccess(docStatsResult)
-  ) {
-    return (
-      <p
-        role={
-          AsyncResult.isFailure(debugResult) ||
-          AsyncResult.isFailure(docStatsResult)
-            ? "alert"
-            : "status"
-        }
-      >
-        {AsyncResult.isFailure(debugResult) ||
-        AsyncResult.isFailure(docStatsResult)
-          ? "Debug state unavailable."
-          : "Loading debug state…"}
-      </p>
-    )
-  }
-  const debug = debugResult.value
-  const docStats = docStatsResult.value
   const [rejections, setRejections] = useState<
     ReadonlyArray<Rejection> | string
   >([])
@@ -219,7 +199,28 @@ export function DebugPanel({
   useEffect(() => {
     void refreshRejections()
   }, [refreshRejections])
-
+  if (
+    !AsyncResult.isSuccess(debugResult) ||
+    !AsyncResult.isSuccess(docStatsResult)
+  ) {
+    return (
+      <p
+        role={
+          AsyncResult.isFailure(debugResult) ||
+          AsyncResult.isFailure(docStatsResult)
+            ? "alert"
+            : "status"
+        }
+      >
+        {AsyncResult.isFailure(debugResult) ||
+        AsyncResult.isFailure(docStatsResult)
+          ? "Debug state unavailable."
+          : "Loading debug state…"}
+      </p>
+    )
+  }
+  const debug = debugResult.value
+  const docStats = docStatsResult.value
   return (
     <details className="debug" open>
       <summary>Debug</summary>
@@ -275,19 +276,24 @@ export function DebugPanel({
       <button
         data-testid="discard-replica"
         onClick={() => {
+          const address = resolveReplicaAddress(
+            CharacterDescriptor.resource.journalDatabase(
+              replica.config.characterId,
+            ),
+            { serverUrl, userId: replica.config.userId },
+          )
           void Effect.runPromise(
-            scheduleDiscard(
-              resolveReplicaAddress(
-                CharacterDescriptor.resource.journalDatabase(
-                  replica.config.characterId,
-                ),
-                { serverUrl, userId: replica.config.userId },
-              ),
+            clearCachedLocalProjection({
+              serverUrl,
+              userId: replica.config.userId,
+              characterId: replica.config.characterId,
+            }).pipe(
+              Effect.provide(BrowserKeyValueStore.layerLocalStorage),
+              Effect.andThen(scheduleDiscard(address)),
             ),
           ).then(
             () => location.reload(),
-            (error) =>
-              console.error("could not schedule replica discard", error),
+            (error) => console.error("could not discard local replica", error),
           )
         }}
       >

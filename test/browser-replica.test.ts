@@ -33,6 +33,7 @@ import {
   replicaAddressForDatabase,
   type ReplicaPlatform,
 } from "../src/replication/ReplicaPlatform.ts"
+import { testReplicaLease } from "./replicaLease.ts"
 
 class OwnerConfig extends Context.Service<OwnerConfig, string>()(
   "BrowserReplicaTest/OwnerConfig",
@@ -125,6 +126,8 @@ const space = bookmarkStoreIdFor(account)
 const localOwner = Effect.map(EventJournal.makeMemory, (journal) => {
   const platform: ReplicaPlatform = {
     resolveAddress: replicaAddressForDatabase,
+    acquireReplicaLease: (database) =>
+      Effect.succeed(testReplicaLease(database)),
     journal: () => Layer.succeed(EventJournal.EventJournal, journal),
     remote: () => Layer.effect(EventLogRemote.EventLogRemote, Effect.never),
     registerIdentity: () => Effect.void,
@@ -365,7 +368,8 @@ describe("browser replica composition", () => {
       registry.set(save, Atom.Interrupt)
       yield* Effect.yieldNow
       expect(AsyncResult.isWaiting(registry.get(save))).toBe(false)
-      expect(yield* nativeJournal.entries).toEqual([])
+      const entries = yield* nativeJournal.entries
+      expect(entries).toEqual([])
     }),
   )
 

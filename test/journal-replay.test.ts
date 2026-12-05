@@ -139,7 +139,7 @@ describe("journal replay coordination", () => {
                 conflicts: conflicts.map((conflict) => conflict.idString),
               })
             }),
-          projection.withPermit,
+          (effect) => projection.withPermit(effect),
         )
         expect(calls.map((call) => call.id)).toEqual([newer.idString])
         expect(calls[0]?.conflicts).toEqual([])
@@ -280,7 +280,7 @@ describe("journal replay coordination", () => {
               Effect.ensuring(decrementActive),
               Effect.andThen(applied.mark(entry)),
             ),
-          projection.withPermit,
+          (effect) => projection.withPermit(effect),
         )
         const remoteEntry = new EventJournal.Entry({
           id: EventJournal.makeEntryIdUnsafe({ msecs: 2 }),
@@ -311,10 +311,12 @@ describe("journal replay coordination", () => {
         const liveFiber = yield* Effect.forkScoped(live)
         yield* Deferred.await(liveAttempted)
         yield* Effect.yieldNow
-        expect(yield* SubscriptionRef.get(maximum)).toBe(1)
+        const maxWhileReplayBlocked = yield* SubscriptionRef.get(maximum)
+        expect(maxWhileReplayBlocked).toBe(1)
         yield* Deferred.succeed(releaseReplay, undefined)
         yield* Fiber.join(liveFiber)
-        expect(yield* SubscriptionRef.get(maximum)).toBe(1)
+        const maxAfterReplay = yield* SubscriptionRef.get(maximum)
+        expect(maxAfterReplay).toBe(1)
 
         // A remote entry is already durable when the later wake rereads it,
         // representing a later wake after the original invalidation was missed.

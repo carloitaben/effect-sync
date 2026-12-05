@@ -6,16 +6,28 @@ import * as Fiber from "effect/Fiber"
 import * as AsyncResult from "effect/reactivity/AsyncResult"
 import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
-import { Suspense, use, useEffect, useMemo, useRef, useState } from "react"
+import {
+  Suspense,
+  type ReactNode,
+  use,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react"
 import { browser } from "react-dom"
 import { AccessManager } from "../auth/AccessManager.tsx"
 import type { PermissionStatus } from "../auth/PermissionStatus.ts"
 import * as AuthState from "../auth/State.ts"
-import { BookmarkRow } from "../bookmarks/Bookmarks.ts"
+import { BookmarkRow, type Bookmark } from "../bookmarks/Bookmarks.ts"
 import { BookmarksPanel } from "../bookmarks/BookmarksPanel.tsx"
 import { useBookmarks } from "../bookmarks/useBookmarks.ts"
-import { DirectoryQuery } from "../directory/Directory.ts"
-import { DirectoryPanel } from "../directory/DirectoryPanel.tsx"
+import { DirectoryQuery, type DirectoryRow } from "../directory/Directory.ts"
+import {
+  DirectoryPanel,
+  type DirectoryViewStatus,
+} from "../directory/DirectoryPanel.tsx"
+import type { DirectoryRuntime, EditorAuthority } from "../directory/Runtime.ts"
 import { CharacterEditor } from "../editor/CharacterEditor.tsx"
 import { PreferencesSettings } from "../editor/PreferencesSettings.tsx"
 import {
@@ -195,6 +207,12 @@ function RouteContent() {
     role === undefined
       ? { _tag: "NoAccess", refreshError: undefined }
       : { _tag: "Member", role, refreshError: undefined }
+  const editorAuthority: EditorAuthority =
+    stateForServer._tag === "SignedIn"
+      ? { _tag: "Current", permission }
+      : stateForServer._tag === "Expired"
+        ? { _tag: "Expired", permission }
+        : { _tag: "Cached", permission }
 
   return (
     <RegistryProvider
@@ -236,7 +254,7 @@ function RouteContent() {
                   (key) => query[key] !== search[key as keyof typeof search],
                 )
                 const replace = changed.length === 1 && changed[0] === "search"
-                navigate({
+                void navigate({
                   search: { ...search, ...query },
                   replace,
                   resetScroll: false,
@@ -267,9 +285,7 @@ function RouteContent() {
               userId={account.user.id}
               characterId={characterId}
               serverUrl={serverUrl}
-              permission={permission}
-              authenticated={isAuthenticated}
-              sessionExpired={stateForServer._tag === "Expired"}
+              authority={editorAuthority}
               ownerAccess={
                 isAuthenticated &&
                 permission._tag === "Member" &&
@@ -306,7 +322,7 @@ function DirectoryView(props: DirectoryViewProps) {
 
 function LoadedDirectory(
   props: DirectoryViewProps & {
-    runtime: import("../directory/Runtime.ts").DirectoryRuntime
+    runtime: DirectoryRuntime
   },
 ) {
   const { service } = props.runtime
@@ -335,8 +351,8 @@ function LoadedDirectory(
 }
 
 type DirectoryBookmarksProps = DirectoryViewProps & {
-  rows: ReadonlyArray<import("../directory/Directory.ts").DirectoryRow>
-  status: import("../directory/DirectoryPanel.tsx").DirectoryViewStatus
+  rows: ReadonlyArray<DirectoryRow>
+  status: DirectoryViewStatus
   pendingIDs: ReadonlySet<string>
   refresh: () => void
 }
@@ -379,15 +395,10 @@ function LoadedDirectoryBookmarks(props: DirectoryBookmarksProps) {
 
 function LoadedDirectoryBookmarksReady(
   props: DirectoryBookmarksProps & {
-    bookmarks: ReadonlyMap<string, import("../bookmarks/Bookmarks.ts").Bookmark>
-    setBookmark: (
-      bookmark: import("../bookmarks/Bookmarks.ts").Bookmark,
-    ) => void
+    bookmarks: ReadonlyMap<string, Bookmark>
+    setBookmark: (bookmark: Bookmark) => void
     removeBookmark: (characterId: string) => void
-    writeResult: import("effect/reactivity/AsyncResult").AsyncResult<
-      void,
-      unknown
-    >
+    writeResult: AsyncResult.AsyncResult<void, unknown>
   },
 ) {
   const bookmarkedIDs = useMemo(
@@ -482,18 +493,13 @@ function Replica(props: {
   readonly userId: string
   readonly characterId: string
   readonly serverUrl: string
-  readonly permission: PermissionStatus
-  readonly authenticated: boolean
-  readonly sessionExpired: boolean
+  readonly authority: EditorAuthority
   readonly canSignOut: boolean
   readonly ownerAccess: boolean
   readonly signOut: (serverUrl: string) => Promise<void>
 }) {
-  const { userId, characterId, serverUrl, permission } = props
-  const result = useReplica(
-    { userId, characterId, serverUrl },
-    { permission, sessionExpired: props.sessionExpired },
-  )
+  const { userId, characterId, serverUrl, authority } = props
+  const result = useReplica({ userId, characterId, serverUrl }, authority)
   const nowOnline = useNavigatorOnline()
 
   const logout = () => {
@@ -510,7 +516,10 @@ function Replica(props: {
                 Stream.filter((sync) => sync.pending === 0),
               ),
             ).pipe(Effect.timeout("2 seconds"))
-          }).pipe(Effect.ignoreCause)
+          }).pipe(
+            Effect.ensuring(result.replica.pause.pipe(Effect.ignoreCause)),
+            Effect.ignoreCause,
+          )
     void Effect.runPromise(flush).then(
       () => void props.signOut(serverUrl),
       () => void props.signOut(serverUrl),
@@ -518,7 +527,7 @@ function Replica(props: {
   }
 
   const effectivePermission =
-    result._tag === "Ready" ? result.permission : permission
+    result._tag === "Ready" ? result.permission : authority.permission
   const blocked =
     effectivePermission._tag === "NoAccess" ||
     (effectivePermission._tag === "Member" &&
@@ -526,6 +535,24 @@ function Replica(props: {
 
   if (result._tag === "Failed")
     return <pre className="error">Replica failed: {result.error}</pre>
+
+  if (effectivePermission._tag === "NoAccess") {
+    // No access hides the editor and debug surfaces entirely; the native modal
+    // dialog is the only remaining focus target.
+    return (
+      <AccessDialog title="Character access unavailable" dismissible={false}>
+        <p>You no longer have permission to access this character.</p>
+        {props.canSignOut && (
+          <button disabled={!nowOnline} onClick={logout}>
+            Sign out
+          </button>
+        )}
+      </AccessDialog>
+    )
+  }
+
+  const resetting = result._tag === "Ready" && result.resetting
+  const downgraded = result._tag === "Ready" && result.downgraded
 
   return (
     <div className="layout">
@@ -545,27 +572,108 @@ function Replica(props: {
             ? effectivePermission.role
             : "no access"}
           {blocked ? " — read only" : ""}
-          {!props.authenticated ? " — session not verified" : ""}
+          {authority._tag !== "Current" ? " — session not verified" : ""}
         </p>
-        <CharacterEditor
-          replica={result.replica}
-          permission={effectivePermission}
-          account={{ serverUrl, userId }}
-        />
-        {props.ownerAccess &&
-          effectivePermission._tag === "Member" &&
-          effectivePermission.role === "owner" && (
-            <AccessManager
-              serverUrl={serverUrl}
-              characterId={characterId}
-              activeUserId={userId}
+        {downgraded && (
+          <AccessDialog title="Editor access revoked" dismissible>
+            <p>You no longer have permission to access this character.</p>
+            <p>
+              This browser's pending edits were discarded. You now have
+              read-only access.
+            </p>
+          </AccessDialog>
+        )}
+        {result._tag === "Ready" && result.resetFailed && (
+          <p role="alert" data-testid="access-reset-failed">
+            Could not finish resetting this browser's copy yet. It will retry
+            when access updates.
+          </p>
+        )}
+        {resetting ? (
+          // Never render the old generation's content while its replacement
+          // is being rebuilt.
+          <p role="status" data-testid="access-resetting">
+            Updating access…
+          </p>
+        ) : (
+          <>
+            <CharacterEditor
+              replica={result.replica}
+              permission={effectivePermission}
+              account={{ serverUrl, userId }}
             />
-          )}
+            {props.ownerAccess &&
+              effectivePermission._tag === "Member" &&
+              effectivePermission.role === "owner" && (
+                <AccessManager
+                  serverUrl={serverUrl}
+                  characterId={characterId}
+                  activeUserId={userId}
+                />
+              )}
+          </>
+        )}
       </div>
-      <DebugPanel replica={result.replica} serverUrl={serverUrl} />
+      {!resetting && (
+        <DebugPanel replica={result.replica} serverUrl={serverUrl} />
+      )}
       {!nowOnline && (
         <p role="status">Sign out is unavailable while offline.</p>
       )}
     </div>
+  )
+}
+
+/**
+ * Native dialog element, never a `role="dialog"` substitute.
+ *
+ * It is rendered with `show()` rather than `showModal()`: both notices appear
+ * while the directory and the accepted read-only editor must stay usable, and
+ * a focus-trapping modal would intercept those controls. The element is still
+ * a real dialog (not a role attribute), receives focus, and dismissible
+ * notices close on Escape or Dismiss.
+ */
+function AccessDialog(props: {
+  readonly title: string
+  readonly dismissible: boolean
+  readonly children: ReactNode
+}) {
+  const ref = useRef<HTMLDialogElement>(null)
+  const [closed, setClosed] = useState(false)
+  useEffect(() => {
+    const dialog = ref.current
+    if (dialog === null || dialog.open) return
+    // Non-modal so the read-only directory and editor stay usable behind the
+    // notice; focus still moves here and Escape dismisses informational ones.
+    dialog.show()
+    dialog.focus()
+  }, [])
+  if (closed) return null
+  return (
+    <dialog
+      ref={ref}
+      tabIndex={-1}
+      aria-labelledby="access-dialog-title"
+      onCancel={(event) => {
+        event.preventDefault()
+        if (props.dismissible) setClosed(true)
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && props.dismissible) {
+          event.preventDefault()
+          setClosed(true)
+        }
+      }}
+    >
+      <h2 id="access-dialog-title">{props.title}</h2>
+      {props.children}
+      {props.dismissible && (
+        <p>
+          <button type="button" onClick={() => setClosed(true)}>
+            Dismiss
+          </button>
+        </p>
+      )}
+    </dialog>
   )
 }
