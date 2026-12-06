@@ -20,6 +20,10 @@ import * as Stream from "effect/Stream"
 import * as AuthClient from "../auth/Client.ts"
 import * as SessionRpc from "../auth/SessionRpc.ts"
 import {
+  ProjectionError,
+  type ProjectionResetGate,
+} from "../replication/Projection.ts"
+import {
   IdentityLockUnavailable,
   replicaAddressForDatabase,
   type ReplicaAddress,
@@ -335,9 +339,36 @@ export const discardIfScheduled = (
       request.onblocked = () =>
         resume(Effect.fail(new Error(`${database} is open elsewhere`)))
     })
-    yield* storage.remove(address.discardKey)
+    // The marker's absence is the reset completion proof, so the remote
+    // checkpoint is removed first and the marker last. A crash between them
+    // retries the delete (a no-op) and then the checkpoint removal.
     yield* storage.remove(address.remoteIdKey)
+    yield* storage.remove(address.discardKey)
   })
+
+/**
+ * Read/write half of the existing scheduled-discard protocol for the
+ * fence-first reset. It writes the same localStorage key `discardIfScheduled`
+ * consumes; it never deletes the journal itself.
+ */
+export const discardGate = (
+  address: ReplicaAddress,
+  storage: KeyValueStore.KeyValueStore,
+): ProjectionResetGate => ({
+  request: storage
+    .set(address.discardKey, "1")
+    .pipe(
+      Effect.mapError(
+        (cause) => new ProjectionError({ operation: "reset", cause }),
+      ),
+    ),
+  scheduled: storage.get(address.discardKey).pipe(
+    Effect.mapBoth({
+      onSuccess: (value) => value !== undefined,
+      onFailure: (cause) => new ProjectionError({ operation: "reset", cause }),
+    }),
+  ),
+})
 
 const decorateJournal = (
   database: string,

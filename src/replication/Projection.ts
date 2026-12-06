@@ -21,6 +21,17 @@ import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import { makeJournalHintStream } from "../sync/JournalHints.ts"
 import { conflictsFor } from "./JournalReplay.ts"
+import {
+  PROJECTION_RESET_PHASES,
+  ProjectionResetPending,
+  ProjectionWriteGate,
+  type ProjectionResetPhase,
+} from "./ProjectionGate.ts"
+
+export {
+  ProjectionResetPending,
+  ProjectionWriteGate,
+} from "./ProjectionGate.ts"
 
 type TableName<Version extends IndexedDbVersion.AnyWithProps> =
   IndexedDbTable.TableName<IndexedDbVersion.Tables<Version>>
@@ -72,6 +83,33 @@ export const ProjectionMetaTable = IndexedDbTable.make({
   keyPath: "namespace",
 })
 
+/**
+ * Additive control row for the fence-first reset protocol. The fence txn is the
+ * first durable write: it clears this resource's derived rows and ledger and
+ * records `needs-request`, so every reader/materializer is fenced before any
+ * localStorage marker exists. `requested` is the CAS-advanced intent written
+ * after the marker request succeeds. `namespace`/`binding`/`token` are required
+ * in both phases; there are no optional phase fields.
+ */
+export const ProjectionResetTable = IndexedDbTable.make({
+  name: "projection-reset",
+  schema: Schema.Struct({
+    phase: Schema.Literals(PROJECTION_RESET_PHASES),
+    namespace: Schema.String,
+    binding: Schema.String,
+    token: Schema.String,
+    /** When the fence transaction first wrote this row. */
+    requestedAt: Schema.Finite,
+    /** When the current phase was written (fence or CAS advance). */
+    phaseAt: Schema.Finite,
+  }),
+  keyPath: "namespace",
+})
+
+export type ProjectionResetRow = Schema.Schema.Type<
+  typeof ProjectionResetTable.tableSchema
+>
+
 export type ProjectionOperation =
   | "open"
   | "journal"
@@ -82,6 +120,7 @@ export type ProjectionOperation =
   | "loop"
   | "cas"
   | "integrity"
+  | "reset"
 
 export class ProjectionError extends Data.TaggedError("ProjectionError")<{
   readonly operation: ProjectionOperation
@@ -103,9 +142,10 @@ export class ProjectionUnavailable extends Data.TaggedError(
  * same-row event does not explain a missing retained entry. `authorityUnknown`
  * means the ledger itself is unreadable, so authority cannot be established.
  * `identityUnreadable` means the meta row is unreadable, so the binding cannot
- * be verified. None of these states clears rows/ledger/meta; P03b owns the
- * reset/fencing protocol that may recover them. `bindingMismatch` means the
- * same physical database was reused for a different account/resource binding.
+ * be verified. None of these states is cleared implicitly: an authorized
+ * `reset` is the explicit recovery path, and arbitrary ledger/meta corruption
+ * still fails closed and is preserved. `bindingMismatch` means the same physical
+ * database was reused for a different account/resource binding.
  */
 export type ProjectionBlockedReason =
   | {
@@ -115,6 +155,18 @@ export type ProjectionBlockedReason =
   | { readonly _tag: "authorityUnknown" }
   | { readonly _tag: "identityUnreadable" }
   | { readonly _tag: "bindingMismatch" }
+  | {
+      /** A durable reset fence/phase exists; reads and local writes fail closed. */
+      readonly _tag: "resetPending"
+      /**
+       * `unfenced` is a marker with no durable phase row (the legacy raw
+       * schedule path). The read path reports it when only the marker is
+       * visible; a status driven by reconcile may carry the durable phase.
+       * Reads fail closed but the projection cannot prove it was fenced.
+       */
+      readonly phase: ProjectionResetPhase | "unfenced"
+    }
+  | { readonly _tag: "resetUnreadable" }
 
 export class ProjectionBlocked extends Data.TaggedError("ProjectionBlocked")<{
   readonly reason: ProjectionBlockedReason
@@ -122,13 +174,13 @@ export class ProjectionBlocked extends Data.TaggedError("ProjectionBlocked")<{
   override readonly message = `projection blocked: ${this.reason._tag}`
 }
 
-/** The derived-state reset hook stays closed until P03b owns reset fencing. */
-export class ProjectionResetClosed extends Data.TaggedError(
-  "ProjectionResetClosed",
+/** Reset needs the platform discard-marker transport, which only the persistent layer supplies. */
+export class ProjectionResetUnavailable extends Data.TaggedError(
+  "ProjectionResetUnavailable",
 )<{
-  readonly reason: "P03b"
+  readonly reason: "gate"
 }> {
-  override readonly message = "projection reset protocol is closed until P03b"
+  override readonly message = "projection reset gate is not configured"
 }
 
 export type ProjectionStatus =
@@ -210,6 +262,10 @@ export interface ProjectionDomain<
   Row,
   Prepared,
 > {
+  /**
+   * Must declare every control table this engine uses: `ProgressTable`,
+   * `ProjectionMetaTable`, and `ProjectionResetTable`, plus the domain tables.
+   */
   readonly schema: ProjectionSchema<Version>
   /** Bumped when derived rows/ledger need a rebuild. Persisted in meta. */
   readonly schemaVersion: number
@@ -251,10 +307,34 @@ export interface ProjectionOptions {
   readonly journal: (
     database: string,
   ) => Layer.Layer<EventJournal.EventJournal, unknown>
+  /**
+   * Existing scheduled-discard marker transport. The persistent experimental
+   * layer supplies it. Without it, `reset` fails closed and any durable reset
+   * row blocks completion: marker evidence is `unavailable`, never inferred as
+   * absent. Reset-free projections remain fully usable without a gate.
+   */
+  readonly resetGate?: ProjectionResetGate | undefined
+}
+
+/** Durable-intent outcome. The journal is never deleted by the projection. */
+export type ProjectionResetOutcome = {
+  readonly _tag: "pending"
+  readonly phase: ProjectionResetPhase
+}
+
+/**
+ * The marker half of the existing discard protocol. It is the same localStorage
+ * key `discardIfScheduled` consumes; this seam never deletes the journal.
+ */
+export interface ProjectionResetGate {
+  /** Idempotently publish the scheduled-discard marker. */
+  readonly request: Effect.Effect<void, ProjectionError>
+  /** Whether the marker is currently present. */
+  readonly scheduled: Effect.Effect<boolean, ProjectionError>
 }
 
 export interface ProjectionService<Row> {
-  /** Current materialized rows. Dies when unhealthy or blocked. */
+  /** Current materialized rows. Dies when unhealthy, blocked, or reset-pending. */
   readonly read: Effect.Effect<ReadonlyArray<Row>>
   /** Emits after a durable projection commit. */
   readonly changes: Stream.Stream<void>
@@ -268,10 +348,14 @@ export interface ProjectionService<Row> {
   /** Start the hint loop and projection connection if they are not open yet. */
   readonly started: Effect.Effect<void>
   /**
-   * Explicit derived rebuild/reset. Closed until P03b adds the resetPending
-   * protocol; the journal itself is never deleted by this seam.
+   * Fence-first reset: atomic rows+ledger clear and `needs-request`, then the
+   * marker and CAS advance to `requested`. Success is a durable pending intent,
+   * not a deleted journal. The journal itself is never deleted by this seam.
    */
-  readonly reset: Effect.Effect<void, ProjectionResetClosed>
+  readonly reset: Effect.Effect<
+    ProjectionResetOutcome,
+    ProjectionError | ProjectionBlocked | ProjectionResetUnavailable
+  >
 }
 
 interface Opened<Version extends IndexedDbVersion.AnyWithProps> {
@@ -312,6 +396,7 @@ interface Snapshot {
   readonly meta: Component<MetaRow | undefined>
   readonly ledger: Component<ReadonlyArray<LedgerRow>>
   readonly integrity: Component<ProjectionIntegrity>
+  readonly reset: Component<ProjectionResetRow | undefined>
 }
 
 type Plan =
@@ -353,6 +438,15 @@ const metaOf = <Version extends IndexedDbVersion.AnyWithProps>(
     ProjectionMetaTable.tableName as TableName<Version>,
   ) as unknown as IndexedDbQueryBuilder.IndexedDbQuery.From<
     typeof ProjectionMetaTable
+  >
+
+const resetOf = <Version extends IndexedDbVersion.AnyWithProps>(
+  qb: IndexedDbQueryBuilder.IndexedDbQueryBuilder<Version>,
+) =>
+  qb.from(
+    ProjectionResetTable.tableName as TableName<Version>,
+  ) as unknown as IndexedDbQueryBuilder.IndexedDbQuery.From<
+    typeof ProjectionResetTable
   >
 
 /**
@@ -474,7 +568,8 @@ const statusOr = (
  * identity. That prevents pairing a stale P with a newer J. Journal scanning,
  * resolution, and the projection transaction run under
  * `journal.withLock(storeId)`, which serializes EventLog writers for the bound
- * store; it is not a reset/discard fence and P03b owns cross-tab policy.
+ * store. That lock alone is not the discard fence; cross-tab reset policy uses
+ * the fence-first reset protocol and the existing scheduled-discard consumer.
  */
 export const makeProjection = <
   Version extends IndexedDbVersion.AnyWithProps,
@@ -499,10 +594,11 @@ export const makeProjection = <
       storeId: options.storeId,
     })
     // Every projection transaction reads/writes the same table set: identity,
-    // ledger, and the domain's own stores.
+    // ledger, reset control, and the domain's own stores.
     const tables: readonly [TableName<Version>, ...TableName<Version>[]] = [
       ProjectionMetaTable.tableName as TableName<Version>,
       ProgressTable.tableName as TableName<Version>,
+      ProjectionResetTable.tableName as TableName<Version>,
       ...domain.tables,
     ]
 
@@ -512,6 +608,7 @@ export const makeProjection = <
     let opened: Opened<Version> | undefined
     let appliedEntries = 0
     let journalScans = 0
+    let lastJournalEntries = 0
 
     const signal = () => {
       dirty = true
@@ -688,7 +785,13 @@ export const makeProjection = <
           progressOf(qb).select("byNamespace").equals(options.storeId),
         )
         const integrity = yield* readComponent(domain.integrity(qb))
-        return { meta, ledger, integrity }
+        const reset = yield* readComponent(
+          resetOf(qb)
+            .select()
+            .equals(options.storeId)
+            .pipe(Effect.map((rows) => rows[0])),
+        )
+        return { meta, ledger, integrity, reset }
       })
 
     const readSnapshot = (
@@ -726,6 +829,13 @@ export const makeProjection = <
           integrity.rowCount,
           integrity.rowDigest,
         ]),
+        // The pending tuple is part of the committed identity, so a stale
+        // materializer's P0 cannot commit across a fence or phase advance.
+        componentIdentity(snapshot.reset, (reset) =>
+          reset === undefined
+            ? null
+            : [reset.binding, reset.token, reset.phase],
+        ),
       ])
 
     const planFor = (
@@ -833,7 +943,9 @@ export const makeProjection = <
       snapshot: Snapshot,
       body: Effect.Effect<
         void,
-        ProjectionError | IndexedDbQueryBuilder.IndexedDbQueryError
+        | ProjectionError
+        | IndexedDbQueryBuilder.IndexedDbQueryError
+        | CasConflict
       >,
     ): Effect.Effect<void, ProjectionError | CasConflict> =>
       value.qb
@@ -856,6 +968,10 @@ export const makeProjection = <
         readonly targets: ReadonlyArray<EventJournal.Entry>
       },
       prepared: ReadonlyArray<Prepared>,
+      cleanup: Effect.Effect<
+        void,
+        IndexedDbQueryBuilder.IndexedDbQueryError
+      > = Effect.void,
     ): Effect.Effect<void, ProjectionError | CasConflict> =>
       writeTransaction(
         value,
@@ -910,6 +1026,7 @@ export const makeProjection = <
             updatedAt: appliedAt,
           }
           yield* metaOf(value.qb).upsert(meta)
+          yield* cleanup
         }),
       )
 
@@ -942,6 +1059,228 @@ export const makeProjection = <
       readonly blocked: boolean
     }
 
+    const resetGate = options.resetGate
+    // Explicit three-state marker evidence. `unavailable` must never be read as
+    // "absent": marker absence is the completion proof, so a projection without
+    // the discard transport blocks on any durable reset instead of completing.
+    type MarkerState = "present" | "absent" | "unavailable"
+    const markerState: Effect.Effect<MarkerState, ProjectionError> =
+      resetGate === undefined
+        ? Effect.succeed("unavailable")
+        : resetGate.scheduled.pipe(
+            Effect.map((present): MarkerState =>
+              present ? "present" : "absent",
+            ),
+          )
+    const requestMarker: Effect.Effect<void, ProjectionError> =
+      resetGate === undefined
+        ? Effect.fail(
+            new ProjectionError({ operation: "reset", cause: "gate" }),
+          )
+        : resetGate.request
+
+    const setBlocked = (
+      reason: ProjectionBlockedReason,
+      journalEntries: number,
+    ): Effect.Effect<void> =>
+      setStatus({ _tag: "blocked", reason, journalEntries, journalScans })
+
+    /** Blocked status for the durable phase or a marker with no phase row. */
+    const markBlockedReset = (
+      phase: ProjectionResetPhase | "unfenced",
+    ): Effect.Effect<void> =>
+      setBlocked({ _tag: "resetPending", phase }, lastJournalEntries)
+
+    const requestMarkerOnFailure = (phase: ProjectionResetPhase) =>
+      requestMarker.pipe(Effect.tapError(() => markBlockedReset(phase)))
+
+    /**
+     * Preflight for a reset: a corrupt reset row or meta row hides the phase or
+     * binding and is preserved, never silently overridden. An unreadable ledger
+     * is clearable by this authorized fence; a corrupt meta is not.
+     */
+    const preflightReset = (
+      snapshot: Snapshot,
+    ): Effect.Effect<void, ProjectionBlocked> =>
+      Effect.gen(function* () {
+        if (snapshot.reset._tag === "unreadable")
+          return yield* new ProjectionBlocked({
+            reason: { _tag: "resetUnreadable" },
+          })
+        if (snapshot.meta._tag === "unreadable")
+          return yield* new ProjectionBlocked({
+            reason: { _tag: "identityUnreadable" },
+          })
+        const reset = snapshot.reset.value
+        const meta = snapshot.meta.value
+        if (
+          (meta !== undefined && meta.binding !== binding) ||
+          (reset !== undefined && reset.binding !== binding)
+        )
+          return yield* new ProjectionBlocked({
+            reason: { _tag: "bindingMismatch" },
+          })
+      })
+
+    /**
+     * Fence-first: clear this resource's rows and ledger and write the durable
+     * `needs-request` phase in one projection transaction. The journal is not
+     * touched here, and no marker exists yet, so no crash window can delete the
+     * journal before the fence is durable.
+     */
+    const fenceReset = (
+      value: Opened<Version>,
+      snapshot: Snapshot,
+    ): Effect.Effect<void, ProjectionError | CasConflict> => {
+      const token = randomToken()
+      return Effect.gen(function* () {
+        const requestedAt = yield* Clock.currentTimeMillis
+        yield* writeTransaction(
+          value,
+          snapshot,
+          Effect.gen(function* () {
+            for (const table of domain.tables) {
+              yield* value.qb.from(table).clear
+            }
+            yield* progressOf(value.qb)
+              .delete("byNamespace")
+              .equals(options.storeId)
+            yield* resetOf(value.qb).upsert({
+              phase: "needs-request",
+              namespace: options.storeId,
+              binding,
+              token,
+              requestedAt,
+              phaseAt: requestedAt,
+            })
+          }),
+        )
+      })
+    }
+
+    /**
+     * CAS-advance `needs-request` to `requested` after the marker request
+     * succeeded. A stale tuple aborts and retries instead of advancing a
+     * different reset.
+     */
+    const advanceReset = (
+      value: Opened<Version>,
+    ): Effect.Effect<void, ProjectionError | CasConflict> =>
+      Effect.gen(function* () {
+        const snapshot = yield* readSnapshot(value.qb)
+        const reset =
+          snapshot.reset._tag === "ok" ? snapshot.reset.value : undefined
+        if (reset === undefined || reset.phase !== "needs-request") return
+        const requestedPhaseAt = yield* Clock.currentTimeMillis
+        yield* writeTransaction(
+          value,
+          snapshot,
+          Effect.gen(function* () {
+            const rows = yield* resetOf(value.qb)
+              .select()
+              .equals(options.storeId)
+            const current = rows[0]
+            if (
+              current === undefined ||
+              current.phase !== "needs-request" ||
+              current.token !== reset.token ||
+              current.binding !== binding
+            )
+              return yield* new CasConflict()
+            yield* resetOf(value.qb).upsert({
+              phase: "requested",
+              namespace: options.storeId,
+              binding,
+              token: reset.token,
+              requestedAt: reset.requestedAt,
+              phaseAt: requestedPhaseAt,
+            })
+          }),
+        )
+      })
+
+    /** Recovery always republishes and advances; marker absence proves nothing. */
+    const recoverNeedsRequest = (
+      value: Opened<Version>,
+    ): Effect.Effect<void, ProjectionError | CasConflict> =>
+      requestMarkerOnFailure("needs-request").pipe(
+        Effect.andThen(advanceReset(value)),
+      )
+
+    /**
+     * Completion proof: `requested` with the marker absent. A rebuild from the
+     * current journal that also deletes the phase row, all in one transaction,
+     * with a fresh non-reused generation.
+     */
+    const completeReset = (
+      value: Opened<Version>,
+      snapshot: Snapshot,
+      targets: ReadonlyArray<EventJournal.Entry>,
+      prepared: ReadonlyArray<Prepared>,
+    ): Effect.Effect<void, ProjectionError | CasConflict> =>
+      commit(
+        value,
+        snapshot,
+        { _tag: "rebuild", targets },
+        prepared,
+        resetOf(value.qb).delete().equals(options.storeId),
+      )
+
+    const resetOnce = (
+      value: Opened<Version>,
+    ): Effect.Effect<
+      ProjectionResetOutcome,
+      ProjectionError | ProjectionBlocked | CasConflict
+    > =>
+      Effect.gen(function* () {
+        const snapshot = yield* readSnapshot(value.qb)
+        yield* preflightReset(snapshot)
+        const reset =
+          snapshot.reset._tag === "ok" ? snapshot.reset.value : undefined
+        if (reset !== undefined && reset.phase === "requested") {
+          // Repeated reset reuses the phase/token; never re-request while the
+          // discard is already scheduled.
+          yield* markBlockedReset("requested")
+          return { _tag: "pending", phase: "requested" }
+        }
+        if (reset === undefined) {
+          yield* fenceReset(value, snapshot)
+        }
+        // `needs-request` recovery always republishes and advances. Marker
+        // absence never proves completion for this phase.
+        yield* recoverNeedsRequest(value)
+        yield* markBlockedReset("requested")
+        return { _tag: "pending", phase: "requested" }
+      })
+
+    const attemptReset = (
+      value: Opened<Version>,
+    ): Effect.Effect<
+      ProjectionResetOutcome,
+      ProjectionError | ProjectionBlocked
+    > =>
+      Effect.gen(function* () {
+        const maxAttempts = 4
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+          const result = yield* Effect.exit(resetOnce(value))
+          if (Exit.isSuccess(result)) return result.value
+          const error = errorOf(result)
+          if (error instanceof CasConflict) continue
+          if (
+            error instanceof ProjectionError ||
+            error instanceof ProjectionBlocked
+          )
+            return yield* error
+          return yield* Effect.failCause(
+            result.cause as Cause.Cause<ProjectionError>,
+          )
+        }
+        return yield* new ProjectionError({
+          operation: "cas",
+          cause: new Error("projection reset identity changed during commit"),
+        })
+      })
+
     const attemptOnce = (
       value: Opened<Version>,
     ): Effect.Effect<Outcome, ProjectionError | CasConflict> =>
@@ -955,20 +1294,67 @@ export const makeProjection = <
           }),
         )
         journalScans += 1
-        const plan = planFor(snapshot, entries)
-        if (plan._tag === "blocked") {
-          yield* setStatus({
-            _tag: "blocked",
-            reason: plan.reason,
-            journalEntries: entries.length,
-            journalScans,
-          })
+        lastJournalEntries = entries.length
+
+        const block = (reason: ProjectionBlockedReason) =>
+          setBlocked(reason, entries.length).pipe(
+            Effect.as({
+              journalEntries: entries.length,
+              committed: [],
+              cleared: false,
+              blocked: true,
+            }),
+          )
+
+        // Reset control is checked before the authority/materialization plan.
+        // A corrupt control row fails closed and is preserved.
+        if (snapshot.reset._tag === "unreadable")
+          return yield* block({ _tag: "resetUnreadable" })
+        const reset = snapshot.reset.value
+        if (reset !== undefined) {
+          if (reset.binding !== binding)
+            return yield* block({ _tag: "bindingMismatch" })
+          const marker = yield* markerState
+          // Without the discard transport there is no marker evidence at all.
+          // Never infer absence: block and preserve the durable phase.
+          if (marker === "unavailable")
+            return yield* block({
+              _tag: "resetPending",
+              phase: reset.phase,
+            })
+          if (reset.phase === "needs-request") {
+            // Crash/request-failure recovery: republish and advance under the
+            // same journal lock. A late recovery cannot publish after a
+            // completion because it loses the lock race and then sees no
+            // `needs-request` row.
+            yield* recoverNeedsRequest(value)
+            return yield* block({ _tag: "resetPending", phase: "requested" })
+          }
+          // `requested`: only marker absence proves the consumer finished the
+          // journal delete and remote-checkpoint cleanup.
+          if (marker === "present")
+            return yield* block({ _tag: "resetPending", phase: "requested" })
+          const relevant = entries.filter(domain.isRelevant)
+          const prepared = yield* prepareEntries(relevant, entries)
+          yield* completeReset(value, snapshot, relevant, prepared)
+          appliedEntries += relevant.length
           return {
             journalEntries: entries.length,
-            committed: [],
-            cleared: false,
-            blocked: true,
+            committed: relevant,
+            cleared: true,
+            blocked: false,
           }
+        }
+        // A marker with no durable phase row is the legacy raw schedule path.
+        // Reads and local writes fail closed, but the projection cannot claim
+        // it fenced the journal before the marker existed. No gate means no
+        // marker evidence, so there is nothing to block on here.
+        if ((yield* markerState) === "present")
+          return yield* block({ _tag: "resetPending", phase: "unfenced" })
+
+        const plan = planFor(snapshot, entries)
+        if (plan._tag === "blocked") {
+          return yield* block(plan.reason)
         }
         if (plan._tag === "noop") {
           if (plan.initializeMeta) yield* initializeMeta(value, snapshot)
@@ -1056,6 +1442,69 @@ export const makeProjection = <
     const started = sync(false)
     const reconcile = sync(true)
 
+    const dieBlocked = (
+      reason: ProjectionBlockedReason,
+    ): Effect.Effect<never> => Effect.die(new ProjectionBlocked({ reason }))
+
+    /**
+     * Read gate: the marker is checked outside IndexedDB (fail closed), then a
+     * single read-only transaction validates the reset row and the meta binding
+     * together with the rows. A stale ready status is not authority.
+     */
+    const readValidated = (
+      value: Opened<Version>,
+    ): Effect.Effect<ReadonlyArray<Row>, ProjectionError> =>
+      Effect.gen(function* () {
+        // The marker check is additional evidence; `unavailable` is not proof
+        // of absence. The reset row below is the authoritative pending check.
+        if ((yield* markerState) === "present")
+          return yield* dieBlocked({
+            _tag: "resetPending",
+            phase: "unfenced",
+          })
+        const found = yield* value.qb
+          .withTransaction({ tables, mode: "readonly" })(
+            Effect.gen(function* () {
+              const reset = yield* readComponent(
+                resetOf(value.qb)
+                  .select()
+                  .equals(options.storeId)
+                  .pipe(Effect.map((rows) => rows[0])),
+              )
+              const meta = yield* readComponent(
+                metaOf(value.qb)
+                  .select()
+                  .equals(options.storeId)
+                  .pipe(Effect.map((rows) => rows[0])),
+              )
+              const rows = yield* domain.read(value.qb)
+              return { reset, meta, rows }
+            }),
+          )
+          .pipe(
+            Effect.mapError((cause) =>
+              cause instanceof ProjectionError
+                ? cause
+                : new ProjectionError({ operation: "read", cause }),
+            ),
+          )
+        if (found.reset._tag === "unreadable")
+          return yield* dieBlocked({ _tag: "resetUnreadable" })
+        if (found.reset.value !== undefined)
+          return yield* dieBlocked({
+            _tag: "resetPending",
+            phase: found.reset.value.phase,
+          })
+        if (found.meta._tag === "unreadable")
+          return yield* dieBlocked({ _tag: "identityUnreadable" })
+        const meta = found.meta.value
+        // `started` initializes meta; a missing or foreign binding here is a
+        // fail-closed identity mismatch, not a current empty projection.
+        if (meta === undefined || meta.binding !== binding)
+          return yield* dieBlocked({ _tag: "bindingMismatch" })
+        return found.rows
+      })
+
     const read: Effect.Effect<ReadonlyArray<Row>> = started.pipe(
       Effect.andThen(
         Effect.suspend(() => {
@@ -1077,16 +1526,32 @@ export const makeProjection = <
                     new ProjectionUnavailable({ error: current.error }),
                   )
                 case "blocked":
-                  return Effect.die(
-                    new ProjectionBlocked({ reason: current.reason }),
-                  )
+                  return dieBlocked(current.reason)
                 default:
-                  return domain.read(value.qb).pipe(Effect.orDie)
+                  return readValidated(value).pipe(
+                    Effect.catchTag("ProjectionError", (error) =>
+                      Effect.die(new ProjectionUnavailable({ error })),
+                    ),
+                  )
               }
             }),
           )
         }),
       ),
+    )
+
+    const reset: ProjectionService<Row>["reset"] = lock.withPermit(
+      Effect.gen(function* () {
+        if (resetGate === undefined)
+          return yield* new ProjectionResetUnavailable({ reason: "gate" })
+        const value = yield* ensureOpen
+        // The fence, marker request, advance, recovery, and completion all run
+        // inside one journal resource lock. The marker write stays outside any
+        // projection transaction.
+        return yield* value.journal.withLock(options.storeId)(
+          attemptReset(value),
+        )
+      }),
     )
 
     return {
@@ -1104,6 +1569,106 @@ export const makeProjection = <
       status: SubscriptionRef.get(status),
       reconcile,
       started,
-      reset: Effect.fail(new ProjectionResetClosed({ reason: "P03b" })),
+      reset,
     }
+  })
+
+/**
+ * Dedicated read-only connection for the pre-commit local write gate. It never
+ * touches the projection's open/reconcile semaphore and never nests a journal
+ * lock, so a local write holding the journal lock cannot deadlock a reconcile
+ * that holds the projection semaphore and is waiting for the journal lock.
+ *
+ * It opens lazily in the caller's scope and closes with it. Today the journal
+ * lock serializes local writes, so the lazy open is not observed racing itself;
+ * concurrency-safe deduplication of that open is not proven and is P03c work.
+ */
+export const makeProjectionWriteGate = <
+  Version extends IndexedDbVersion.AnyWithProps,
+>(options: {
+  readonly schema: ProjectionSchema<Version>
+  readonly database: string
+  readonly storeId: EventLogMessage.StoreId
+  readonly indexedDb: Layer.Layer<IndexedDb.IndexedDb>
+  readonly scheduled: Effect.Effect<boolean, ProjectionError>
+}): Effect.Effect<ProjectionWriteGate["Service"], never, Scope.Scope> =>
+  Effect.gen(function* () {
+    const scope = yield* Scope.Scope
+    const tables: readonly [TableName<Version>] = [
+      ProjectionResetTable.tableName as TableName<Version>,
+    ]
+    let opened:
+      | { readonly qb: IndexedDbQueryBuilder.IndexedDbQueryBuilder<Version> }
+      | undefined
+
+    const open: Effect.Effect<{
+      readonly qb: IndexedDbQueryBuilder.IndexedDbQueryBuilder<Version>
+    }> = Effect.gen(function* () {
+      const attempt = yield* Scope.make()
+      const result = yield* Effect.exit(
+        Effect.gen(function* () {
+          const databaseContext = yield* Layer.buildWithScope(
+            options.schema
+              .layer(options.database)
+              .pipe(Layer.provide(options.indexedDb)),
+            attempt,
+          )
+          const database = Context.get(
+            databaseContext,
+            IndexedDbDatabase.IndexedDbDatabase,
+          )
+          const qb = yield* options.schema.getQueryBuilder.pipe(
+            Effect.provideService(
+              IndexedDbDatabase.IndexedDbDatabase,
+              database,
+            ),
+          )
+          return { qb }
+        }),
+      )
+      if (Exit.isFailure(result)) {
+        yield* Scope.close(attempt, result)
+        return yield* Effect.die(
+          new ProjectionError({ operation: "open", cause: errorOf(result) }),
+        )
+      }
+      yield* Scope.addFinalizer(scope, Scope.close(attempt, Exit.void))
+      return result.value
+    })
+
+    const ensureOpen = Effect.suspend(() => {
+      if (opened !== undefined) return Effect.succeed(opened)
+      return open.pipe(
+        Effect.tap((value) =>
+          Effect.sync(() => {
+            opened = value
+          }),
+        ),
+      )
+    })
+
+    const check: Effect.Effect<void> = Effect.gen(function* () {
+      if (yield* options.scheduled.pipe(Effect.orDie))
+        return yield* Effect.die(
+          new ProjectionResetPending({ phase: "unfenced" }),
+        )
+      const value = yield* ensureOpen
+      const result = yield* Effect.exit(
+        value.qb.withTransaction({ tables, mode: "readonly" })(
+          resetOf(value.qb).select().equals(options.storeId),
+        ),
+      )
+      if (Exit.isFailure(result))
+        // An unreadable control row must block writes, never allow them.
+        return yield* Effect.die(
+          new ProjectionResetPending({ phase: "unreadable" }),
+        )
+      const reset = result.value[0]
+      if (reset !== undefined)
+        return yield* Effect.die(
+          new ProjectionResetPending({ phase: reset.phase }),
+        )
+    })
+
+    return ProjectionWriteGate.of({ check })
   })

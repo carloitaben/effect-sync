@@ -13,6 +13,7 @@ import {
   ProgressTable,
   ProjectionError,
   ProjectionMetaTable,
+  ProjectionResetTable,
 } from "../replication/Projection.ts"
 import type {
   ProjectionDomain,
@@ -44,10 +45,21 @@ export const LegacyProgressTable = IndexedDbTable.make({
   },
 })
 
+export const BookmarkProjectionVersionV2 = IndexedDbVersion.make(
+  BookmarkProjectionTable,
+  ProgressTable,
+  ProjectionMetaTable,
+)
+
+/**
+ * P03b adds only the additive reset control store. The derived-content
+ * `schemaVersion` stays at 2, so v2 accounts do not rebuild on this upgrade.
+ */
 export const BookmarkProjectionVersion = IndexedDbVersion.make(
   BookmarkProjectionTable,
   ProgressTable,
   ProjectionMetaTable,
+  ProjectionResetTable,
 )
 
 /**
@@ -57,7 +69,8 @@ export const BookmarkProjectionVersion = IndexedDbVersion.make(
  * identity store and the ledger's event/primaryKey columns. The upgrade clears
  * the old ledger rows (their shape cannot be classified) and leaves bookmark
  * rows in place; the runtime then treats the missing meta as derived state to
- * rebuild explicitly from a successfully read durable journal.
+ * rebuild explicitly from a successfully read durable journal. Version 3 adds
+ * the reset control store without changing derived row content.
  */
 export const BookmarkProjectionSchema = IndexedDbDatabase.make(
   IndexedDbVersion.make(BookmarkProjectionTable, LegacyProgressTable),
@@ -67,12 +80,16 @@ export const BookmarkProjectionSchema = IndexedDbDatabase.make(
       yield* api.createObjectStore(LegacyProgressTable.tableName)
       yield* api.createIndex(LegacyProgressTable.tableName, "byNamespace")
     }),
-).add(BookmarkProjectionVersion, (fromApi, toApi) =>
-  Effect.gen(function* () {
-    yield* fromApi.from(LegacyProgressTable.tableName).clear
-    yield* toApi.createObjectStore(ProjectionMetaTable.tableName)
-  }),
 )
+  .add(BookmarkProjectionVersionV2, (fromApi, toApi) =>
+    Effect.gen(function* () {
+      yield* fromApi.from(LegacyProgressTable.tableName).clear
+      yield* toApi.createObjectStore(ProjectionMetaTable.tableName)
+    }),
+  )
+  .add(BookmarkProjectionVersion, (_fromApi, toApi) =>
+    toApi.createObjectStore(ProjectionResetTable.tableName),
+  )
 
 /** Derived schema/rows/ledger generation described by this module. */
 const BookmarkProjectionSchemaVersion = 2

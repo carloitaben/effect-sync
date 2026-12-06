@@ -223,3 +223,427 @@ test("a P02 version-1 cache upgrades and rebuilds in Chromium", async ({
 
   await context.close()
 })
+
+// ---------------------------------------------------------------------------
+// P03b: cross-tab coordination, fence-first reset, and the pre-commit gate.
+// ---------------------------------------------------------------------------
+
+type ProbeRead = {
+  status: string
+  reason?: string
+  phase?: string
+  rows: Array<{ id: string; createdAt: number }>
+  readBlocked: boolean
+  journalEntries: number
+  ledger: number
+  reset: Array<{ phase: string; token: string; binding: string }>
+  meta: Array<{ generation: string; rowCount: number }>
+}
+
+test("two pages materialize one journal without lost ledger or stale overwrite", async ({
+  browser,
+}) => {
+  const context = await browser.newContext()
+  const pageA = await context.newPage()
+  const pageB = await context.newPage()
+  await pageA.goto("/")
+  await pageB.goto("/")
+  const label = crypto.randomUUID()
+  const journalDatabase = `p03b-journal-${label}`
+
+  // Journal committed before either projection opens: both tabs discover the
+  // same work and materialize it concurrently.
+  await runProbe(pageA, "writeJournalOnlyProbe", journalDatabase, "fox", 1)
+  await Promise.all([
+    runProbe(pageA, "openProbeSession", label),
+    runProbe(pageB, "openProbeSession", label),
+  ])
+  const [firstA, firstB] = (await Promise.all([
+    runProbe(pageA, "readProbeSession", label),
+    runProbe(pageB, "readProbeSession", label),
+  ])) as [ProbeRead, ProbeRead]
+  expect(firstA.status).toBe("ready")
+  expect(firstB.status).toBe("ready")
+  expect(firstA.rows).toEqual([{ id: "fox", createdAt: 1 }])
+  expect(firstB.rows).toEqual(firstA.rows)
+  expect(firstA.ledger).toBe(1)
+  expect(firstB.ledger).toBe(1)
+
+  // Concurrent writes from both tabs: CAS keeps one committed history.
+  await Promise.all([
+    ...Array.from({ length: 4 }, (_, index) =>
+      runProbe(pageA, "writeProbeEntry", label, `a${index}`, index + 10),
+    ),
+    ...Array.from({ length: 4 }, (_, index) =>
+      runProbe(pageB, "writeProbeEntry", label, `b${index}`, index + 20),
+    ),
+  ])
+  await Promise.all([
+    runProbe(pageA, "reconcileProbeSession", label),
+    runProbe(pageB, "reconcileProbeSession", label),
+  ])
+  const [afterA, afterB] = (await Promise.all([
+    runProbe(pageA, "readProbeSession", label),
+    runProbe(pageB, "readProbeSession", label),
+  ])) as [ProbeRead, ProbeRead]
+  expect(afterA.rows).toHaveLength(9)
+  expect(afterA.rows).toEqual(afterB.rows)
+  expect(afterA.ledger).toBe(9)
+  expect(afterB.ledger).toBe(9)
+
+  // Last durable entry wins by native entry-id order; both tabs agree.
+  await runProbe(pageA, "writeProbeEntry", label, "shared", 60)
+  await runProbe(pageB, "writeProbeEntry", label, "shared", 5)
+  await Promise.all([
+    runProbe(pageA, "reconcileProbeSession", label),
+    runProbe(pageB, "reconcileProbeSession", label),
+  ])
+  const [conflictA, conflictB] = (await Promise.all([
+    runProbe(pageA, "readProbeSession", label),
+    runProbe(pageB, "readProbeSession", label),
+  ])) as [ProbeRead, ProbeRead]
+  expect(conflictA.rows.filter((row) => row.id === "shared")).toEqual([
+    { id: "shared", createdAt: 5 },
+  ])
+  expect(conflictB.rows).toEqual(conflictA.rows)
+  expect(conflictA.ledger).toBe(11)
+
+  await Promise.all([
+    runProbe(pageA, "closeProbeSession", label),
+    runProbe(pageB, "closeProbeSession", label),
+  ])
+  await context.close()
+})
+
+test("reset with another owner keeps phase and marker, blocks both tabs, and delete fails surfaced", async ({
+  browser,
+}) => {
+  const context = await browser.newContext()
+  const pageA = await context.newPage()
+  const pageB = await context.newPage()
+  await pageA.goto("/")
+  await pageB.goto("/")
+  const label = crypto.randomUUID()
+  await Promise.all([
+    runProbe(pageA, "openProbeSession", label),
+    runProbe(pageB, "openProbeSession", label),
+  ])
+  await runProbe(pageA, "writeProbeEntry", label, "fox", 1)
+  await runProbe(pageB, "reconcileProbeSession", label)
+
+  const reset = (await runProbe(pageA, "resetProbeSession", label)) as {
+    outcome: { _tag: string; phase: string } | null
+    errorTag?: string
+    marker: boolean
+  }
+  expect(reset.outcome).toEqual({ _tag: "pending", phase: "requested" })
+  expect(reset.marker).toBe(true)
+
+  await runProbe(pageB, "reconcileProbeSession", label)
+  const [blockedA, blockedB] = (await Promise.all([
+    runProbe(pageA, "readProbeSession", label),
+    runProbe(pageB, "readProbeSession", label),
+  ])) as [ProbeRead, ProbeRead]
+  for (const blocked of [blockedA, blockedB]) {
+    expect(blocked.status).toBe("blocked")
+    expect(blocked.reason).toBe("resetPending")
+    expect(blocked.phase).toBe("requested")
+    expect(blocked.readBlocked).toBe(true)
+    expect(blocked.rows).toEqual([])
+    expect(blocked.reset).toHaveLength(1)
+    expect(blocked.reset[0]?.phase).toBe("requested")
+  }
+
+  // The live journal owner blocks the delete; the pending intent survives.
+  const blockedDelete = (await runProbe(
+    pageA,
+    "consumeDiscardProbe",
+    label,
+  )) as { ok: boolean; error?: string; marker: boolean }
+  expect(blockedDelete.ok).toBe(false)
+  expect(blockedDelete.marker).toBe(true)
+  const marked = (await runProbe(pageA, "markerProbe", label)) as {
+    marker: boolean
+  }
+  expect(marked.marker).toBe(true)
+
+  // Closing every owner lets the existing consumer finish and the projection
+  // complete from the new journal.
+  await Promise.all([
+    runProbe(pageA, "closeProbeSession", label),
+    runProbe(pageB, "closeProbeSession", label),
+  ])
+  const consumed = (await runProbe(pageA, "consumeDiscardProbe", label)) as {
+    ok: boolean
+  }
+  expect(consumed.ok).toBe(true)
+  const cleared = (await runProbe(pageA, "markerProbe", label)) as {
+    marker: boolean
+    checkpoint: boolean
+  }
+  expect(cleared.marker).toBe(false)
+  expect(cleared.checkpoint).toBe(false)
+
+  await runProbe(pageA, "openProbeSession", label)
+  const completed = (await runProbe(
+    pageA,
+    "readProbeSession",
+    label,
+  )) as ProbeRead
+  expect(completed.status).toBe("ready")
+  expect(completed.rows).toEqual([])
+  expect(completed.reset).toEqual([])
+  expect(completed.ledger).toBe(0)
+
+  await runProbe(pageA, "writeProbeEntry", label, "bear", 2)
+  const reimported = (await runProbe(
+    pageA,
+    "readProbeSession",
+    label,
+  )) as ProbeRead
+  expect(reimported.rows).toEqual([{ id: "bear", createdAt: 2 }])
+  await runProbe(pageA, "closeProbeSession", label)
+  await context.close()
+})
+
+test("two pages complete one requested reset without a double rebuild", async ({
+  browser,
+}) => {
+  const context = await browser.newContext()
+  const pageA = await context.newPage()
+  const pageB = await context.newPage()
+  await pageA.goto("/")
+  await pageB.goto("/")
+  const label = crypto.randomUUID()
+  await Promise.all([
+    runProbe(pageA, "openProbeSession", label),
+    runProbe(pageB, "openProbeSession", label),
+  ])
+  await runProbe(pageA, "writeProbeEntry", label, "fox", 1)
+  await runProbe(pageB, "reconcileProbeSession", label)
+
+  const reset = (await runProbe(pageA, "resetProbeSession", label)) as {
+    outcome: { _tag: string; phase: string } | null
+  }
+  expect(reset.outcome).toEqual({ _tag: "pending", phase: "requested" })
+  await runProbe(pageB, "reconcileProbeSession", label)
+
+  // Test-only external marker clear: the unsupported tampering boundary still
+  // degrades to a safe rebuild from the current journal, and two concurrent
+  // completions must CAS to one rebuild.
+  await runProbe(pageA, "clearMarkerProbe", label)
+  await Promise.all([
+    runProbe(pageA, "reconcileProbeSession", label),
+    runProbe(pageB, "reconcileProbeSession", label),
+  ])
+  const [a, b] = (await Promise.all([
+    runProbe(pageA, "readProbeSession", label),
+    runProbe(pageB, "readProbeSession", label),
+  ])) as [ProbeRead, ProbeRead]
+  for (const read of [a, b]) {
+    expect(read.status).toBe("ready")
+    expect(read.reset).toEqual([])
+    expect(read.rows).toEqual([{ id: "fox", createdAt: 1 }])
+    expect(read.ledger).toBe(1)
+  }
+  expect(a.meta[0]?.generation).toBe(b.meta[0]?.generation)
+
+  await Promise.all([
+    runProbe(pageA, "closeProbeSession", label),
+    runProbe(pageB, "closeProbeSession", label),
+  ])
+  await context.close()
+})
+
+test("a pending reset rejects live local mutations before the journal and resumes", async ({
+  browser,
+}) => {
+  const context = await browser.newContext()
+  const page = await context.newPage()
+  await page.goto("/")
+  const label = crypto.randomUUID()
+  const opened = (await runProbe(page, "openReplicaProbe", label)) as {
+    journalDatabase: string
+    projectionDatabase: string
+  }
+  expect(opened.journalDatabase).toContain(label)
+
+  const first = (await runProbe(
+    page,
+    "replicaMutateProbe",
+    label,
+    "fox",
+    1,
+  )) as {
+    rows: Array<{ id: string; createdAt: number }>
+    journalEntries: number
+  }
+  expect(first.rows).toEqual([{ id: "fox", createdAt: 1 }])
+  expect(first.journalEntries).toBe(1)
+
+  const reset = (await runProbe(page, "replicaResetProbe", label)) as {
+    outcome: { _tag: string; phase: string } | null
+    status: string
+    reason?: string
+  }
+  expect(reset.outcome).toEqual({ _tag: "pending", phase: "requested" })
+  expect(reset.status).toBe("blocked")
+  expect(reset.reason).toBe("resetPending")
+
+  const pendingMutation = (await runProbe(
+    page,
+    "replicaPendingMutationProbe",
+    label,
+    "bear",
+  )) as {
+    mutationFailed: boolean
+    defectTag?: string
+    before: number
+    after: number
+  }
+  expect(pendingMutation.mutationFailed).toBe(true)
+  expect(pendingMutation.defectTag).toBe("ProjectionResetPending")
+  expect(pendingMutation.before).toBe(1)
+  expect(pendingMutation.after).toBe(1)
+
+  const blockedRead = (await runProbe(page, "replicaReadProbe", label)) as {
+    blocked: boolean
+    rows: Array<{ id: string; createdAt: number }>
+    reason?: string
+  }
+  expect(blockedRead.blocked).toBe(true)
+  expect(blockedRead.rows).toEqual([])
+  expect(blockedRead.reason).toBe("resetPending")
+
+  // The delete is blocked while this page still owns the journal.
+  const blockedDelete = (await runProbe(
+    page,
+    "consumeDiscardProbe",
+    label,
+  )) as { ok: boolean; marker: boolean }
+  expect(blockedDelete.ok).toBe(false)
+  expect(blockedDelete.marker).toBe(true)
+
+  const resumed = (await runProbe(page, "replicaResumeProbe", label)) as {
+    closed: boolean
+    consumed: { ok: boolean; marker: boolean; checkpoint: boolean }
+    reopened: { status: string; rows: Array<{ id: string; createdAt: number }> }
+  }
+  expect(resumed.closed).toBe(true)
+  expect(resumed.consumed.ok).toBe(true)
+  expect(resumed.consumed.marker).toBe(false)
+  expect(resumed.consumed.checkpoint).toBe(false)
+  expect(resumed.reopened.status).toBe("ready")
+  // Old rows never reappear; the reset journal starts empty.
+  expect(resumed.reopened.rows).toEqual([])
+
+  const after = (await runProbe(
+    page,
+    "replicaMutateProbe",
+    label,
+    "bear",
+    2,
+  )) as {
+    rows: Array<{ id: string; createdAt: number }>
+  }
+  expect(after.rows).toEqual([{ id: "bear", createdAt: 2 }])
+  await runProbe(page, "closeReplicaProbe", label)
+  await context.close()
+})
+
+test("resource-scoped journal locks do not disrupt an independent resource", async ({
+  browser,
+}) => {
+  const context = await browser.newContext()
+  const page = await context.newPage()
+  await page.goto("/")
+  const label = crypto.randomUUID()
+  // Independent resources: distinct journal databases and locks. A reset of
+  // one resource must not block the other resource's lock.
+  await Promise.all([
+    runProbe(
+      page,
+      "openProbeSessionScoped",
+      `${label}-a`,
+      `p03b-resource-journal-${label}-a`,
+      `p03b-resource-projection-${label}-a`,
+      `bookmarks:resource-a-${label}`,
+    ),
+    runProbe(
+      page,
+      "openProbeSessionScoped",
+      `${label}-b`,
+      `p03b-resource-journal-${label}-b`,
+      `p03b-resource-projection-${label}-b`,
+      `bookmarks:resource-b-${label}`,
+    ),
+  ])
+  await runProbe(page, "writeProbeEntry", `${label}-a`, "fox", 1)
+  await runProbe(page, "writeProbeEntry", `${label}-b`, "bear", 2)
+
+  const reset = (await runProbe(page, "resetProbeSession", `${label}-a`)) as {
+    outcome: { _tag: string } | null
+  }
+  expect(reset.outcome?._tag).toBe("pending")
+
+  // Resource b keeps materializing and reading while resource a is fenced.
+  await runProbe(page, "writeProbeEntry", `${label}-b`, "wolf", 3)
+  const readB = (await runProbe(
+    page,
+    "readProbeSession",
+    `${label}-b`,
+  )) as ProbeRead
+  expect(readB.status).toBe("ready")
+  expect(readB.rows).toEqual([
+    { id: "bear", createdAt: 2 },
+    { id: "wolf", createdAt: 3 },
+  ])
+
+  const readA = (await runProbe(
+    page,
+    "readProbeSession",
+    `${label}-a`,
+  )) as ProbeRead
+  expect(readA.status).toBe("blocked")
+  expect(readA.reason).toBe("resetPending")
+
+  await Promise.all([
+    runProbe(page, "closeProbeSession", `${label}-a`),
+    runProbe(page, "closeProbeSession", `${label}-b`),
+  ])
+  await context.close()
+})
+
+test("a P03a v2 database upgrades to the additive v3 reset store without rebuilding", async ({
+  browser,
+}) => {
+  const context = await browser.newContext()
+  const page = await context.newPage()
+  const label = crypto.randomUUID()
+  await page.goto("/")
+  const staged = (await runProbe(page, "runV2StageProbe", label)) as {
+    journalEntries: number
+    database: string
+  }
+  expect(staged.journalEntries).toBe(1)
+
+  // Reload so the v2 connection is gone before the v3 upgrade.
+  await page.reload()
+  const upgraded = (await runProbe(page, "runV2UpgradeProbe", label)) as {
+    rows: Array<{ id: string; createdAt: number }>
+    status: string
+    appliedEntries: number
+    generation: string
+    ledger: number
+    reset: number
+  }
+  expect(upgraded.status).toBe("ready")
+  expect(upgraded.rows).toEqual([{ id: "fox", createdAt: 1 }])
+  // Derived content version stays 2: no rebuild, no handler replay.
+  expect(upgraded.appliedEntries).toBe(0)
+  expect(upgraded.generation).toBe("v2-generation")
+  expect(upgraded.ledger).toBe(1)
+  expect(upgraded.reset).toBe(0)
+
+  await context.close()
+})
