@@ -6,17 +6,17 @@ const probeUrl = "/e2e/bookmark-projection-probe.ts"
 const isExecutionContextLoss = (error: unknown) =>
   String(error).includes("Execution context was destroyed")
 
-const runProbe = async (page: Page, name: string, label: string) => {
+const runProbe = async (page: Page, name: string, ...args: Array<unknown>) => {
   const evaluate = () =>
     page.evaluate(
-      async ({ url, name, label }) => {
+      async ({ url, name, args }) => {
         const probe = (await import(url)) as Record<
           string,
-          (value: string) => Promise<unknown>
+          (...values: Array<unknown>) => Promise<unknown>
         >
-        return probe[name]?.(label)
+        return probe[name]?.(...args)
       },
-      { url: probeUrl, name, label },
+      { url: probeUrl, name, args },
     )
   try {
     return await evaluate()
@@ -103,6 +103,123 @@ test("a mid-transaction write failure rolls back rows and progress", async ({
   expect(result.recoveredStatus).toBe("ready")
   expect(result.recoveredRows).toEqual(["boom", "ok"])
   expect(result.recoveredProgress).toBe(2)
+
+  await context.close()
+})
+
+test("a journal committed before the projection recovers after reload", async ({
+  browser,
+}) => {
+  const context = await browser.newContext()
+  const page = await context.newPage()
+  const label = crypto.randomUUID()
+  await page.goto("/")
+
+  const staged = (await runProbe(page, "runCrashStageProbe", label)) as {
+    journalEntries: number
+  }
+  expect(staged.journalEntries).toBe(2)
+
+  // Reload the page: no projection state exists, but the journal did commit.
+  await page.reload()
+  const recovered = (await runProbe(page, "runCrashRecoveryProbe", label)) as {
+    rows: Array<{ id: string; createdAt: number }>
+    status: string
+    appliedEntries: number
+    journalScans: number
+    ledger: number
+    meta: Array<{ binding: string; generation: string; rowCount: number }>
+  }
+
+  expect(recovered.status).toBe("ready")
+  expect(recovered.rows).toEqual([
+    { id: "bear", createdAt: 2 },
+    { id: "fox", createdAt: 1 },
+  ])
+  expect(recovered.appliedEntries).toBe(2)
+  expect(recovered.journalScans).toBe(1)
+  expect(recovered.ledger).toBe(2)
+  expect(recovered.meta).toHaveLength(1)
+  expect(recovered.meta[0]?.rowCount).toBe(2)
+  expect(recovered.meta[0]?.generation.length).toBeGreaterThan(0)
+
+  await context.close()
+})
+
+for (const mode of ["rows", "ledger", "corrupt-ledger"] as const) {
+  test(`derived ${mode} damage has explicit status in IndexedDB`, async ({
+    browser,
+  }) => {
+    const context = await browser.newContext()
+    const page = await context.newPage()
+    await page.goto("/")
+    const result = (await runProbe(
+      page,
+      "runDerivedRebuildProbe",
+      crypto.randomUUID(),
+      mode,
+    )) as {
+      mode: string
+      rows: Array<{ id: string; createdAt: number }>
+      status: string
+      reason?: string
+      ledger: number
+      generationChanged: boolean
+      metaRowCount: number
+    }
+
+    expect(result.mode).toBe(mode)
+    expect(result.rows).toEqual([
+      { id: "bear", createdAt: 2 },
+      { id: "fox", createdAt: 1 },
+    ])
+    expect(result.metaRowCount).toBe(2)
+    if (mode === "corrupt-ledger") {
+      // An unreadable authority witness fails closed and is not cleared.
+      expect(result.status).toBe("blocked")
+      expect(result.reason).toBe("authorityUnknown")
+      expect(result.generationChanged).toBe(false)
+      expect(result.ledger).toBe(3)
+    } else {
+      expect(result.status).toBe("ready")
+      expect(result.ledger).toBe(2)
+      // Row loss forces a rebuild; a lost ledger is repopulated without
+      // changing the identity.
+      expect(result.generationChanged).toBe(mode !== "ledger")
+    }
+
+    await context.close()
+  })
+}
+
+test("a P02 version-1 cache upgrades and rebuilds in Chromium", async ({
+  browser,
+}) => {
+  const context = await browser.newContext()
+  const page = await context.newPage()
+  const label = crypto.randomUUID()
+  await page.goto("/")
+  const staged = (await runProbe(page, "runMigrationStageProbe", label)) as {
+    journalEntries: number
+    legacyRows: number
+  }
+  expect(staged).toEqual({ journalEntries: 1, legacyRows: 1 })
+
+  // Reload so the version-1 connection is gone before the v2 upgrade.
+  await page.reload()
+  const result = (await runProbe(page, "runMigrationProbe", label)) as {
+    rows: Array<{ id: string; createdAt: number }>
+    status: string
+    ledger: Array<{ entryId: string; event: string; primaryKey: string }>
+    meta: number
+  }
+
+  expect(result.status).toBe("ready")
+  expect(result.rows).toEqual([{ id: "fox", createdAt: 1 }])
+  expect(result.ledger).toHaveLength(1)
+  expect(result.ledger[0]?.entryId).not.toBe("legacy-entry")
+  expect(result.ledger[0]?.primaryKey).toBe("fox")
+  expect(result.meta).toBe(1)
 
   await context.close()
 })
