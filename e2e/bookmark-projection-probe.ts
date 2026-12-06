@@ -2,6 +2,7 @@ import {
   IndexedDb,
   IndexedDbDatabase,
   IndexedDbQueryBuilder,
+  IndexedDbTable,
   IndexedDbVersion,
 } from "@effect/platform-browser"
 import * as BrowserKeyValueStore from "@effect/platform-browser/BrowserKeyValueStore"
@@ -11,6 +12,7 @@ import * as Effect from "effect/Effect"
 import * as SchemaBinary from "effect/encoding/SchemaBinary"
 import { EventJournal, EventLogMessage, EventLogRemote } from "effect/eventlog"
 import * as Exit from "effect/Exit"
+import * as Fiber from "effect/Fiber"
 import * as Layer from "effect/Layer"
 import * as KeyValueStore from "effect/persistence/KeyValueStore"
 import * as Schedule from "effect/Schedule"
@@ -18,11 +20,7 @@ import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import {
   BookmarkProjectionDomain,
-  BookmarkProjectionSchema,
   BookmarkProjectionTable,
-  BookmarkProjectionVersion,
-  BookmarkProjectionVersionV2,
-  LegacyProgressTable,
   MaterializedBookmarks,
 } from "../src/bookmarks/BookmarkProjection.ts"
 import * as BookmarkProjectionReplica from "../src/bookmarks/BookmarkProjectionReplica.ts"
@@ -45,9 +43,22 @@ import {
 } from "../src/replication/Projection.ts"
 import type { ProjectionService } from "../src/replication/Projection.ts"
 import {
+  makeProjectionDatabase,
+  type ProjectionDatabase,
+} from "../src/replication/ProjectionDatabase.ts"
+import {
   replicaAddressForDatabase,
   type ReplicaPlatform,
 } from "../src/replication/ReplicaPlatform.ts"
+import {
+  AccountProjection,
+  AccountProjectionSchema,
+  AccountProjectionVersion,
+  AccountProjectionVersionV2,
+  LegacyBookmarkTable,
+  LegacyProgressTable,
+  makeAccountProjection,
+} from "../src/sync/AccountProjection.ts"
 import {
   discardGate,
   discardIfScheduled,
@@ -69,6 +80,14 @@ const encodeWrite = (write: BookmarkWrite) =>
   Schema.encodeSync(SchemaBinary.toCodec(BookmarkRow.payload))(write.payload)
 
 const payloadOf = (bookmark: Bookmark) => encodeWrite(BookmarkRow.set(bookmark))
+
+/** One lazy owner for the probe's real-browser account projection database. */
+const projectionOwner = (database: string) =>
+  makeProjectionDatabase({
+    database,
+    schema: AccountProjectionSchema,
+    indexedDb: IndexedDb.layerWindow,
+  })
 
 const waitFor = (
   projection: ProjectionService<Bookmark>,
@@ -118,10 +137,9 @@ export const runBookmarkProjectionProbe = async (label: string) => {
     )
     const writeJournal = Context.get(journalContext, EventJournal.EventJournal)
     const options = {
-      database,
+      database: yield* projectionOwner(database),
       journalDatabase,
       storeId: EventLogMessage.StoreId.make(storeId),
-      indexedDb: IndexedDb.layerWindow,
       journal: localProjection.journal,
     }
     const projection = yield* makeProjection(BookmarkProjectionDomain, options)
@@ -279,6 +297,43 @@ export const runBookmarkProjectionProbe = async (label: string) => {
   return Effect.runPromise(Effect.scoped(program))
 }
 
+/** Test-only native versions above the account projection schema. */
+const featureTable = IndexedDbTable.make({
+  name: "p03c-feature",
+  schema: Schema.Struct({ namespace: Schema.String, id: Schema.String }),
+  keyPath: ["namespace", "id"],
+})
+const p03cV5Version = IndexedDbVersion.make(
+  BookmarkProjectionTable.definition,
+  ProgressTable,
+  ProjectionMetaTable,
+  ProjectionResetTable,
+  featureTable,
+)
+const p03cV5Schema = AccountProjectionSchema.add(
+  p03cV5Version,
+  (_from, toApi) => toApi.createObjectStore(featureTable.tableName),
+)
+const p03cNextTable = IndexedDbTable.make({
+  name: "p03c-next",
+  schema: Schema.Struct({ id: Schema.String }),
+  keyPath: "id",
+})
+const p03cV6Version = IndexedDbVersion.make(
+  BookmarkProjectionTable.definition,
+  ProgressTable,
+  ProjectionMetaTable,
+  ProjectionResetTable,
+  featureTable,
+  p03cNextTable,
+)
+const p03cV6Schema = p03cV5Schema.add(p03cV6Version, (_from, toApi) =>
+  toApi.createObjectStore(p03cNextTable.tableName),
+)
+
+const p03cSchema = (version: 5 | 6) =>
+  version === 5 ? p03cV5Schema : p03cV6Schema
+
 /**
  * A mid-transaction write failure after the first row upsert. Uses a plain
  * journal for writes so no automatic hint can retry before inspection.
@@ -311,9 +366,12 @@ export const runBookmarkTransactionFailureProbe = async (label: string) => {
     },
   }
   const inspect = Effect.gen(function* () {
-    const qb = yield* BookmarkProjectionSchema.getQueryBuilder
+    const qb = yield* AccountProjectionSchema.getQueryBuilder
     return {
-      rows: yield* qb.from(BookmarkProjectionTable.tableName).select(),
+      rows: yield* BookmarkProjectionTable.read(
+        qb,
+        EventLogMessage.StoreId.make(storeId),
+      ),
       progress: yield* qb
         .from(ProgressTable.tableName)
         .select("byNamespace")
@@ -321,7 +379,7 @@ export const runBookmarkTransactionFailureProbe = async (label: string) => {
     }
   }).pipe(
     Effect.provide(
-      BookmarkProjectionSchema.layer(database).pipe(
+      AccountProjectionSchema.layer(database).pipe(
         Layer.provide(IndexedDb.layerWindow),
       ),
     ),
@@ -335,10 +393,9 @@ export const runBookmarkTransactionFailureProbe = async (label: string) => {
     )
     const writeJournal = Context.get(journalContext, EventJournal.EventJournal)
     const projection = yield* makeProjection(domain, {
-      database,
+      database: yield* projectionOwner(database),
       journalDatabase,
       storeId: EventLogMessage.StoreId.make(storeId),
-      indexedDb: IndexedDb.layerWindow,
       journal: localProjection.journal,
     })
     yield* projection.started
@@ -385,28 +442,28 @@ const projectionOptions = (
   database: string,
   journalDatabase: string,
   storeId: EventLogMessage.StoreId,
-) => ({
-  database,
-  journalDatabase,
-  storeId,
-  indexedDb: IndexedDb.layerWindow,
-  journal: localProjection.journal,
-})
+) =>
+  Effect.map(projectionOwner(database), (owner) => ({
+    database: owner,
+    journalDatabase,
+    storeId,
+    journal: localProjection.journal,
+  }))
 
 const withProjectionSchema = <A, E>(
   database: string,
   f: (
     qb: IndexedDbQueryBuilder.IndexedDbQueryBuilder<
-      typeof BookmarkProjectionVersion
+      typeof AccountProjectionVersion
     >,
   ) => Effect.Effect<A, E>,
 ) =>
   Effect.gen(function* () {
-    const qb = yield* BookmarkProjectionSchema.getQueryBuilder
+    const qb = yield* AccountProjectionSchema.getQueryBuilder
     return yield* f(qb)
   }).pipe(
     Effect.provide(
-      BookmarkProjectionSchema.layer(database).pipe(
+      AccountProjectionSchema.layer(database).pipe(
         Layer.provide(IndexedDb.layerWindow),
       ),
     ),
@@ -420,7 +477,7 @@ const inspectProjection = (
   withProjectionSchema(database, (qb) =>
     Effect.gen(function* () {
       return {
-        rows: yield* qb.from(BookmarkProjectionTable.tableName).select(),
+        rows: yield* BookmarkProjectionTable.read(qb, storeId),
         ledger: yield* qb
           .from(ProgressTable.tableName)
           .select("byNamespace")
@@ -456,7 +513,7 @@ const inspectRowsMeta = (database: string, storeId: EventLogMessage.StoreId) =>
   withProjectionSchema(database, (qb) =>
     Effect.gen(function* () {
       return {
-        rows: yield* qb.from(BookmarkProjectionTable.tableName).select(),
+        rows: yield* BookmarkProjectionTable.read(qb, storeId),
         meta: yield* qb
           .from(ProjectionMetaTable.tableName)
           .select()
@@ -540,7 +597,7 @@ export const runCrashRecoveryProbe = async (label: string) => {
   const program = Effect.gen(function* () {
     const projection = yield* makeProjection(
       BookmarkProjectionDomain,
-      projectionOptions(database, journalDatabase, storeId),
+      yield* projectionOptions(database, journalDatabase, storeId),
     )
     const rows = yield* projection.read
     const status = yield* projection.status
@@ -577,12 +634,13 @@ export const runDerivedRebuildProbe = async (
   const journalDatabase = `p03a-rebuild-journal-${label}`
   const database = `p03a-rebuild-projection-${label}`
   const storeId = EventLogMessage.StoreId.make("bookmarks:rebuild")
-  const options = projectionOptions(database, journalDatabase, storeId)
   const program = Effect.gen(function* () {
     const firstScope = yield* Scope.make()
-    const first = yield* makeProjection(BookmarkProjectionDomain, options).pipe(
-      Effect.provideService(Scope.Scope, firstScope),
-    )
+    const first = yield* makeProjection(BookmarkProjectionDomain, {
+      ...(yield* projectionOptions(database, journalDatabase, storeId).pipe(
+        Effect.provideService(Scope.Scope, firstScope),
+      )),
+    }).pipe(Effect.provideService(Scope.Scope, firstScope))
     yield* first.started
     const journalScope = yield* Scope.make()
     const journalContext = yield* Layer.buildWithScope(
@@ -602,7 +660,7 @@ export const runDerivedRebuildProbe = async (
 
     if (mode === "rows") {
       yield* rawEdit(database, BookmarkProjectionTable.tableName, (store) =>
-        store.delete("fox"),
+        store.delete([String(storeId), "fox"]),
       )
     } else if (mode === "ledger") {
       yield* rawEdit(database, ProgressTable.tableName, (store) =>
@@ -615,10 +673,11 @@ export const runDerivedRebuildProbe = async (
     }
 
     const secondScope = yield* Scope.make()
-    const second = yield* makeProjection(
-      BookmarkProjectionDomain,
-      options,
-    ).pipe(Effect.provideService(Scope.Scope, secondScope))
+    const second = yield* makeProjection(BookmarkProjectionDomain, {
+      ...(yield* projectionOptions(database, journalDatabase, storeId).pipe(
+        Effect.provideService(Scope.Scope, secondScope),
+      )),
+    }).pipe(Effect.provideService(Scope.Scope, secondScope))
     yield* second.started
     const status = yield* second.status
     let rows: ReadonlyArray<{
@@ -663,10 +722,10 @@ export const runDerivedRebuildProbe = async (
 }
 
 const legacyProjectionSchema = IndexedDbDatabase.make(
-  IndexedDbVersion.make(BookmarkProjectionTable, LegacyProgressTable),
+  IndexedDbVersion.make(LegacyBookmarkTable, LegacyProgressTable),
   (api) =>
     Effect.gen(function* () {
-      yield* api.createObjectStore(BookmarkProjectionTable.tableName)
+      yield* api.createObjectStore(LegacyBookmarkTable.tableName)
       yield* api.createObjectStore(LegacyProgressTable.tableName)
       yield* api.createIndex(LegacyProgressTable.tableName, "byNamespace")
     }),
@@ -690,7 +749,7 @@ export const runMigrationStageProbe = async (label: string) => {
     yield* Effect.gen(function* () {
       const qb = yield* legacyProjectionSchema.getQueryBuilder
       yield* qb
-        .from(BookmarkProjectionTable.tableName)
+        .from(LegacyBookmarkTable.tableName)
         .upsert({ characterId: "fox", createdAt: new Date(1) })
       yield* qb.from(LegacyProgressTable.tableName).upsert({
         namespace: storeId,
@@ -717,10 +776,11 @@ export const runMigrationProbe = async (label: string) => {
   const storeId = EventLogMessage.StoreId.make("bookmarks:migration")
   const program = Effect.gen(function* () {
     const projectionScope = yield* Scope.make()
-    const projection = yield* makeProjection(
-      BookmarkProjectionDomain,
-      projectionOptions(database, journalDatabase, storeId),
-    ).pipe(Effect.provideService(Scope.Scope, projectionScope))
+    const projection = yield* makeProjection(BookmarkProjectionDomain, {
+      ...(yield* projectionOptions(database, journalDatabase, storeId).pipe(
+        Effect.provideService(Scope.Scope, projectionScope),
+      )),
+    }).pipe(Effect.provideService(Scope.Scope, projectionScope))
     const rows = yield* projection.read
     const status = yield* projection.status
     const inspected = yield* inspectProjection(database, storeId)
@@ -785,10 +845,17 @@ const probeOptions = (
   journalDatabase: string,
   storeId: EventLogMessage.StoreId,
   storage: KeyValueStore.KeyValueStore,
-) => ({
-  ...projectionOptions(database, journalDatabase, storeId),
-  resetGate: discardGate(replicaAddressForDatabase(journalDatabase), storage),
-})
+) =>
+  Effect.map(
+    projectionOptions(database, journalDatabase, storeId),
+    (options) => ({
+      ...options,
+      resetGate: discardGate(
+        replicaAddressForDatabase(journalDatabase),
+        storage,
+      ),
+    }),
+  )
 
 const sessionOptions = (label: string) => ({
   database: `p03b-projection-${label}`,
@@ -818,12 +885,12 @@ const openSession = async (
     const journal = Context.get(journalContext, EventJournal.EventJournal)
     const projection = yield* makeProjection(
       BookmarkProjectionDomain,
-      probeOptions(
+      yield* probeOptions(
         options.database,
         options.journalDatabase,
         options.storeId,
         storage,
-      ),
+      ).pipe(Effect.provideService(Scope.Scope, scope)),
     ).pipe(Effect.provideService(Scope.Scope, scope))
     yield* projection.started
     sessions.set(key, {
@@ -1095,9 +1162,19 @@ const openReplicaProgram = (label: string) =>
     const scope = yield* Scope.make()
     const userId = label
     const platform = replicaPlatform(window.location.origin)
+    const projectionDatabase = platform.resolveAddress("projection").database
     const context = yield* Layer.buildWithScope(
       BookmarkProjectionReplica.layer(
         Layer.succeed(BrowserReplica.Owner, { userId, platform }),
+      ).pipe(
+        Layer.provide(
+          Layer.effect(
+            AccountProjection,
+            makeAccountProjection({
+              database: projectionDatabase,
+            }).pipe(Effect.provideService(Scope.Scope, scope)),
+          ),
+        ),
       ),
       scope,
     )
@@ -1108,7 +1185,6 @@ const openReplicaProgram = (label: string) =>
     const journalDatabase = platform.resolveAddress(
       BookmarksDescriptor.resource.journalDatabase(userId),
     ).database
-    const projectionDatabase = platform.resolveAddress("projection").database
     replicaProbes.set(label, {
       scope,
       userId,
@@ -1260,19 +1336,19 @@ export const replicaResumeProbe = async (label: string) => {
   return { closed, consumed, reopened }
 }
 
-// --- Explicit P03b v2 -> v3 additive reset-store migration ------------------
+// --- Explicit P03a v2 -> P03c v4 namespaced account-schema migration --------
 
 // A genuine native v2 database: the real v1 -> v2 chain, without the P03b v3
-// step, so the upgrade under test is exactly the additive reset store.
+// step, so the upgrade under test is exactly the namespaced account store.
 const v2ProjectionSchema = IndexedDbDatabase.make(
-  IndexedDbVersion.make(BookmarkProjectionTable, LegacyProgressTable),
+  IndexedDbVersion.make(LegacyBookmarkTable, LegacyProgressTable),
   (api) =>
     Effect.gen(function* () {
-      yield* api.createObjectStore(BookmarkProjectionTable.tableName)
+      yield* api.createObjectStore(LegacyBookmarkTable.tableName)
       yield* api.createObjectStore(LegacyProgressTable.tableName)
       yield* api.createIndex(LegacyProgressTable.tableName, "byNamespace")
     }),
-).add(BookmarkProjectionVersionV2, (fromApi, toApi) =>
+).add(AccountProjectionVersionV2, (fromApi, toApi) =>
   Effect.gen(function* () {
     yield* fromApi.from(LegacyProgressTable.tableName).clear
     yield* toApi.createObjectStore(ProjectionMetaTable.tableName)
@@ -1298,7 +1374,7 @@ export const runV2StageProbe = async (label: string) => {
     yield* Effect.gen(function* () {
       const qb = yield* v2ProjectionSchema.getQueryBuilder
       yield* qb
-        .from(BookmarkProjectionTable.tableName)
+        .from(LegacyBookmarkTable.tableName)
         .upsert({ characterId: "fox", createdAt: new Date(1) })
       yield* qb.from(ProgressTable.tableName).upsert({
         namespace: storeId,
@@ -1329,7 +1405,7 @@ export const runV2StageProbe = async (label: string) => {
   return Effect.runPromise(program)
 }
 
-/** Open v3 and assert the additive control store does not rebuild v2 rows. */
+/** Open v4 and assert the namespaced store rebuilds only derived v2 rows. */
 export const runV2UpgradeProbe = async (label: string) => {
   const journalDatabase = `p03b-v2-journal-${label}`
   const database = `p03b-v2-projection-${label}`
@@ -1343,7 +1419,9 @@ export const runV2UpgradeProbe = async (label: string) => {
     const storage = Context.get(storageContext, KeyValueStore.KeyValueStore)
     const projection = yield* makeProjection(
       BookmarkProjectionDomain,
-      probeOptions(database, journalDatabase, storeId, storage),
+      yield* probeOptions(database, journalDatabase, storeId, storage).pipe(
+        Effect.provideService(Scope.Scope, scope),
+      ),
     ).pipe(Effect.provideService(Scope.Scope, scope))
     const rows = yield* projection.read
     const status = yield* projection.status
@@ -1356,6 +1434,566 @@ export const runV2UpgradeProbe = async (label: string) => {
       generation: inspected.meta[0]?.generation,
       ledger: inspected.ledger.length,
       reset: inspected.reset.length,
+    }
+  })
+  return Effect.runPromise(program)
+}
+
+// ---------------------------------------------------------------------------
+// P03c: one account owner, versionchange/reload policy, and same-table
+// per-resource isolation with real Chromium IndexedDB.
+// ---------------------------------------------------------------------------
+
+interface LifecycleSession {
+  readonly scope: Scope.Closeable
+  readonly owner: ProjectionDatabase<typeof AccountProjectionVersion>
+  readonly projection: ProjectionService<Bookmark>
+}
+
+const lifecycleSessions = new Map<string, LifecycleSession>()
+const higherSessions = new Map<string, Scope.Closeable>()
+const legacyConnections = new Map<string, Scope.Closeable>()
+
+const lifecycleDatabase = (label: string) => `p03c-lifecycle-${label}`
+const lifecycleJournal = (label: string) => `p03c-lifecycle-journal-${label}`
+const lifecycleStore = (label: string) =>
+  EventLogMessage.StoreId.make(`bookmarks:lifecycle-${label}`)
+
+const outcomeTagOf = (exit: Exit.Exit<unknown, unknown>): string => {
+  if (Exit.isSuccess(exit)) return "success"
+  const typed = Cause.findErrorOption(exit.cause)
+  if (typed._tag === "Some")
+    return String((typed.value as { readonly _tag?: unknown })._tag)
+  const defect = Cause.findDefect(exit.cause)
+  if (defect._tag === "Success")
+    return String((defect.success as { readonly _tag?: unknown })._tag)
+  return "cause"
+}
+
+const deleteDatabaseProbe = (name: string) =>
+  Effect.callback<"deleted" | "blocked" | "error">((resume) => {
+    const request = indexedDB.deleteDatabase(name)
+    request.onsuccess = () => resume(Effect.succeed("deleted"))
+    request.onblocked = () => resume(Effect.succeed("blocked"))
+    request.onerror = () => resume(Effect.succeed("error"))
+  })
+
+/** Open the account owner at the shipped schema and write one bookmark. */
+export const openLifecycleProbe = async (label: string) => {
+  const program = Effect.gen(function* () {
+    const scope = yield* Scope.make()
+    const storageContext = yield* Layer.buildWithScope(
+      BrowserKeyValueStore.layerLocalStorage,
+      scope,
+    )
+    const storage = Context.get(storageContext, KeyValueStore.KeyValueStore)
+    const journalDatabase = lifecycleJournal(label)
+    const journalContext = yield* Layer.buildWithScope(
+      localProjection.journal(journalDatabase),
+      scope,
+    )
+    const journal = Context.get(journalContext, EventJournal.EventJournal)
+    const owner = yield* projectionOwner(lifecycleDatabase(label)).pipe(
+      Effect.provideService(Scope.Scope, scope),
+    )
+    const projection = yield* makeProjection(BookmarkProjectionDomain, {
+      database: owner,
+      journalDatabase,
+      storeId: lifecycleStore(label),
+      journal: localProjection.journal,
+      resetGate: discardGate(
+        replicaAddressForDatabase(journalDatabase),
+        storage,
+      ),
+    }).pipe(Effect.provideService(Scope.Scope, scope))
+    yield* projection.started
+    yield* writeCrashEntries(journal, [{ characterId: "fox", msecs: 1 }])
+    yield* projection.reconcile
+    lifecycleSessions.set(label, {
+      scope,
+      owner,
+      projection,
+    })
+    const status = yield* projection.status
+    const session = yield* owner.session
+    const read = yield* Effect.exit(projection.read)
+    return {
+      status: status._tag,
+      session: session._tag,
+      rows: Exit.isSuccess(read)
+        ? read.value.map((row) => row.characterId)
+        : [],
+    }
+  })
+  return Effect.runPromise(program)
+}
+
+export const lifecycleStateProbe = async (label: string) => {
+  const session = requireEntry(lifecycleSessions, label, "lifecycle")
+  const program = Effect.gen(function* () {
+    const status = yield* session.projection.status
+    const read = yield* Effect.exit(session.projection.read)
+    const owner = yield* session.owner.session
+    return {
+      status: status._tag,
+      reason: status._tag === "reloadRequired" ? status.reason._tag : undefined,
+      newVersion:
+        status._tag === "reloadRequired" &&
+        status.reason._tag === "VersionChange"
+          ? status.reason.newVersion
+          : undefined,
+      session: owner._tag,
+      readTag: outcomeTagOf(read),
+      rows: Exit.isSuccess(read)
+        ? read.value.map((row) => ({
+            id: row.characterId,
+            createdAt: row.createdAt.getTime(),
+          }))
+        : [],
+    }
+  })
+  return Effect.runPromise(program)
+}
+
+export const closeLifecycleProbe = async (label: string) => {
+  const session = lifecycleSessions.get(label)
+  if (session === undefined) return false
+  lifecycleSessions.delete(label)
+  await Effect.runPromise(Scope.close(session.scope, Exit.void))
+  return true
+}
+
+/** Open a test-only higher version through the guarded account owner. */
+export const openHigherLifecycleProbe = async (
+  label: string,
+  version: 5 | 6,
+) => {
+  const key = `${label}:${version}`
+  const program = Effect.gen(function* () {
+    const scope = yield* Scope.make()
+    const owner = yield* makeProjectionDatabase({
+      database: lifecycleDatabase(label),
+      schema: p03cSchema(version),
+      indexedDb: IndexedDb.layerWindow,
+    }).pipe(Effect.provideService(Scope.Scope, scope))
+    const result = yield* Effect.exit(owner.acquire)
+    const session = yield* owner.session
+    higherSessions.set(key, scope)
+    return {
+      ok: Exit.isSuccess(result),
+      tag: outcomeTagOf(result),
+      session: session._tag,
+      reason:
+        session._tag === "ReloadRequired" ? session.reason._tag : undefined,
+    }
+  })
+  return Effect.runPromise(program)
+}
+
+export const closeHigherLifecycleProbe = async (
+  label: string,
+  version: 5 | 6,
+) => {
+  const key = `${label}:${version}`
+  const scope = higherSessions.get(key)
+  if (scope === undefined) return false
+  higherSessions.delete(key)
+  await Effect.runPromise(Scope.close(scope, Exit.void))
+  return true
+}
+
+/** Hold a v4 connection with no versionchange handler (older deployed code). */
+export const openLegacyConnectionProbe = async (label: string) => {
+  const program = Effect.gen(function* () {
+    const scope = yield* Scope.make()
+    const context = yield* Layer.buildWithScope(
+      AccountProjectionSchema.layer(lifecycleDatabase(label)).pipe(
+        Layer.provide(IndexedDb.layerWindow),
+      ),
+      scope,
+    )
+    // Hold the connection outside any Effect.provide scope.
+    yield* AccountProjectionSchema.getQueryBuilder.pipe(
+      Effect.provideService(
+        IndexedDbDatabase.IndexedDbDatabase,
+        Context.get(context, IndexedDbDatabase.IndexedDbDatabase),
+      ),
+    )
+    legacyConnections.set(label, scope)
+    return true
+  })
+  return Effect.runPromise(program)
+}
+
+export const closeLegacyConnectionProbe = async (label: string) => {
+  const scope = legacyConnections.get(label)
+  if (scope === undefined) return false
+  legacyConnections.delete(label)
+  await Effect.runPromise(Scope.close(scope, Exit.void))
+  return true
+}
+
+const memoryResetGate = () => {
+  let scheduled = false
+  return {
+    gate: {
+      request: Effect.sync(() => {
+        scheduled = true
+      }),
+      scheduled: Effect.sync(() => scheduled),
+    },
+    complete: () => {
+      scheduled = false
+    },
+  }
+}
+
+/** Two independent resources on one physical row table, reset/rebuild in A. */
+export const runIsolationProbe = async (label: string) => {
+  const database = `p03c-isolation-${label}`
+  const journalDatabaseA = `p03c-isolation-journal-a-${label}`
+  const journalDatabaseB = `p03c-isolation-journal-b-${label}`
+  const storeA = EventLogMessage.StoreId.make(`bookmarks:isolation-a-${label}`)
+  const storeB = EventLogMessage.StoreId.make(`bookmarks:isolation-b-${label}`)
+  const reset = memoryResetGate()
+  const program = Effect.gen(function* () {
+    const scope = yield* Scope.make()
+    const journalA = yield* Effect.map(
+      Layer.buildWithScope(localProjection.journal(journalDatabaseA), scope),
+      (context) => Context.get(context, EventJournal.EventJournal),
+    )
+    const journalB = yield* Effect.map(
+      Layer.buildWithScope(localProjection.journal(journalDatabaseB), scope),
+      (context) => Context.get(context, EventJournal.EventJournal),
+    )
+    const owner = yield* projectionOwner(database).pipe(
+      Effect.provideService(Scope.Scope, scope),
+    )
+    const a = yield* makeProjection(BookmarkProjectionDomain, {
+      database: owner,
+      journalDatabase: journalDatabaseA,
+      storeId: storeA,
+      journal: localProjection.journal,
+      resetGate: reset.gate,
+    }).pipe(Effect.provideService(Scope.Scope, scope))
+    const b = yield* makeProjection(BookmarkProjectionDomain, {
+      database: owner,
+      journalDatabase: journalDatabaseB,
+      storeId: storeB,
+      journal: localProjection.journal,
+    }).pipe(Effect.provideService(Scope.Scope, scope))
+    yield* writeCrashEntries(journalA, [{ characterId: "fox", msecs: 1 }])
+    yield* writeCrashEntries(journalB, [{ characterId: "bear", msecs: 2 }])
+    yield* a.reconcile
+    yield* b.reconcile
+
+    // Corrupt only A's derived rows through a second real connection.
+    yield* withProjectionSchema(database, (qb) =>
+      BookmarkProjectionTable.clear(qb, storeA).pipe(Effect.orDie),
+    )
+    yield* a.reconcile
+    const afterRebuild = {
+      a: (yield* a.read).map((row) => row.characterId),
+      b: (yield* b.read).map((row) => row.characterId),
+    }
+
+    const resetOutcome = yield* a.reset
+    const fencedA = yield* Effect.exit(a.read)
+    const resetRows = yield* withProjectionSchema(database, (qb) =>
+      BookmarkProjectionTable.read(qb, storeA),
+    )
+    const resetRowsB = yield* withProjectionSchema(database, (qb) =>
+      BookmarkProjectionTable.read(qb, storeB),
+    )
+    // Resource B keeps materializing while resource A is reset-pending.
+    yield* writeCrashEntries(journalB, [{ characterId: "wolf", msecs: 3 }])
+    yield* b.reconcile
+    const bAfter = (yield* b.read).map((row) => row.characterId).sort()
+    const bStatus = (yield* b.status)._tag
+    const databases = yield* Effect.promise(
+      () => indexedDB.databases?.() ?? Promise.resolve([]),
+    )
+    yield* Scope.close(scope, Exit.void)
+    return {
+      afterRebuild,
+      resetOutcome,
+      fencedA: outcomeTagOf(fencedA),
+      resetRowsA: resetRows.map((row) => row.characterId),
+      resetRowsB: resetRowsB.map((row) => row.characterId),
+      bAfter,
+      bStatus,
+      databasePresent: databases.some((entry) => entry.name === database),
+    }
+  })
+  return Effect.runPromise(program)
+}
+
+/** Account A disposes its owner; account B works; A journal keys survive. */
+export const runAccountSwitchProbe = async (label: string) => {
+  const databaseA = `p03c-switch-a-${label}`
+  const databaseB = `p03c-switch-b-${label}`
+  const journalDatabaseA = `p03c-switch-journal-a-${label}`
+  const journalDatabaseB = `p03c-switch-journal-b-${label}`
+  const storeA = EventLogMessage.StoreId.make(`bookmarks:switch-a-${label}`)
+  const storeB = EventLogMessage.StoreId.make(`bookmarks:switch-b-${label}`)
+  const storage = window.localStorage
+  const addressA = replicaAddressForDatabase(journalDatabaseA)
+  storage.setItem(addressA.remoteIdKey, "checkpoint-a")
+  storage.setItem(addressA.discardKey, "pending-a")
+  const program = Effect.gen(function* () {
+    const scope = yield* Scope.make()
+    const journalA = yield* Effect.map(
+      Layer.buildWithScope(localProjection.journal(journalDatabaseA), scope),
+      (context) => Context.get(context, EventJournal.EventJournal),
+    )
+    const ownerA = yield* projectionOwner(databaseA).pipe(
+      Effect.provideService(Scope.Scope, scope),
+    )
+    const projectionA = yield* makeProjection(BookmarkProjectionDomain, {
+      database: ownerA,
+      journalDatabase: journalDatabaseA,
+      storeId: storeA,
+      journal: localProjection.journal,
+    }).pipe(Effect.provideService(Scope.Scope, scope))
+    yield* writeCrashEntries(journalA, [{ characterId: "fox", msecs: 1 }])
+    yield* projectionA.reconcile
+    const aRows = (yield* projectionA.read).map((row) => row.characterId)
+    yield* Scope.close(scope, Exit.void)
+    const sessionAfterDispose = yield* ownerA.session
+
+    const deleteResult = yield* deleteDatabaseProbe(databaseA)
+
+    const scopeB = yield* Scope.make()
+    const journalB = yield* Effect.map(
+      Layer.buildWithScope(localProjection.journal(journalDatabaseB), scopeB),
+      (context) => Context.get(context, EventJournal.EventJournal),
+    )
+    const ownerB = yield* projectionOwner(databaseB).pipe(
+      Effect.provideService(Scope.Scope, scopeB),
+    )
+    const projectionB = yield* makeProjection(BookmarkProjectionDomain, {
+      database: ownerB,
+      journalDatabase: journalDatabaseB,
+      storeId: storeB,
+      journal: localProjection.journal,
+    }).pipe(Effect.provideService(Scope.Scope, scopeB))
+    yield* writeCrashEntries(journalB, [{ characterId: "bear", msecs: 2 }])
+    yield* projectionB.reconcile
+    const bRows = (yield* projectionB.read).map((row) => row.characterId)
+    yield* Scope.close(scopeB, Exit.void)
+    return {
+      aRows,
+      bRows,
+      sessionAfterDispose: sessionAfterDispose._tag,
+      deleteResult,
+      checkpointKept: storage.getItem(addressA.remoteIdKey) === "checkpoint-a",
+      pendingKept: storage.getItem(addressA.discardKey) === "pending-a",
+      databasesDiffer: databaseA !== databaseB,
+    }
+  })
+  return Effect.runPromise(program)
+}
+
+/** A data-level repair leaves the native database and journal intact. */
+export const runDataRepairProbe = async (label: string) => {
+  const database = `p03c-repair-${label}`
+  const journalDatabase = `p03c-repair-journal-${label}`
+  const storeId = EventLogMessage.StoreId.make(`bookmarks:repair-${label}`)
+  const program = Effect.gen(function* () {
+    const scope = yield* Scope.make()
+    const journal = yield* Effect.map(
+      Layer.buildWithScope(localProjection.journal(journalDatabase), scope),
+      (context) => Context.get(context, EventJournal.EventJournal),
+    )
+    const owner = yield* projectionOwner(database).pipe(
+      Effect.provideService(Scope.Scope, scope),
+    )
+    const projection = yield* makeProjection(BookmarkProjectionDomain, {
+      database: owner,
+      journalDatabase,
+      storeId,
+      journal: localProjection.journal,
+    }).pipe(Effect.provideService(Scope.Scope, scope))
+    yield* writeCrashEntries(journal, [{ characterId: "fox", msecs: 1 }])
+    yield* projection.reconcile
+    // Corrupt the derived identity row through another real connection.
+    yield* withProjectionSchema(database, (qb) =>
+      Effect.callback<void, Error>((resume) => {
+        const tx = qb.database.current.transaction(
+          [ProjectionMetaTable.tableName],
+          "readwrite",
+        )
+        tx.objectStore(ProjectionMetaTable.tableName).put({
+          namespace: String(storeId),
+        })
+        tx.oncomplete = () => resume(Effect.void)
+        tx.onerror = () =>
+          resume(Effect.fail(tx.error ?? new Error("raw put failed")))
+      }),
+    )
+    const repaired = yield* projection.repair({
+      binding: bindingToken({ database, journalDatabase, storeId }),
+    })
+    const rows = (yield* projection.read).map((row) => row.characterId)
+    const journalEntries = (yield* journal.entries).length
+    const databases = yield* Effect.promise(
+      () => indexedDB.databases?.() ?? Promise.resolve([]),
+    )
+    yield* Scope.close(scope, Exit.void)
+    return {
+      repaired: repaired._tag,
+      rows,
+      journalEntries,
+      databasePresent: databases.some((entry) => entry.name === database),
+    }
+  })
+  return Effect.runPromise(program)
+}
+
+// ---------------------------------------------------------------------------
+// P03c review: owner disposal while the first native open is still pending.
+// Scheduling is injected through a public IDB factory facade; this is not an
+// OS crash, power loss, or real "blocked" arbitration claim.
+// ---------------------------------------------------------------------------
+
+interface FacadeRequest extends EventTarget {
+  result: IDBDatabase | undefined
+  error: DOMException | null
+  transaction: IDBTransaction | null
+  onblocked: ((event: Event) => void) | null
+  onerror: ((event: Event) => void) | null
+  onupgradeneeded: ((event: Event) => void) | null
+  onsuccess: ((event: Event) => void) | null
+}
+
+const makePendingRequestFacade = () => {
+  class FakeRequest extends EventTarget implements FacadeRequest {
+    result: IDBDatabase | undefined = undefined
+    error: DOMException | null = null
+    transaction: IDBTransaction | null = null
+    onblocked: ((event: Event) => void) | null = null
+    onerror: ((event: Event) => void) | null = null
+    onupgradeneeded: ((event: Event) => void) | null = null
+    onsuccess: ((event: Event) => void) | null = null
+    dispatch(type: string, details: Record<string, unknown> = {}) {
+      const event = new Event(type)
+      Object.defineProperty(event, "target", { value: this })
+      Object.assign(event, details)
+      const handler = (this as unknown as Record<string, unknown>)[`on${type}`]
+      if (typeof handler === "function") handler.call(this, event)
+      this.dispatchEvent(event)
+    }
+  }
+  const pending: Array<{
+    readonly name: string
+    readonly version: number | undefined
+    readonly fake: FakeRequest
+  }> = []
+  const closes = { count: 0 }
+  const factory = {
+    open: (name: string, version?: number) => {
+      const fake = new FakeRequest()
+      pending.push({ name, version, fake })
+      return fake as unknown as IDBOpenDBRequest
+    },
+    deleteDatabase: (name: string) => indexedDB.deleteDatabase(name),
+    cmp: (first: IDBValidKey, second: IDBValidKey) =>
+      indexedDB.cmp(first, second),
+    databases: () => Promise.resolve([]),
+  } as unknown as IDBFactory
+  const wrapClose = (db: IDBDatabase) => {
+    const close = db.close.bind(db)
+    db.close = () => {
+      closes.count += 1
+      close()
+    }
+  }
+  const release = () => {
+    const next = pending.shift()
+    if (next === undefined) return
+    const real =
+      next.version === undefined
+        ? indexedDB.open(next.name)
+        : indexedDB.open(next.name, next.version)
+    real.onupgradeneeded = (event) => {
+      next.fake.result = real.result
+      next.fake.transaction = real.transaction
+      wrapClose(real.result)
+      next.fake.dispatch("upgradeneeded", {
+        oldVersion: event.oldVersion,
+        newVersion: event.newVersion,
+      })
+    }
+    real.onsuccess = () => {
+      next.fake.result = real.result
+      next.fake.transaction = null
+      next.fake.dispatch("success")
+    }
+    real.onerror = () => {
+      next.fake.error = real.error
+      next.fake.dispatch("error")
+    }
+    real.onblocked = () => {
+      next.fake.dispatch("blocked")
+    }
+  }
+  return { factory, closes, release }
+}
+
+export const runPendingReleaseProbe = async (label: string) => {
+  const database = `p03c-pending-release-${label}`
+  const facade = makePendingRequestFacade()
+  const program = Effect.gen(function* () {
+    const scope = yield* Scope.make()
+    const owner = yield* makeProjectionDatabase({
+      database,
+      schema: AccountProjectionSchema,
+      indexedDb: Layer.succeed(
+        IndexedDb.IndexedDb,
+        IndexedDb.make({ indexedDB: facade.factory, IDBKeyRange }),
+      ),
+    }).pipe(Effect.provideService(Scope.Scope, scope))
+    const waiter = yield* Effect.forkChild(owner.acquire)
+    // Wait until the owner publishes Opening, then dispose it while the native
+    // open request is still pending.
+    yield* Effect.retry(
+      Effect.flatMap(owner.session, (session) =>
+        session._tag === "Opening"
+          ? Effect.void
+          : Effect.fail("owner not opening"),
+      ),
+      { schedule: Schedule.spaced("10 millis"), times: 100 },
+    )
+    yield* Scope.close(scope, Exit.void)
+    const sessionAfterDispose = yield* owner.session
+    const acquire = yield* owner.acquire.pipe(
+      Effect.exit,
+      Effect.timeoutOption("500 millis"),
+    )
+    const waiterSettled = yield* Fiber.await(waiter).pipe(
+      Effect.timeoutOption("500 millis"),
+    )
+    // Release the actual native request only after disposal.
+    facade.release()
+    yield* Effect.retry(
+      Effect.sync(() => facade.closes.count > 0).pipe(
+        Effect.flatMap((closed) =>
+          closed ? Effect.void : Effect.fail("late connection not closed"),
+        ),
+      ),
+      { schedule: Schedule.spaced("10 millis"), times: 100 },
+    )
+    const deleteResult = yield* deleteDatabaseProbe(database)
+    return {
+      sessionAfterDispose: sessionAfterDispose._tag,
+      acquire: acquire._tag === "None" ? "hung" : outcomeTagOf(acquire.value),
+      waiter:
+        waiterSettled._tag === "None"
+          ? "hung"
+          : outcomeTagOf(waiterSettled.value),
+      lateConnectionClosed: facade.closes.count > 0,
+      deleteResult,
+      sessionAfterLate: (yield* owner.session)._tag,
     }
   })
   return Effect.runPromise(program)

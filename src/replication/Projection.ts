@@ -1,6 +1,4 @@
 import {
-  type IndexedDb,
-  IndexedDbDatabase,
   IndexedDbQueryBuilder,
   IndexedDbTable,
   type IndexedDbVersion,
@@ -23,10 +21,34 @@ import { makeJournalHintStream } from "../sync/JournalHints.ts"
 import { conflictsFor } from "./JournalReplay.ts"
 import {
   PROJECTION_RESET_PHASES,
+  ProjectionError,
   ProjectionResetPending,
   ProjectionWriteGate,
+  type ProjectionResetGate,
   type ProjectionResetPhase,
 } from "./ProjectionGate.ts"
+export {
+  ProjectionError,
+  type ProjectionOperation,
+  type ProjectionResetGate,
+} from "./ProjectionGate.ts"
+import {
+  type ProjectionDatabase,
+  ProjectionSessionError,
+  type ProjectionSession,
+  type ReloadReason,
+  unavailableSession,
+} from "./ProjectionDatabase.ts"
+
+export { ProjectionSessionError } from "./ProjectionDatabase.ts"
+export type {
+  ProjectionDatabase,
+  ProjectionSession,
+  ProjectionSchema,
+  ReloadReason,
+  SessionFailureReason,
+  UnavailableSession,
+} from "./ProjectionDatabase.ts"
 
 export {
   ProjectionResetPending,
@@ -110,23 +132,6 @@ export type ProjectionResetRow = Schema.Schema.Type<
   typeof ProjectionResetTable.tableSchema
 >
 
-export type ProjectionOperation =
-  | "open"
-  | "journal"
-  | "apply"
-  | "transaction"
-  | "read"
-  | "invalidate"
-  | "loop"
-  | "cas"
-  | "integrity"
-  | "reset"
-
-export class ProjectionError extends Data.TaggedError("ProjectionError")<{
-  readonly operation: ProjectionOperation
-  readonly cause: unknown
-}> {}
-
 /** A defect raised when a query reads a projection whose materialization failed. */
 export class ProjectionUnavailable extends Data.TaggedError(
   "ProjectionUnavailable",
@@ -201,6 +206,12 @@ export type ProjectionStatus =
       readonly journalEntries: number
       readonly journalScans: number
     }
+  /**
+   * The shared account connection is gone or unusable. Reads and writes are
+   * fenced until the page reloads with matching code; no automatic retry.
+   */
+  | { readonly _tag: "reloadRequired"; readonly reason: ReloadReason }
+  | { readonly _tag: "released" }
 
 export type ReactivityKeys =
   | ReadonlyArray<unknown>
@@ -226,24 +237,180 @@ export interface ProjectionIntegrity {
  */
 
 /**
- * Structural slice of an `IndexedDbSchema` used by the seam. A migration chain
- * (`make(...).add(...)`) is assignable, so P02 caches can upgrade natively.
+ * Minimal generic capability the engine needs over a resource-namespaced row
+ * store: transaction membership plus a clear that can only touch the bound
+ * resource's namespace. `domain.tables` is not a safe clear boundary once two
+ * resources share a physical row table.
  */
-export interface ProjectionSchema<
+export interface ProjectionRowStore<
   Version extends IndexedDbVersion.AnyWithProps,
 > {
-  readonly layer: (
-    databaseName: string,
-  ) => Layer.Layer<
-    IndexedDbDatabase.IndexedDbDatabase,
-    IndexedDbDatabase.IndexedDbDatabaseError,
-    IndexedDb.IndexedDb
+  readonly table: TableName<Version>
+  readonly clear: (
+    qb: IndexedDbQueryBuilder.IndexedDbQueryBuilder<Version>,
+    namespace: EventLogMessage.StoreId,
+  ) => Effect.Effect<void, ProjectionError>
+}
+
+/** Storage field reserved by `namespacedTable` for the bound resource key. */
+export const RESERVED_PROJECTION_FIELD = "namespace"
+
+/** Descriptive construction error for an adapter-incompatible row schema. */
+export class ProjectionTableConfigError extends Data.TaggedError(
+  "ProjectionTableConfigError",
+)<{
+  readonly table: string
+  readonly field: string
+}> {
+  override readonly message = `projection table ${this.table} reserves row field "${this.field}" for the bound resource namespace`
+}
+
+export interface NamespacedRows<
+  Name extends string,
+  Row,
+  Key extends IDBValidKey,
+> extends ProjectionRowStore<IndexedDbVersion.AnyWithProps> {
+  readonly table: Name
+  /** Native store name, composed into the account schema. */
+  readonly tableName: Name
+  /** Native table descriptor to compose into the account schema version. */
+  readonly definition: IndexedDbTable.IndexedDbTable<
+    Name,
+    Schema.Struct<any>,
+    { readonly byNamespace: "namespace" },
+    ReadonlyArray<"namespace" | Key>,
+    false
   >
-  readonly getQueryBuilder: Effect.Effect<
-    IndexedDbQueryBuilder.IndexedDbQueryBuilder<Version>,
-    never,
-    IndexedDbDatabase.IndexedDbDatabase
-  >
+  readonly read: (
+    qb: IndexedDbQueryBuilder.IndexedDbQueryBuilder<any>,
+    namespace: EventLogMessage.StoreId,
+  ) => Effect.Effect<ReadonlyArray<Row>, ProjectionError>
+  readonly lookup: (
+    qb: IndexedDbQueryBuilder.IndexedDbQueryBuilder<any>,
+    namespace: EventLogMessage.StoreId,
+    key: IDBValidKey,
+  ) => Effect.Effect<Row | undefined, ProjectionError>
+  readonly write: (
+    qb: IndexedDbQueryBuilder.IndexedDbQueryBuilder<any>,
+    namespace: EventLogMessage.StoreId,
+    row: Row,
+  ) => Effect.Effect<void, ProjectionError>
+  readonly remove: (
+    qb: IndexedDbQueryBuilder.IndexedDbQueryBuilder<any>,
+    namespace: EventLogMessage.StoreId,
+    key: IDBValidKey,
+  ) => Effect.Effect<void, ProjectionError>
+}
+
+/**
+ * Wraps one domain row schema with the bound resource namespace. The wrapper
+ * reuses the existing Model row schema unchanged and adds only the namespace
+ * field, a compound native key `[namespace, key]`, and a `byNamespace` index.
+ * Reads, writes, deletes, and clears are always namespace-scoped, so a rebuild
+ * or reset of one resource cannot delete or serve another resource's rows in
+ * the same physical table.
+ *
+ * `namespace` is reserved storage metadata: a Model row schema may not declare
+ * its own `namespace` field, because it would overwrite the bound resource key
+ * on write (and be stripped from reads). The adapter-specific generic rejects
+ * that schema at compile time and the runtime guard rejects untyped callers;
+ * the Model schema itself is never changed.
+ */
+export const namespacedTable = <
+  Fields extends Schema.Struct.Fields & {
+    readonly namespace?: never
+  },
+  const Name extends string,
+  const Key extends keyof Fields & string,
+>(options: {
+  readonly name: Name
+  readonly schema: Schema.Struct<Fields>
+  readonly key: Key
+}): NamespacedRows<Name, Schema.Schema.Type<Schema.Struct<Fields>>, Key> => {
+  if (RESERVED_PROJECTION_FIELD in options.schema.fields)
+    throw new ProjectionTableConfigError({
+      table: options.name,
+      field: RESERVED_PROJECTION_FIELD,
+    })
+  const definition = IndexedDbTable.make({
+    name: options.name,
+    schema: Schema.Struct({
+      namespace: Schema.String,
+      ...options.schema.fields,
+    }),
+    keyPath: ["namespace", options.key],
+    indexes: { byNamespace: "namespace" },
+  } as never) as unknown as NamespacedRows<
+    Name,
+    Schema.Schema.Type<Schema.Struct<Fields>>,
+    Key
+  >["definition"]
+  type Selection = { readonly namespace: string }
+  const namespaceOf = (namespace: EventLogMessage.StoreId): string =>
+    String(namespace)
+  const rowsOf = (rows: ReadonlyArray<Selection & object>) =>
+    rows.map(({ namespace: _namespace, ...row }) => row as never)
+  const tableOf = (qb: IndexedDbQueryBuilder.IndexedDbQueryBuilder<any>) =>
+    qb.from(options.name as never)
+  const read: NamespacedRows<
+    Name,
+    Schema.Schema.Type<Schema.Struct<Fields>>,
+    Key
+  >["read"] = (qb, namespace) =>
+    tableOf(qb)
+      .select("byNamespace" as never)
+      .equals(namespaceOf(namespace) as never)
+      .pipe(
+        Effect.mapBoth({
+          onSuccess: (rows: ReadonlyArray<Selection & object>) => rowsOf(rows),
+          onFailure: (cause) =>
+            new ProjectionError({ operation: "read", cause }),
+        }),
+      )
+  return {
+    table: options.name,
+    tableName: options.name,
+    definition,
+    clear: (qb, namespace) =>
+      tableOf(qb)
+        .delete("byNamespace" as never)
+        .equals(namespaceOf(namespace) as never)
+        .pipe(
+          Effect.mapError(
+            (cause) => new ProjectionError({ operation: "reset", cause }),
+          ),
+        ),
+    read,
+    lookup: (qb, namespace, key) =>
+      tableOf(qb)
+        .select()
+        .equals([namespaceOf(namespace), key] as never)
+        .pipe(
+          Effect.mapBoth({
+            onSuccess: (rows: ReadonlyArray<Selection & object>) =>
+              rowsOf(rows)[0],
+            onFailure: (cause) =>
+              new ProjectionError({ operation: "read", cause }),
+          }),
+        ),
+    write: (qb, namespace, row) =>
+      tableOf(qb)
+        .upsert({ namespace: namespaceOf(namespace), ...row } as never)
+        .pipe(
+          Effect.mapError(
+            (cause) => new ProjectionError({ operation: "apply", cause }),
+          ),
+        ),
+    remove: (qb, namespace, key) =>
+      tableOf(qb)
+        .delete()
+        .equals([namespaceOf(namespace), key] as never)
+        .pipe(
+          Effect.mapError(
+            (cause) => new ProjectionError({ operation: "apply", cause }),
+          ),
+        ),
+  }
 }
 
 /**
@@ -262,15 +429,13 @@ export interface ProjectionDomain<
   Row,
   Prepared,
 > {
-  /**
-   * Must declare every control table this engine uses: `ProgressTable`,
-   * `ProjectionMetaTable`, and `ProjectionResetTable`, plus the domain tables.
-   */
-  readonly schema: ProjectionSchema<Version>
   /** Bumped when derived rows/ledger need a rebuild. Persisted in meta. */
   readonly schemaVersion: number
-  /** Domain stores written by one materialization transaction (progress is added). */
-  readonly tables: ReadonlyArray<TableName<Version>>
+  /**
+   * Resource-namespaced row stores written by one materialization transaction.
+   * Control tables are added by the engine; a domain must never declare one.
+   */
+  readonly stores: ReadonlyArray<ProjectionRowStore<Version>>
   readonly isRelevant: (entry: EventJournal.Entry) => boolean
   readonly prepare: (
     input: ProjectionResolveInput,
@@ -282,28 +447,35 @@ export interface ProjectionDomain<
   }) => Effect.Effect<void, ProjectionError>
   readonly read: (
     qb: IndexedDbQueryBuilder.IndexedDbQueryBuilder<Version>,
+    storeId: EventLogMessage.StoreId,
   ) => Effect.Effect<ReadonlyArray<Row>, ProjectionError>
   /**
-   * Aggregate of every persisted field that affects a row. It detects derived
-   * rows deleted or corrupted behind the ledger's back. It is a heuristic for
-   * derived-state repair, never an authority or compaction-equivalence proof.
+   * Aggregate of every persisted field that affects a row in this resource's
+   * namespace. It detects derived rows deleted or corrupted behind the ledger's
+   * back. It is a heuristic for derived-state repair, never an authority or
+   * compaction-equivalence proof.
    */
   readonly integrity: (
     qb: IndexedDbQueryBuilder.IndexedDbQueryBuilder<Version>,
+    storeId: EventLogMessage.StoreId,
   ) => Effect.Effect<ProjectionIntegrity, ProjectionError>
   readonly reactivityKeys: (
     entries: ReadonlyArray<EventJournal.Entry>,
   ) => ReactivityKeys
 }
 
-export interface ProjectionOptions {
-  /** Account-scoped physical database for materialized rows and progress. */
-  readonly database: string
+export interface ProjectionOptions<
+  Version extends IndexedDbVersion.AnyWithProps,
+> {
+  /**
+   * One lazy account-scoped connection shared by every resource projection and
+   * its pre-commit write gate. Never per resource.
+   */
+  readonly database: ProjectionDatabase<Version>
   /** Physical journal database name, used for hints and the store lock. */
   readonly journalDatabase: string
-  /** Resource store identity; also namespaces progress rows (no separate option). */
+  /** Resource store identity; also namespaces rows, progress, meta, and reset. */
   readonly storeId: EventLogMessage.StoreId
-  readonly indexedDb: Layer.Layer<IndexedDb.IndexedDb>
   readonly journal: (
     database: string,
   ) => Layer.Layer<EventJournal.EventJournal, unknown>
@@ -322,25 +494,14 @@ export type ProjectionResetOutcome = {
   readonly phase: ProjectionResetPhase
 }
 
-/**
- * The marker half of the existing discard protocol. It is the same localStorage
- * key `discardIfScheduled` consumes; this seam never deletes the journal.
- */
-export interface ProjectionResetGate {
-  /** Idempotently publish the scheduled-discard marker. */
-  readonly request: Effect.Effect<void, ProjectionError>
-  /** Whether the marker is currently present. */
-  readonly scheduled: Effect.Effect<boolean, ProjectionError>
-}
-
 export interface ProjectionService<Row> {
-  /** Current materialized rows. Dies when unhealthy, blocked, or reset-pending. */
+  /** Current materialized rows. Dies when unhealthy, blocked, reset-pending, or the shared session is closed. */
   readonly read: Effect.Effect<ReadonlyArray<Row>>
   /** Emits after a durable projection commit. */
   readonly changes: Stream.Stream<void>
-  /** Emits materialization status changes, including failures. */
+  /** Emits materialization status changes, including failures and reload states. */
   readonly statusChanges: Stream.Stream<ProjectionStatus>
-  /** Emits only when the health tag changes (idle/ready/failed/blocked). */
+  /** Emits only when the health tag changes. */
   readonly healthChanges: Stream.Stream<void>
   readonly status: Effect.Effect<ProjectionStatus>
   /** Deterministically catch up. Never fails; failures become observable status. */
@@ -354,8 +515,49 @@ export interface ProjectionService<Row> {
    */
   readonly reset: Effect.Effect<
     ProjectionResetOutcome,
-    ProjectionError | ProjectionBlocked | ProjectionResetUnavailable
+    | ProjectionError
+    | ProjectionBlocked
+    | ProjectionResetUnavailable
+    | ProjectionSessionError
   >
+  /**
+   * Explicit maintenance repair of corrupt derived meta/ledger. It refuses
+   * authority loss, a foreign binding, and any pending reset, and never deletes
+   * the database or journal. Healthy or unreadable-journal state is refused.
+   */
+  readonly repair: (
+    intent: ProjectionRepairIntent,
+  ) => Effect.Effect<
+    ProjectionRepairOutcome,
+    | ProjectionError
+    | ProjectionBlocked
+    | ProjectionRepairRefused
+    | ProjectionSessionError
+  >
+}
+
+/** Explicit maintenance intent. `binding` proves which resource is repaired. */
+export interface ProjectionRepairIntent {
+  readonly binding: string
+}
+
+export type ProjectionRepairOutcome = {
+  readonly _tag: "repaired"
+  readonly generation: string
+}
+
+export type ProjectionRepairRefusal =
+  | "healthy"
+  | "journalUnreadable"
+  | "authorityLoss"
+  | "bindingMismatch"
+
+export class ProjectionRepairRefused extends Data.TaggedError(
+  "ProjectionRepairRefused",
+)<{
+  readonly reason: ProjectionRepairRefusal
+}> {
+  override readonly message = `projection repair refused: ${this.reason}`
 }
 
 interface Opened<Version extends IndexedDbVersion.AnyWithProps> {
@@ -555,6 +757,13 @@ const statusOr = (
         current.journalScans === next.journalScans
         ? current
         : next
+    case "reloadRequired":
+      return next._tag === "reloadRequired" &&
+        JSON.stringify(current.reason) === JSON.stringify(next.reason)
+        ? current
+        : next
+    case "released":
+      return current
   }
 }
 
@@ -577,7 +786,7 @@ export const makeProjection = <
   Prepared,
 >(
   domain: ProjectionDomain<Version, Row, Prepared>,
-  options: ProjectionOptions,
+  options: ProjectionOptions<Version>,
 ): Effect.Effect<ProjectionService<Row>, never, Scope.Scope> =>
   Effect.gen(function* () {
     const scope = yield* Scope.Scope
@@ -589,18 +798,38 @@ export const makeProjection = <
     const health = yield* SubscriptionRef.make<ProjectionStatus["_tag"]>("idle")
     const wake = yield* Queue.dropping<void>(1)
     const binding = bindingToken({
-      database: options.database,
+      database: options.database.name,
       journalDatabase: options.journalDatabase,
       storeId: options.storeId,
     })
+    // Control stores are never resource tables: a domain that declared one
+    // could clear another resource's authority state.
+    const controlTables = new Set<string>([
+      ProgressTable.tableName,
+      ProjectionMetaTable.tableName,
+      ProjectionResetTable.tableName,
+    ])
+    for (const store of domain.stores) {
+      if (controlTables.has(store.table)) {
+        return yield* Effect.die(
+          new ProjectionError({
+            operation: "open",
+            cause: new Error(
+              `projection domain must not declare control table ${store.table}`,
+            ),
+          }),
+        )
+      }
+    }
     // Every projection transaction reads/writes the same table set: identity,
-    // ledger, reset control, and the domain's own stores.
+    // ledger, reset control, and the domain's own namespaced stores.
     const tables: readonly [TableName<Version>, ...TableName<Version>[]] = [
       ProjectionMetaTable.tableName as TableName<Version>,
       ProgressTable.tableName as TableName<Version>,
       ProjectionResetTable.tableName as TableName<Version>,
-      ...domain.tables,
+      ...domain.stores.map((store) => store.table),
     ]
+    const database = options.database
 
     let dirty = false
     let loopStarted = false
@@ -646,10 +875,34 @@ export const makeProjection = <
      * background materializer never dies silently after a stale success.
      * Interruption still propagates, so scope disposal stops the loop.
      */
+    const setSession = (session: ProjectionSession): Effect.Effect<void> => {
+      switch (session._tag) {
+        case "Uninitialized":
+        case "Opening":
+        case "Open":
+          return Effect.void
+        case "ReloadRequired":
+          return setStatus({ _tag: "reloadRequired", reason: session.reason })
+        case "Released":
+          return setStatus({ _tag: "released" })
+        case "Failed":
+          return setFailed(
+            new ProjectionError({ operation: "open", cause: session }),
+          )
+      }
+    }
+
     const settle = (
-      effect: Effect.Effect<void, ProjectionError>,
+      effect: Effect.Effect<void, ProjectionError | ProjectionSessionError>,
     ): Effect.Effect<void> =>
       effect.pipe(
+        Effect.catchTag("ProjectionSessionError", (error) =>
+          setSession(error.session).pipe(
+            Effect.andThen(
+              SubscriptionRef.update(revision, (value) => value + 1),
+            ),
+          ),
+        ),
         Effect.catchCauseIf(
           (cause) => !Cause.hasInterruptsOnly(cause),
           (cause) => {
@@ -696,32 +949,16 @@ export const makeProjection = <
       })
     })
 
-    // Each open attempt owns a child scope. A failed attempt closes every
-    // connection it acquired; a successful one is retained until the replica
-    // scope is released.
+    // The account owner contributes the one shared connection. This scope only
+    // owns the journal connection and the hint loop.
     const openProjection: Effect.Effect<
       Opened<Version>,
-      ProjectionError
+      ProjectionError | ProjectionSessionError
     > = Effect.gen(function* () {
       const attempt = yield* Scope.make()
       const result = yield* Effect.exit(
         Effect.gen(function* () {
-          const databaseContext = yield* Layer.buildWithScope(
-            domain.schema
-              .layer(options.database)
-              .pipe(Layer.provide(options.indexedDb)),
-            attempt,
-          )
-          const database = Context.get(
-            databaseContext,
-            IndexedDbDatabase.IndexedDbDatabase,
-          )
-          const qb = yield* domain.schema.getQueryBuilder.pipe(
-            Effect.provideService(
-              IndexedDbDatabase.IndexedDbDatabase,
-              database,
-            ),
-          )
+          const handle = yield* database.acquire
           const journalContext = yield* Layer.buildWithScope(
             // Platform journal failures are converted to a tagged boundary error here.
             // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context
@@ -729,9 +966,9 @@ export const makeProjection = <
             attempt,
           )
           return {
-            qb,
+            qb: handle.qb,
             journal: Context.get(journalContext, EventJournal.EventJournal),
-            reactivity: database.reactivity,
+            reactivity: handle.qb.reactivity,
           }
         }),
       )
@@ -742,8 +979,10 @@ export const makeProjection = <
       yield* Scope.addFinalizer(scope, Scope.close(attempt, Exit.void))
       return result.value
     }).pipe(
-      Effect.mapError(
-        (cause) => new ProjectionError({ operation: "open", cause }),
+      Effect.mapError((cause) =>
+        cause instanceof ProjectionSessionError
+          ? cause
+          : new ProjectionError({ operation: "open", cause }),
       ),
     )
 
@@ -757,6 +996,20 @@ export const makeProjection = <
         ),
       )
     })
+
+    // A versionchange, stale-code VersionError, blocked open, or disposed owner
+    // is surfaced as a visible reload/closed status and wakes mounted queries.
+    yield* database.sessionChanges.pipe(
+      Stream.runForEach((session) =>
+        setSession(session).pipe(
+          Effect.andThen(
+            SubscriptionRef.update(revision, (value) => value + 1),
+          ),
+        ),
+      ),
+      Effect.ignoreCause,
+      Effect.forkIn(scope),
+    )
 
     const readComponent = <A, E>(
       read: Effect.Effect<A, E>,
@@ -784,7 +1037,9 @@ export const makeProjection = <
         const ledger = yield* readComponent(
           progressOf(qb).select("byNamespace").equals(options.storeId),
         )
-        const integrity = yield* readComponent(domain.integrity(qb))
+        const integrity = yield* readComponent(
+          domain.integrity(qb, options.storeId),
+        )
         const reset = yield* readComponent(
           resetOf(qb)
             .select()
@@ -796,16 +1051,18 @@ export const makeProjection = <
 
     const readSnapshot = (
       qb: IndexedDbQueryBuilder.IndexedDbQueryBuilder<Version>,
-    ): Effect.Effect<Snapshot, ProjectionError> =>
-      qb
-        .withTransaction({ tables, mode: "readonly" })(readSnapshotRaw(qb))
-        .pipe(
-          Effect.mapError((cause) =>
-            cause instanceof ProjectionError
-              ? cause
-              : new ProjectionError({ operation: "read", cause }),
+    ): Effect.Effect<Snapshot, ProjectionError | ProjectionSessionError> =>
+      database.use((handle) =>
+        handle.qb
+          .withTransaction({ tables, mode: "readonly" })(readSnapshotRaw(qb))
+          .pipe(
+            Effect.mapError((cause) =>
+              cause instanceof ProjectionError
+                ? cause
+                : new ProjectionError({ operation: "read", cause }),
+            ),
           ),
-        )
+      )
 
     const identityOf = (snapshot: Snapshot): string =>
       JSON.stringify([
@@ -938,27 +1195,32 @@ export const makeProjection = <
      * Both the materialization commit and the meta-only initialization share
      * this CAS guard and error normalization.
      */
-    const writeTransaction = (
+    const writeTransaction = <A>(
       value: Opened<Version>,
       snapshot: Snapshot,
       body: Effect.Effect<
-        void,
+        A,
         | ProjectionError
         | IndexedDbQueryBuilder.IndexedDbQueryError
         | CasConflict
       >,
-    ): Effect.Effect<void, ProjectionError | CasConflict> =>
-      value.qb
-        .withTransaction({ tables, mode: "readwrite" })(
-          Effect.gen(function* () {
-            const current = yield* readSnapshotRaw(value.qb)
-            if (identityOf(current) !== identityOf(snapshot)) {
-              return yield* new CasConflict()
-            }
-            yield* body
-          }),
-        )
-        .pipe(Effect.mapError(transactionError))
+    ): Effect.Effect<
+      A,
+      ProjectionError | CasConflict | ProjectionSessionError
+    > =>
+      database.use((handle) =>
+        handle.qb
+          .withTransaction({ tables, mode: "readwrite" })(
+            Effect.gen(function* () {
+              const current = yield* readSnapshotRaw(value.qb)
+              if (identityOf(current) !== identityOf(snapshot)) {
+                return yield* new CasConflict()
+              }
+              return yield* body
+            }),
+          )
+          .pipe(Effect.mapError(transactionError)),
+      )
 
     const commit = (
       value: Opened<Version>,
@@ -972,7 +1234,10 @@ export const makeProjection = <
         void,
         IndexedDbQueryBuilder.IndexedDbQueryError
       > = Effect.void,
-    ): Effect.Effect<void, ProjectionError | CasConflict> =>
+    ): Effect.Effect<
+      MetaRow,
+      ProjectionError | CasConflict | ProjectionSessionError
+    > =>
       writeTransaction(
         value,
         snapshot,
@@ -980,8 +1245,8 @@ export const makeProjection = <
           if (plan._tag === "rebuild") {
             // Clear derived rows and this resource's ledger in the same
             // transaction that replays the retained journal.
-            for (const table of domain.tables) {
-              yield* value.qb.from(table).clear
+            for (const store of domain.stores) {
+              yield* store.clear(value.qb, options.storeId)
             }
             yield* progressOf(value.qb)
               .delete("byNamespace")
@@ -1007,7 +1272,7 @@ export const makeProjection = <
               appliedAt,
             })),
           )
-          const integrity = yield* domain.integrity(value.qb)
+          const integrity = yield* domain.integrity(value.qb, options.storeId)
           const previousGeneration =
             snapshot.meta._tag === "ok"
               ? snapshot.meta.value?.generation
@@ -1027,18 +1292,22 @@ export const makeProjection = <
           }
           yield* metaOf(value.qb).upsert(meta)
           yield* cleanup
+          return meta
         }),
       )
 
     const initializeMeta = (
       value: Opened<Version>,
       snapshot: Snapshot,
-    ): Effect.Effect<void, ProjectionError | CasConflict> =>
+    ): Effect.Effect<
+      void,
+      ProjectionError | CasConflict | ProjectionSessionError
+    > =>
       writeTransaction(
         value,
         snapshot,
         Effect.gen(function* () {
-          const integrity = yield* domain.integrity(value.qb)
+          const integrity = yield* domain.integrity(value.qb, options.storeId)
           const updatedAt = yield* Clock.currentTimeMillis
           yield* metaOf(value.qb).upsert({
             namespace: options.storeId,
@@ -1131,7 +1400,10 @@ export const makeProjection = <
     const fenceReset = (
       value: Opened<Version>,
       snapshot: Snapshot,
-    ): Effect.Effect<void, ProjectionError | CasConflict> => {
+    ): Effect.Effect<
+      void,
+      ProjectionError | CasConflict | ProjectionSessionError
+    > => {
       const token = randomToken()
       return Effect.gen(function* () {
         const requestedAt = yield* Clock.currentTimeMillis
@@ -1139,8 +1411,8 @@ export const makeProjection = <
           value,
           snapshot,
           Effect.gen(function* () {
-            for (const table of domain.tables) {
-              yield* value.qb.from(table).clear
+            for (const store of domain.stores) {
+              yield* store.clear(value.qb, options.storeId)
             }
             yield* progressOf(value.qb)
               .delete("byNamespace")
@@ -1165,7 +1437,10 @@ export const makeProjection = <
      */
     const advanceReset = (
       value: Opened<Version>,
-    ): Effect.Effect<void, ProjectionError | CasConflict> =>
+    ): Effect.Effect<
+      void,
+      ProjectionError | CasConflict | ProjectionSessionError
+    > =>
       Effect.gen(function* () {
         const snapshot = yield* readSnapshot(value.qb)
         const reset =
@@ -1202,7 +1477,10 @@ export const makeProjection = <
     /** Recovery always republishes and advances; marker absence proves nothing. */
     const recoverNeedsRequest = (
       value: Opened<Version>,
-    ): Effect.Effect<void, ProjectionError | CasConflict> =>
+    ): Effect.Effect<
+      void,
+      ProjectionError | CasConflict | ProjectionSessionError
+    > =>
       requestMarkerOnFailure("needs-request").pipe(
         Effect.andThen(advanceReset(value)),
       )
@@ -1217,20 +1495,23 @@ export const makeProjection = <
       snapshot: Snapshot,
       targets: ReadonlyArray<EventJournal.Entry>,
       prepared: ReadonlyArray<Prepared>,
-    ): Effect.Effect<void, ProjectionError | CasConflict> =>
+    ): Effect.Effect<
+      void,
+      ProjectionError | CasConflict | ProjectionSessionError
+    > =>
       commit(
         value,
         snapshot,
         { _tag: "rebuild", targets },
         prepared,
         resetOf(value.qb).delete().equals(options.storeId),
-      )
+      ).pipe(Effect.asVoid)
 
     const resetOnce = (
       value: Opened<Version>,
     ): Effect.Effect<
       ProjectionResetOutcome,
-      ProjectionError | ProjectionBlocked | CasConflict
+      ProjectionError | ProjectionBlocked | CasConflict | ProjectionSessionError
     > =>
       Effect.gen(function* () {
         const snapshot = yield* readSnapshot(value.qb)
@@ -1257,7 +1538,7 @@ export const makeProjection = <
       value: Opened<Version>,
     ): Effect.Effect<
       ProjectionResetOutcome,
-      ProjectionError | ProjectionBlocked
+      ProjectionError | ProjectionBlocked | ProjectionSessionError
     > =>
       Effect.gen(function* () {
         const maxAttempts = 4
@@ -1268,11 +1549,14 @@ export const makeProjection = <
           if (error instanceof CasConflict) continue
           if (
             error instanceof ProjectionError ||
-            error instanceof ProjectionBlocked
+            error instanceof ProjectionBlocked ||
+            error instanceof ProjectionSessionError
           )
             return yield* error
           return yield* Effect.failCause(
-            result.cause as Cause.Cause<ProjectionError>,
+            result.cause as Cause.Cause<
+              ProjectionError | ProjectionSessionError
+            >,
           )
         }
         return yield* new ProjectionError({
@@ -1283,7 +1567,10 @@ export const makeProjection = <
 
     const attemptOnce = (
       value: Opened<Version>,
-    ): Effect.Effect<Outcome, ProjectionError | CasConflict> =>
+    ): Effect.Effect<
+      Outcome,
+      ProjectionError | CasConflict | ProjectionSessionError
+    > =>
       Effect.gen(function* () {
         const snapshot = yield* readSnapshot(value.qb)
         const entries = yield* value.journal.entries.pipe(
@@ -1379,7 +1666,7 @@ export const makeProjection = <
 
     const attemptReconcile = (
       value: Opened<Version>,
-    ): Effect.Effect<void, ProjectionError> =>
+    ): Effect.Effect<void, ProjectionError | ProjectionSessionError> =>
       Effect.gen(function* () {
         const maxAttempts = 4
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -1407,11 +1694,16 @@ export const makeProjection = <
           }
           const error = errorOf(result)
           if (error instanceof CasConflict) continue
-          if (error instanceof ProjectionError) {
+          if (
+            error instanceof ProjectionError ||
+            error instanceof ProjectionSessionError
+          ) {
             return yield* error
           }
           return yield* Effect.failCause(
-            result.cause as Cause.Cause<ProjectionError>,
+            result.cause as Cause.Cause<
+              ProjectionError | ProjectionSessionError
+            >,
           )
         }
         return yield* new ProjectionError({
@@ -1447,13 +1739,148 @@ export const makeProjection = <
     ): Effect.Effect<never> => Effect.die(new ProjectionBlocked({ reason }))
 
     /**
+     * Explicit maintenance repair of corrupt derived meta/ledger. It only
+     * clears this resource's namespace plus its ledger, replays the retained
+     * durable journal, and writes a fresh generation — never a native rebuild,
+     * database delete, or journal change.
+     */
+    const attemptRepairOnce = (
+      value: Opened<Version>,
+      intent: ProjectionRepairIntent,
+    ): Effect.Effect<
+      ProjectionRepairOutcome,
+      | ProjectionError
+      | ProjectionBlocked
+      | ProjectionRepairRefused
+      | ProjectionSessionError
+      | CasConflict
+    > =>
+      Effect.gen(function* () {
+        const snapshot = yield* readSnapshot(value.qb)
+        if (snapshot.reset._tag === "unreadable")
+          return yield* new ProjectionBlocked({
+            reason: { _tag: "resetUnreadable" },
+          })
+        const reset =
+          snapshot.reset._tag === "ok" ? snapshot.reset.value : undefined
+        if (reset !== undefined)
+          return yield* new ProjectionBlocked({
+            reason: { _tag: "resetPending", phase: reset.phase },
+          })
+        // A marker with no durable phase row is the legacy raw schedule path.
+        // It is still a pending reset: repair must never clear across it.
+        if ((yield* markerState) === "present")
+          return yield* new ProjectionBlocked({
+            reason: { _tag: "resetPending", phase: "unfenced" },
+          })
+        if (intent.binding !== binding)
+          return yield* new ProjectionRepairRefused({
+            reason: "bindingMismatch",
+          })
+        if (
+          snapshot.meta._tag === "ok" &&
+          snapshot.meta.value !== undefined &&
+          snapshot.meta.value.binding !== binding
+        )
+          return yield* new ProjectionRepairRefused({
+            reason: "bindingMismatch",
+          })
+        const journal = yield* Effect.exit(value.journal.entries)
+        if (Exit.isFailure(journal))
+          return yield* new ProjectionRepairRefused({
+            reason: "journalUnreadable",
+          })
+        const entries = sortJournal(journal.value)
+        if (snapshot.ledger._tag === "ok") {
+          const journalIds = new Set(entries.map((entry) => entry.idString))
+          const lost = snapshot.ledger.value.filter(
+            (row) => !journalIds.has(row.entryId),
+          )
+          if (lost.length > 0)
+            return yield* new ProjectionRepairRefused({
+              reason: "authorityLoss",
+            })
+        }
+        // Only unreadable derived meta/ledger is repairable. A healthy identity
+        // is not a maintenance target; corrupt rows rebuild automatically.
+        if (
+          snapshot.ledger._tag === "ok" &&
+          snapshot.meta._tag === "ok" &&
+          snapshot.meta.value !== undefined
+        )
+          return yield* new ProjectionRepairRefused({ reason: "healthy" })
+        const relevant = entries.filter(domain.isRelevant)
+        const prepared = yield* prepareEntries(relevant, entries)
+        // Repair is the same scoped rebuild the reset completion uses, without
+        // clearing a reset row: only this resource's namespace + ledger, then
+        // replay the retained journal with a fresh generation.
+        const meta = yield* commit(
+          value,
+          snapshot,
+          { _tag: "rebuild", targets: relevant },
+          prepared,
+        )
+        appliedEntries += relevant.length
+        yield* value.reactivity
+          .invalidate(domain.reactivityKeys(relevant))
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProjectionError({ operation: "invalidate", cause }),
+            ),
+          )
+        yield* SubscriptionRef.update(revision, (revision) => revision + 1)
+        yield* setReady(entries.length, journalScans)
+        return { _tag: "repaired", generation: meta.generation }
+      })
+
+    const attemptRepair = (
+      value: Opened<Version>,
+      intent: ProjectionRepairIntent,
+    ): Effect.Effect<
+      ProjectionRepairOutcome,
+      | ProjectionError
+      | ProjectionBlocked
+      | ProjectionRepairRefused
+      | ProjectionSessionError
+    > =>
+      Effect.gen(function* () {
+        const maxAttempts = 4
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+          const result = yield* Effect.exit(attemptRepairOnce(value, intent))
+          if (Exit.isSuccess(result)) return result.value
+          const error = errorOf(result)
+          if (error instanceof CasConflict) continue
+          if (
+            error instanceof ProjectionError ||
+            error instanceof ProjectionBlocked ||
+            error instanceof ProjectionRepairRefused ||
+            error instanceof ProjectionSessionError
+          )
+            return yield* error
+          return yield* Effect.failCause(
+            result.cause as Cause.Cause<
+              ProjectionError | ProjectionSessionError
+            >,
+          )
+        }
+        return yield* new ProjectionError({
+          operation: "cas",
+          cause: new Error("projection repair identity changed during commit"),
+        })
+      })
+
+    /**
      * Read gate: the marker is checked outside IndexedDB (fail closed), then a
      * single read-only transaction validates the reset row and the meta binding
      * together with the rows. A stale ready status is not authority.
      */
     const readValidated = (
       value: Opened<Version>,
-    ): Effect.Effect<ReadonlyArray<Row>, ProjectionError> =>
+    ): Effect.Effect<
+      ReadonlyArray<Row>,
+      ProjectionError | ProjectionSessionError
+    > =>
       Effect.gen(function* () {
         // The marker check is additional evidence; `unavailable` is not proof
         // of absence. The reset row below is the authoritative pending check.
@@ -1462,32 +1889,34 @@ export const makeProjection = <
             _tag: "resetPending",
             phase: "unfenced",
           })
-        const found = yield* value.qb
-          .withTransaction({ tables, mode: "readonly" })(
-            Effect.gen(function* () {
-              const reset = yield* readComponent(
-                resetOf(value.qb)
-                  .select()
-                  .equals(options.storeId)
-                  .pipe(Effect.map((rows) => rows[0])),
-              )
-              const meta = yield* readComponent(
-                metaOf(value.qb)
-                  .select()
-                  .equals(options.storeId)
-                  .pipe(Effect.map((rows) => rows[0])),
-              )
-              const rows = yield* domain.read(value.qb)
-              return { reset, meta, rows }
-            }),
-          )
-          .pipe(
-            Effect.mapError((cause) =>
-              cause instanceof ProjectionError
-                ? cause
-                : new ProjectionError({ operation: "read", cause }),
+        const found = yield* database.use((handle) =>
+          handle.qb
+            .withTransaction({ tables, mode: "readonly" })(
+              Effect.gen(function* () {
+                const reset = yield* readComponent(
+                  resetOf(value.qb)
+                    .select()
+                    .equals(options.storeId)
+                    .pipe(Effect.map((rows) => rows[0])),
+                )
+                const meta = yield* readComponent(
+                  metaOf(value.qb)
+                    .select()
+                    .equals(options.storeId)
+                    .pipe(Effect.map((rows) => rows[0])),
+                )
+                const rows = yield* domain.read(value.qb, options.storeId)
+                return { reset, meta, rows }
+              }),
+            )
+            .pipe(
+              Effect.mapError((cause) =>
+                cause instanceof ProjectionError
+                  ? cause
+                  : new ProjectionError({ operation: "read", cause }),
+              ),
             ),
-          )
+        )
         if (found.reset._tag === "unreadable")
           return yield* dieBlocked({ _tag: "resetUnreadable" })
         if (found.reset.value !== undefined)
@@ -1507,19 +1936,9 @@ export const makeProjection = <
 
     const read: Effect.Effect<ReadonlyArray<Row>> = started.pipe(
       Effect.andThen(
-        Effect.suspend(() => {
-          if (opened === undefined)
-            return Effect.die(
-              new ProjectionUnavailable({
-                error: new ProjectionError({
-                  operation: "open",
-                  cause: new Error("projection did not open"),
-                }),
-              }),
-            )
-          const value = opened
-          return SubscriptionRef.get(status).pipe(
-            Effect.flatMap((current) => {
+        Effect.suspend(() =>
+          SubscriptionRef.get(status).pipe(
+            Effect.flatMap((current): Effect.Effect<ReadonlyArray<Row>> => {
               switch (current._tag) {
                 case "failed":
                   return Effect.die(
@@ -1527,24 +1946,72 @@ export const makeProjection = <
                   )
                 case "blocked":
                   return dieBlocked(current.reason)
+                case "reloadRequired":
+                  return Effect.die(
+                    new ProjectionSessionError({
+                      session: {
+                        _tag: "ReloadRequired",
+                        reason: current.reason,
+                      },
+                    }),
+                  )
+                case "released":
+                  return Effect.die(
+                    new ProjectionSessionError({
+                      session: { _tag: "Released" },
+                    }),
+                  )
                 default:
-                  return readValidated(value).pipe(
-                    Effect.catchTag("ProjectionError", (error) =>
-                      Effect.die(new ProjectionUnavailable({ error })),
-                    ),
+                  if (opened === undefined)
+                    return database.session.pipe(
+                      Effect.flatMap((session) =>
+                        session._tag === "Open"
+                          ? Effect.die(
+                              new ProjectionUnavailable({
+                                error: new ProjectionError({
+                                  operation: "open",
+                                  cause: new Error("projection did not open"),
+                                }),
+                              }),
+                            )
+                          : Effect.die(
+                              new ProjectionSessionError({
+                                session: unavailableSession(session),
+                              }),
+                            ),
+                      ),
+                    )
+                  return readValidated(opened).pipe(
+                    Effect.catchTags({
+                      ProjectionError: (error) =>
+                        Effect.die(new ProjectionUnavailable({ error })),
+                      ProjectionSessionError: (error) => Effect.die(error),
+                    }),
                   )
               }
             }),
-          )
-        }),
+          ),
+        ),
       ),
     )
+
+    const assertSession: Effect.Effect<void, ProjectionSessionError> =
+      Effect.flatMap(database.session, (session) =>
+        session._tag === "Open"
+          ? Effect.void
+          : Effect.fail(
+              new ProjectionSessionError({
+                session: unavailableSession(session),
+              }),
+            ),
+      )
 
     const reset: ProjectionService<Row>["reset"] = lock.withPermit(
       Effect.gen(function* () {
         if (resetGate === undefined)
           return yield* new ProjectionResetUnavailable({ reason: "gate" })
         const value = yield* ensureOpen
+        yield* assertSession
         // The fence, marker request, advance, recovery, and completion all run
         // inside one journal resource lock. The marker write stays outside any
         // projection transaction.
@@ -1554,6 +2021,17 @@ export const makeProjection = <
       }),
     )
 
+    const repair: ProjectionService<Row>["repair"] = (intent) =>
+      lock.withPermit(
+        Effect.gen(function* () {
+          const value = yield* ensureOpen
+          yield* assertSession
+          return yield* value.journal.withLock(options.storeId)(
+            attemptRepair(value, intent),
+          )
+        }),
+      )
+
     return {
       read,
       changes: SubscriptionRef.changes(revision).pipe(
@@ -1562,7 +2040,7 @@ export const makeProjection = <
       statusChanges: SubscriptionRef.changes(status),
       healthChanges: SubscriptionRef.changes(health).pipe(
         // Skip the replayed current tag; existing subscribers are woken only by
-        // a real idle/ready/failed/blocked transition, including recovery.
+        // a real idle/ready/failed/blocked/reload transition, including recovery.
         Stream.drop(1),
         Stream.map(() => undefined),
       ),
@@ -1570,105 +2048,55 @@ export const makeProjection = <
       reconcile,
       started,
       reset,
+      repair,
     }
   })
 
 /**
- * Dedicated read-only connection for the pre-commit local write gate. It never
- * touches the projection's open/reconcile semaphore and never nests a journal
- * lock, so a local write holding the journal lock cannot deadlock a reconcile
- * that holds the projection semaphore and is waiting for the journal lock.
- *
- * It opens lazily in the caller's scope and closes with it. Today the journal
- * lock serializes local writes, so the lazy open is not observed racing itself;
- * concurrency-safe deduplication of that open is not proven and is P03c work.
+ * Read-only pre-commit gate for local writes. It shares the account owner's
+ * single connection instead of opening a second database, and it never touches
+ * the projection's open/reconcile semaphore or nests a journal lock, so a local
+ * write holding the journal lock cannot deadlock a reconcile that holds the
+ * projection semaphore and waits for the journal lock.
  */
 export const makeProjectionWriteGate = <
   Version extends IndexedDbVersion.AnyWithProps,
 >(options: {
-  readonly schema: ProjectionSchema<Version>
-  readonly database: string
+  readonly database: ProjectionDatabase<Version>
   readonly storeId: EventLogMessage.StoreId
-  readonly indexedDb: Layer.Layer<IndexedDb.IndexedDb>
   readonly scheduled: Effect.Effect<boolean, ProjectionError>
-}): Effect.Effect<ProjectionWriteGate["Service"], never, Scope.Scope> =>
-  Effect.gen(function* () {
-    const scope = yield* Scope.Scope
-    const tables: readonly [TableName<Version>] = [
-      ProjectionResetTable.tableName as TableName<Version>,
-    ]
-    let opened:
-      | { readonly qb: IndexedDbQueryBuilder.IndexedDbQueryBuilder<Version> }
-      | undefined
+}): Effect.Effect<ProjectionWriteGate["Service"]> => {
+  const tables: readonly [TableName<Version>] = [
+    ProjectionResetTable.tableName as TableName<Version>,
+  ]
 
-    const open: Effect.Effect<{
-      readonly qb: IndexedDbQueryBuilder.IndexedDbQueryBuilder<Version>
-    }> = Effect.gen(function* () {
-      const attempt = yield* Scope.make()
-      const result = yield* Effect.exit(
-        Effect.gen(function* () {
-          const databaseContext = yield* Layer.buildWithScope(
-            options.schema
-              .layer(options.database)
-              .pipe(Layer.provide(options.indexedDb)),
-            attempt,
-          )
-          const database = Context.get(
-            databaseContext,
-            IndexedDbDatabase.IndexedDbDatabase,
-          )
-          const qb = yield* options.schema.getQueryBuilder.pipe(
-            Effect.provideService(
-              IndexedDbDatabase.IndexedDbDatabase,
-              database,
-            ),
-          )
-          return { qb }
-        }),
+  const check: Effect.Effect<void> = Effect.gen(function* () {
+    if (yield* options.scheduled.pipe(Effect.orDie))
+      return yield* Effect.die(
+        new ProjectionResetPending({ phase: "unfenced" }),
       )
-      if (Exit.isFailure(result)) {
-        yield* Scope.close(attempt, result)
-        return yield* Effect.die(
-          new ProjectionError({ operation: "open", cause: errorOf(result) }),
-        )
-      }
-      yield* Scope.addFinalizer(scope, Scope.close(attempt, Exit.void))
-      return result.value
-    })
-
-    const ensureOpen = Effect.suspend(() => {
-      if (opened !== undefined) return Effect.succeed(opened)
-      return open.pipe(
-        Effect.tap((value) =>
-          Effect.sync(() => {
-            opened = value
-          }),
+    const result = yield* Effect.exit(
+      options.database.use((handle) =>
+        handle.qb.withTransaction({ tables, mode: "readonly" })(
+          resetOf(handle.qb).select().equals(options.storeId),
         ),
+      ),
+    )
+    if (Exit.isFailure(result)) {
+      const error = errorOf(result)
+      if (error instanceof ProjectionSessionError)
+        return yield* Effect.die(error)
+      // An unreadable control row must block writes, never allow them.
+      return yield* Effect.die(
+        new ProjectionResetPending({ phase: "unreadable" }),
       )
-    })
-
-    const check: Effect.Effect<void> = Effect.gen(function* () {
-      if (yield* options.scheduled.pipe(Effect.orDie))
-        return yield* Effect.die(
-          new ProjectionResetPending({ phase: "unfenced" }),
-        )
-      const value = yield* ensureOpen
-      const result = yield* Effect.exit(
-        value.qb.withTransaction({ tables, mode: "readonly" })(
-          resetOf(value.qb).select().equals(options.storeId),
-        ),
+    }
+    const reset = result.value[0]
+    if (reset !== undefined)
+      return yield* Effect.die(
+        new ProjectionResetPending({ phase: reset.phase }),
       )
-      if (Exit.isFailure(result))
-        // An unreadable control row must block writes, never allow them.
-        return yield* Effect.die(
-          new ProjectionResetPending({ phase: "unreadable" }),
-        )
-      const reset = result.value[0]
-      if (reset !== undefined)
-        return yield* Effect.die(
-          new ProjectionResetPending({ phase: reset.phase }),
-        )
-    })
-
-    return ProjectionWriteGate.of({ check })
   })
+
+  return Effect.succeed(ProjectionWriteGate.of({ check }))
+}

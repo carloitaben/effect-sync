@@ -45,6 +45,7 @@ import {
   replicaAddressForDatabase,
   resolveReplicaAddress,
 } from "../src/replication/ReplicaPlatform.ts"
+import { AccountProjection } from "../src/sync/AccountProjection.ts"
 import * as CharacterReplica from "../src/sync/CharacterReplica.ts"
 import type { CharacterRuntime } from "../src/sync/CharacterRuntime.ts"
 import { makeJournalHintPoster } from "../src/sync/JournalHints.ts"
@@ -499,6 +500,31 @@ describe("account-keyed replica atoms", () => {
             expect(runtime.platform.directoryJournal).not.toBe(
               runtime.platform.journal,
             )
+          }
+        }),
+      )
+      yield* disposeRegistry(registry)
+    }),
+  )
+
+  it.live("one account runtime owns the lazy projection database", () =>
+    Effect.gen(function* () {
+      const platform = localPlatform()
+      const atoms = makeReplicaAtoms(() => platform)
+      const registry = AtomRegistry.make()
+      const runtimeAtom = atoms.accountRuntime(
+        accountKey({ serverUrl, userId: "alice" }),
+      )
+      yield* eventually(
+        check(() => {
+          const result = registry.get(runtimeAtom)
+          expect(AsyncResult.isSuccess(result)).toBe(true)
+          if (AsyncResult.isSuccess(result)) {
+            const runtime = Context.get(result.value, AccountRuntime)
+            const projection = Context.get(result.value, AccountProjection)
+            expect(projection).toBe(runtime.accountProjection)
+            expect(projection.name).toContain("projection")
+            expect(projection.name).toContain("alice")
           }
         }),
       )

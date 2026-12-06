@@ -1,4 +1,3 @@
-import { IndexedDb } from "@effect/platform-browser"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import type { EventJournal } from "effect/eventlog"
@@ -14,6 +13,11 @@ import {
   ProjectionWriteGate,
   type ProjectionResetGate,
 } from "../replication/Projection.ts"
+import type { ProjectionDatabase } from "../replication/ProjectionDatabase.ts"
+import {
+  AccountProjection,
+  type AccountProjectionVersion,
+} from "../sync/AccountProjection.ts"
 import { discardGate, localProjection } from "../sync/BrowserPlatform.ts"
 import {
   BookmarkProjectionDomain,
@@ -37,7 +41,6 @@ export interface ExperimentalOptions {
   readonly journal?: (
     database: string,
   ) => Layer.Layer<EventJournal.EventJournal, unknown>
-  readonly indexedDb?: Layer.Layer<IndexedDb.IndexedDb>
   /**
    * Test plumbing only. The default derives the real scheduled-discard marker
    * transport from the account platform's persistent storage.
@@ -48,21 +51,24 @@ export interface ExperimentalOptions {
 /**
  * Experimental bookmark slice. It is deliberately separate from
  * `BookmarksReplica.layer`: production stays on the in-memory projection until
- * P03 recovery/concurrency gates pass.
+ * P03 recovery/concurrency gates pass. It requires the account-owned
+ * `AccountProjection` service so the projection and its write gate share one
+ * connection; no resource opens its own database.
  */
-const locals = (options: ExperimentalOptions) =>
+const locals = (
+  accountProjection: ProjectionDatabase<typeof AccountProjectionVersion>,
+  options: ExperimentalOptions,
+) =>
   Layer.unwrap(
     Effect.gen(function* () {
       const scope = yield* Scope.Scope
       const bound = yield* BrowserReplica.BoundOwner
       const platform = bound.account.platform
-      const database = platform.resolveAddress("projection").database
       const address = platform.resolveAddress(
         bound.config.resource.journalDatabase(bound.config.resourceKey),
       )
       const journalDatabase = address.database
       const storeId = bound.config.resource.make(bound.config.resourceKey)
-      const indexedDb = options.indexedDb ?? IndexedDb.layerWindow
       // The fence-first reset needs the existing scheduled-discard marker. The
       // experimental layer always bundles it, so the persistent resource cannot
       // forget the pending/gate configuration.
@@ -73,18 +79,15 @@ const locals = (options: ExperimentalOptions) =>
       const storage = Context.get(storageContext, KeyValueStore.KeyValueStore)
       const resetGate = options.resetGate ?? discardGate(address, storage)
       const projection = yield* makeProjection(BookmarkProjectionDomain, {
-        database,
+        database: accountProjection,
         journalDatabase,
         storeId,
-        indexedDb,
         journal: options.journal ?? localProjection.journal,
         resetGate,
       })
       const writeGate = yield* makeProjectionWriteGate({
-        schema: BookmarkProjectionDomain.schema,
-        database,
+        database: accountProjection,
         storeId,
-        indexedDb,
         scheduled: resetGate.scheduled,
       })
       // Projection materialization is post-commit; awaiting it here preserves
@@ -104,14 +107,22 @@ export const layer = <E, R>(
   layerOwner: Layer.Layer<BrowserReplica.Owner, E, R>,
   options: ExperimentalOptions = {},
 ) =>
-  BrowserReplica.layer(BrowserReplica.accountResource(layerOwner, resource), {
-    name: resource.name,
-    definition: BookmarksDefinition,
-    handlers: BookmarkProjectionHandlers.layer,
-    locals: locals(options),
-    changes: Effect.map(MaterializedBookmarks, (projection) =>
-      // Committed rows and health transitions are separate service signals; a
-      // mounted query must wake on both, including recovery with no new entry.
-      Stream.merge(projection.changes, projection.healthChanges),
+  Layer.unwrap(
+    Effect.map(AccountProjection, (accountProjection) =>
+      BrowserReplica.layer(
+        BrowserReplica.accountResource(layerOwner, resource),
+        {
+          name: resource.name,
+          definition: BookmarksDefinition,
+          handlers: BookmarkProjectionHandlers.layer,
+          locals: locals(accountProjection, options),
+          changes: Effect.map(MaterializedBookmarks, (projection) =>
+            // Committed rows and health transitions are separate service
+            // signals; a mounted query must wake on both, including recovery
+            // with no new entry and a reload-required transition.
+            Stream.merge(projection.changes, projection.healthChanges),
+          ),
+        },
+      ),
     ),
-  })
+  )
