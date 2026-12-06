@@ -1,4 +1,5 @@
 import { useAtomSet, useAtomSuspense, useAtomValue } from "@effect/atom-react"
+import { IndexedDb } from "@effect/platform-browser"
 import * as Cause from "effect/Cause"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
@@ -61,6 +62,7 @@ export const accountJournalDatabase = (
 const makeAccountRuntime = (
   rawKey: string,
   platformFor: (account: AccountKey) => AccountReplicaPlatform,
+  indexedDb: Layer.Layer<IndexedDb.IndexedDb>,
 ) =>
   Effect.gen(function* () {
     const account = decodeAccountKey(rawKey)
@@ -86,6 +88,7 @@ const makeAccountRuntime = (
     // owner, and the memory UI never opens it.
     const accountProjection = yield* makeAccountProjection({
       database: resolveAddress("projection").database,
+      indexedDb,
     })
     return {
       account,
@@ -135,16 +138,19 @@ const accountGraphs = <Graph extends { readonly runtime: Atom.Atom<unknown> }>(
  */
 export const makeReplicaAtoms = (
   platformFor: (account: AccountKey) => AccountReplicaPlatform,
+  indexedDb: Layer.Layer<IndexedDb.IndexedDb>,
 ) => {
   // One account runtime owns the lazy projection database. The layer exposes
   // both services from the same instance so any layer composed on this memoized
   // layer reuses the owner rather than opening a per-resource database.
   const accountLayer = Atom.family((rawKey: string) =>
     Layer.effectContext(
-      Effect.map(makeAccountRuntime(rawKey, platformFor), (runtime) =>
-        Context.make(AccountRuntime, runtime).pipe(
-          Context.add(AccountProjection, runtime.accountProjection),
-        ),
+      Effect.map(
+        makeAccountRuntime(rawKey, platformFor, indexedDb),
+        (runtime) =>
+          Context.make(AccountRuntime, runtime).pipe(
+            Context.add(AccountProjection, runtime.accountProjection),
+          ),
       ),
     ),
   )
@@ -164,8 +170,8 @@ export const makeReplicaAtoms = (
     ).pipe(Layer.provide(accountLayer(rawKey))),
   )
   // Same account runtime (and therefore the same lazy connection owner) as
-  // `browserOwner`; provided explicitly to the experimental persistent replica
-  // so the public memory layer contracts stay Owner-only.
+  // `browserOwner`; exposed so a composition that needs the owner explicitly
+  // shares it instead of opening a per-resource database.
   const accountProjection = Atom.family((rawKey: string) =>
     Layer.effectContext(
       Effect.map(AccountProjection, (projection) =>
@@ -198,8 +204,18 @@ export const makeReplicaAtoms = (
   const preferenceGraph = accountGraphs((rawKey) =>
     ReplicaAtom.make(preferencesLayer(rawKey)),
   )
+  // Production bookmarks require the same lazy `AccountProjection` owner as
+  // every other persistent resource, so the projection and its pre-commit write
+  // gate share one connection. The account journal (without the character
+  // discard side effect) is the materializer source.
   const bookmarksLayer = Atom.family((rawKey: string) =>
-    BookmarksReplica.layer(browserOwner(rawKey)),
+    Layer.unwrap(
+      Effect.map(AccountRuntime, (runtime) =>
+        BookmarksReplica.layer(browserOwner(rawKey), {
+          journal: runtime.platform.directoryJournal,
+        }),
+      ),
+    ).pipe(Layer.provide(accountLayer(rawKey))),
   )
   const bookmarkGraph = accountGraphs((rawKey) =>
     ReplicaAtom.make(bookmarksLayer(rawKey)),
@@ -237,8 +253,9 @@ export const makeReplicaAtoms = (
 }
 
 /** The browser app's single atom graph. Each account registry gets its own values. */
-export const replicaAtoms = makeReplicaAtoms((account) =>
-  BrowserPlatform.make(account.serverUrl),
+export const replicaAtoms = makeReplicaAtoms(
+  (account) => BrowserPlatform.make(account.serverUrl),
+  IndexedDb.layerWindow,
 )
 
 export const describeCause = (cause: unknown): string => {

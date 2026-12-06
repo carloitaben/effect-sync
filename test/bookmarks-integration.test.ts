@@ -1,3 +1,4 @@
+import { IndexedDb } from "@effect/platform-browser"
 import { describe, expect, it } from "@effect/vitest"
 import * as Effect from "effect/Effect"
 import * as SchemaBinary from "effect/encoding/SchemaBinary"
@@ -7,6 +8,7 @@ import * as KeyValueStore from "effect/persistence/KeyValueStore"
 import { AtomRegistry } from "effect/reactivity"
 import * as AsyncResult from "effect/reactivity/AsyncResult"
 import * as Schema from "effect/Schema"
+import { IDBFactory, IDBKeyRange } from "fake-indexeddb"
 import {
   BookmarkRow,
   ReadBookmarks,
@@ -18,6 +20,8 @@ import * as BrowserReplica from "../src/replication/BrowserReplica.ts"
 import * as Replica from "../src/replication/Replica.ts"
 import * as ReplicaAtom from "../src/replication/ReplicaAtom.ts"
 import type { ReplicaPlatform } from "../src/replication/ReplicaPlatform.ts"
+import { layer as accountProjectionLayer } from "../src/sync/AccountProjection.ts"
+import { makeJournalHintPoster } from "../src/sync/JournalHints.ts"
 import {
   check,
   eventually,
@@ -33,11 +37,58 @@ const bookmarkPayload = Schema.encodeSync(
   SchemaBinary.toCodec(BookmarkRow.payload),
 )(BookmarkRow.set(bookmark).payload)
 
-const openBookmarkReplica = (userId: string, platform: ReplicaPlatform) =>
+/**
+ * One device's persistent projection owner. A fresh native IndexedDB factory
+ * per device keeps independently journaled test devices from sharing derived
+ * rows, matching separate browser profiles instead of one global fake.
+ */
+const deviceProjection = (label: string) =>
+  accountProjectionLayer({
+    database: `bookmarks-integration:${label}`,
+    indexedDb: Layer.succeed(
+      IndexedDb.IndexedDb,
+      IndexedDb.make({ indexedDB: new IDBFactory(), IDBKeyRange }),
+    ),
+  })
+
+/**
+ * The production journal decorates both local writes and remote imports with a
+ * content-free hint, which is what wakes a projection in another tab/device.
+ * Mirror that here so server-driven sync is exercised through the real hint
+ * loop instead of by manually calling a projection.
+ */
+const withJournalHints = (platform: ReplicaPlatform): ReplicaPlatform => ({
+  ...platform,
+  journal: (database) =>
+    Layer.effect(
+      EventJournal.EventJournal,
+      Effect.gen(function* () {
+        const post = yield* makeJournalHintPoster(database)
+        const journal = yield* EventJournal.EventJournal
+        return EventJournal.EventJournal.of({
+          ...journal,
+          writeMany: (options) =>
+            journal.writeMany(options).pipe(Effect.tap(() => post)),
+          writeFromRemote: (options) =>
+            journal.writeFromRemote(options).pipe(Effect.tap(() => post)),
+        })
+      }),
+    ).pipe(Layer.provide(platform.journal(database))),
+})
+
+const openBookmarkReplica = (userId: string, basePlatform: ReplicaPlatform) =>
   Effect.gen(function* () {
+    const platform = withJournalHints(basePlatform)
     const graph = ReplicaAtom.make(
       BookmarksReplica.layer(
         Layer.succeed(BrowserReplica.Owner, { userId, platform }),
+        {
+          // The Node device journal is durable in memory; production's default
+          // is the browser IndexedDB journal without the discard side effect.
+          journal: platform.journal,
+        },
+      ).pipe(
+        Layer.provide(deviceProjection(`${userId}:${crypto.randomUUID()}`)),
       ),
     )
     const space = BookmarksDescriptor.resource.make(userId)
