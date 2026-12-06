@@ -12,6 +12,7 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Layer from "effect/Layer"
 import * as PubSub from "effect/PubSub"
+import type * as Reactivity from "effect/reactivity/Reactivity"
 import * as Ref from "effect/Ref"
 import * as Result from "effect/Result"
 import * as Scope from "effect/Scope"
@@ -99,12 +100,12 @@ export interface ProjectionHandle<
 > {
   readonly qb: IndexedDbQueryBuilder.IndexedDbQueryBuilder<Version>
   readonly databaseVersion: number
-  /** The exact native reactivity registry owned by this database layer. */
-  readonly reactivity: {
-    readonly invalidate: (
-      keys: ReadonlyArray<unknown> | Record<string, ReadonlyArray<unknown>>,
-    ) => Effect.Effect<void>
-  }
+  /**
+   * The exact native reactivity registry owned by this database layer. It is
+   * the same instance the query builder uses, so keyed observations and
+   * invalidations share one registry.
+   */
+  readonly reactivity: Reactivity.Reactivity
 }
 
 /**

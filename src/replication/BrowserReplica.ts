@@ -8,7 +8,7 @@ import * as Layer from "effect/Layer"
 import * as Ref from "effect/Ref"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
-import type * as Stream from "effect/Stream"
+import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as Definition from "./Definition.ts"
 import * as Mutation from "./Mutation.ts"
@@ -112,6 +112,23 @@ export class UnknownOperation extends Schema.TaggedError<
   operation: Schema.String,
 }) {}
 
+/**
+ * Optional implementation capability. A persistent implementation maps a query
+ * operation/payload to an explicit key set and returns that query's actual
+ * effect wrapped in the shared native reactivity registry. Returning
+ * `undefined` keeps the ordinary coarse `changes` fallback.
+ */
+export class QueryObserver extends Context.Service<
+  QueryObserver,
+  {
+    readonly observe: <A, E>(
+      operation: Query.Any,
+      payload: unknown,
+      effect: Effect.Effect<A, E>,
+    ) => Stream.Stream<A, E> | undefined
+  }
+>()("BrowserReplica/QueryObserver") {}
+
 type SpaceId = EventLogMessage.StoreId
 type NativeMutation = Mutation.Any & {
   readonly eventGroup: EventGroup.AnyWithProps
@@ -128,6 +145,17 @@ type ClientSpace = {
     Q["successSchema"]["Type"],
     Q["errorSchema"]["Type"] | UnknownOperation
   >
+  /**
+   * Observe this query's actual effect. A registered implementation capability
+   * runs it inside the shared native reactivity registry; otherwise the coarse
+   * `changes` stream reruns it. Observers never receive a coarse commit stream
+   * merged into a keyed query.
+   */
+  readonly observe: <A, E>(
+    operation: Query.Any,
+    payload: unknown,
+    effect: Effect.Effect<A, E>,
+  ) => Stream.Stream<A, E>
   readonly mutate: <M extends Mutation.Any>(
     operation: M,
     payload: Mutation.Payload<M>,
@@ -249,6 +277,10 @@ const makeClient = <
     const changes = yield* options.changes.pipe(
       Effect.provideContext(domainContext),
     )
+    const observer = Context.getOrUndefined(domainContext, QueryObserver)
+    const observe: ClientSpace["observe"] = (operation, payload, effect) =>
+      observer?.observe(operation, payload, effect) ??
+      changes.pipe(Stream.mapEffect(() => effect))
     const native = yield* Replica.openLog(
       owner.config,
       Definition.eventLogSchema(definition),
@@ -333,7 +365,7 @@ const makeClient = <
         ),
       )
     }
-    const space: ClientSpace = { changes, query, mutate }
+    const space: ClientSpace = { changes, query, observe, mutate }
     const writer: Writer = (operation, payload) =>
       mutate(operation, payload).pipe(
         Effect.catchTag("UnknownReplicaOperation", () =>
@@ -357,8 +389,9 @@ const makeClient = <
       Context.omit(
         Mutation.ClientWriter,
         Mutation.ClientLifecycle,
-        // Input-only capability for locals; never part of the returned context.
+        // Input-only capabilities for locals; never part of the returned context.
         BoundOwner,
+        QueryObserver,
       )(localsContext),
       Context.make(Service, service),
       Context.make(Controls, controls(native)),

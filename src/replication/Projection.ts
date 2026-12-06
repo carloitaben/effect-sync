@@ -12,12 +12,17 @@ import { EventJournal, EventLogMessage } from "effect/eventlog"
 import * as Exit from "effect/Exit"
 import * as Layer from "effect/Layer"
 import * as Queue from "effect/Queue"
+import type * as Reactivity from "effect/reactivity/Reactivity"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
-import { makeJournalHintStream } from "../sync/JournalHints.ts"
+import {
+  makeJournalHintStream,
+  makeProjectionHintChannel,
+  type ProjectionHintMessage,
+} from "../sync/JournalHints.ts"
 import { conflictsFor } from "./JournalReplay.ts"
 import {
   PROJECTION_RESET_PHASES,
@@ -213,9 +218,12 @@ export type ProjectionStatus =
   | { readonly _tag: "reloadRequired"; readonly reason: ReloadReason }
   | { readonly _tag: "released" }
 
-export type ReactivityKeys =
-  | ReadonlyArray<unknown>
-  | Record<string, ReadonlyArray<unknown>>
+/**
+ * Serializable projection keys: collection/store name to explicit opaque
+ * primary keys. Only opaque identifiers belong here, never events, payloads,
+ * rows, credentials, or user-authored key text.
+ */
+export type ProjectionReactivityKeys = Record<string, ReadonlyArray<string>>
 
 export interface ProjectionResolveInput {
   readonly storeId: EventLogMessage.StoreId
@@ -461,7 +469,7 @@ export interface ProjectionDomain<
   ) => Effect.Effect<ProjectionIntegrity, ProjectionError>
   readonly reactivityKeys: (
     entries: ReadonlyArray<EventJournal.Entry>,
-  ) => ReactivityKeys
+  ) => ProjectionReactivityKeys
 }
 
 export interface ProjectionOptions<
@@ -486,6 +494,13 @@ export interface ProjectionOptions<
    * absent. Reset-free projections remain fully usable without a gate.
    */
   readonly resetGate?: ProjectionResetGate | undefined
+  /**
+   * Existing focus/pageshow/visibility signals. On each signal the projection
+   * reconciles and compares durable identity, so a missed journal or projection
+   * hint still recovers without a poll. Absent means lifecycle recovery is not
+   * wired here.
+   */
+  readonly recoveryHints?: Stream.Stream<void> | undefined
 }
 
 /** Durable-intent outcome. The journal is never deleted by the projection. */
@@ -506,6 +521,31 @@ export interface ProjectionService<Row> {
   readonly status: Effect.Effect<ProjectionStatus>
   /** Deterministically catch up. Never fails; failures become observable status. */
   readonly reconcile: Effect.Effect<void>
+  /**
+   * Reconcile and compare durable identity, then coarse-invalidate every
+   * collection and currently observed entity when an external commit changed
+   * the shared database. Never fails.
+   */
+  readonly recheck: Effect.Effect<void>
+  /**
+   * Run the caller's actual query effect inside this database's own native
+   * `Reactivity` registry, registering its collection key before the first run.
+   * Health transitions invalidate the same key; the effect is never run outside
+   * a registration when the projection is open.
+   */
+  readonly observeCollection: <A, E>(
+    table: string,
+    effect: Effect.Effect<A, E>,
+  ) => Stream.Stream<A, E>
+  /**
+   * Keyed entity observation. The collection wakes on any entity change; this
+   * observation wakes only for the named entity, health, or a coarse recovery.
+   */
+  readonly observeEntity: <A, E>(
+    table: string,
+    id: string,
+    effect: Effect.Effect<A, E>,
+  ) => Stream.Stream<A, E>
   /** Start the hint loop and projection connection if they are not open yet. */
   readonly started: Effect.Effect<void>
   /**
@@ -563,9 +603,7 @@ export class ProjectionRepairRefused extends Data.TaggedError(
 interface Opened<Version extends IndexedDbVersion.AnyWithProps> {
   readonly qb: IndexedDbQueryBuilder.IndexedDbQueryBuilder<Version>
   readonly journal: EventJournal.EventJournal["Service"]
-  readonly reactivity: {
-    readonly invalidate: (keys: ReactivityKeys) => Effect.Effect<void>
-  }
+  readonly reactivity: Reactivity.Reactivity
 }
 
 interface LedgerRow {
@@ -838,9 +876,117 @@ export const makeProjection = <
     let appliedEntries = 0
     let journalScans = 0
     let lastJournalEntries = 0
+    // The durable identity this tab's mounted queries are known to reflect.
+    // `undefined` means no successful identity has been observed yet.
+    let lastIdentity: string | undefined
+    let recoveryDirty = false
+
+    // Channel and listener acquisition happens here, before any journal scan or
+    // read. A hint written between construction and the first reconcile is
+    // queued by the already-attached listener instead of lost in a fork gap.
+    const journalHints = yield* makeJournalHintStream(options.journalDatabase)
+    const projectionChannel = yield* makeProjectionHintChannel(
+      options.database.name,
+    )
+
+    const collectionKey = (table: string) => `${options.storeId}:${table}`
+    const entityKey = (table: string, id: string) =>
+      `${collectionKey(table)}:${id}`
+    const collectionKeys = domain.stores.map((store) =>
+      collectionKey(String(store.table)),
+    )
+    const storeKeyPrefix = `${options.storeId}:`
+
+    // Track entity observations so a coarse rebuild/reset can wake every
+    // mounted entity query even when its id is not in the changed set.
+    const observedEntities = new Map<string, Map<string, number>>()
+    const trackEntity = (table: string, id: string) => {
+      const collection = collectionKey(table)
+      let counts = observedEntities.get(collection)
+      if (counts === undefined) {
+        counts = new Map()
+        observedEntities.set(collection, counts)
+      }
+      counts.set(id, (counts.get(id) ?? 0) + 1)
+      return () => {
+        const current = observedEntities.get(collection)
+        if (current === undefined) return
+        const next = (current.get(id) ?? 0) - 1
+        if (next <= 0) current.delete(id)
+        else current.set(id, next)
+        if (current.size === 0) observedEntities.delete(collection)
+      }
+    }
+    const observedIds = (collection: string): ReadonlyArray<string> => [
+      ...(observedEntities.get(collection)?.keys() ?? []),
+    ]
+    /** Namespace a domain's collection keys with the bound resource store id. */
+    const knownKeys = (
+      keys: ProjectionReactivityKeys,
+    ): ProjectionReactivityKeys => {
+      const result: ProjectionReactivityKeys = {}
+      for (const [table, ids] of Object.entries(keys))
+        result[collectionKey(table)] = ids
+      return result
+    }
+    /** Wake every collection and every currently observed entity. */
+    const coarseKeys = (): ProjectionReactivityKeys => {
+      const result: ProjectionReactivityKeys = {}
+      for (const key of collectionKeys) result[key] = observedIds(key)
+      return result
+    }
+    /**
+     * Local wake for committed or externally hinted changes: rerun keyed
+     * observations and the coarse fallback. The revision is an invalidation
+     * wake, never durable commit evidence, and `invalidate` never fails.
+     */
+    const invalidateAndWake = (
+      value: Opened<Version>,
+      keys: ProjectionReactivityKeys,
+    ): Effect.Effect<void> =>
+      value.reactivity
+        .invalidate(keys)
+        .pipe(
+          Effect.andThen(
+            SubscriptionRef.update(revision, (current) => current + 1),
+          ),
+        )
+    /**
+     * A cross-tab projection hint only invalidates this builder's registry. It
+     * never reconciles, reposts, or opens the database; a hint before open is
+     * ignored because the first keyed read registers before it runs.
+     */
+    const receiveProjectionHint = (
+      message: ProjectionHintMessage,
+    ): Effect.Effect<void> =>
+      Effect.suspend(() => {
+        if (message.storeId !== options.storeId) return Effect.void
+        const value = opened
+        if (value === undefined) return Effect.void
+        const keys: ProjectionReactivityKeys = {}
+        let hasKeys = false
+        for (const [key, ids] of Object.entries(message.keys)) {
+          if (!key.startsWith(storeKeyPrefix)) continue
+          keys[key] = ids
+          hasKeys = true
+        }
+        for (const key of message.all) {
+          if (!key.startsWith(storeKeyPrefix)) continue
+          keys[key] = observedIds(key)
+          hasKeys = true
+        }
+        if (!hasKeys) return Effect.void
+        // Also wakes the coarse fallback, so an unregistered ordinary query
+        // observes a peer's committed projection.
+        return invalidateAndWake(value, keys)
+      })
 
     const signal = () => {
       dirty = true
+      Queue.offerUnsafe(wake, undefined)
+    }
+    const signalRecovery = () => {
+      recoveryDirty = true
       Queue.offerUnsafe(wake, undefined)
     }
 
@@ -920,11 +1066,16 @@ export const makeProjection = <
     const ensureLoop: Effect.Effect<void> = Effect.suspend(() => {
       if (loopStarted) return Effect.void
       return Effect.gen(function* () {
-        const hints = yield* makeJournalHintStream(
-          options.journalDatabase,
-        ).pipe(Effect.provideService(Scope.Scope, scope))
-        yield* hints.pipe(
+        yield* journalHints.pipe(
           Stream.runForEach(() => Effect.sync(signal)),
+          Effect.forkIn(scope),
+        )
+        yield* projectionChannel.messages.pipe(
+          Stream.runForEach(receiveProjectionHint),
+          Effect.forkIn(scope),
+        )
+        yield* (options.recoveryHints ?? Stream.empty).pipe(
+          Stream.runForEach(() => Effect.sync(signalRecovery)),
           Effect.forkIn(scope),
         )
         // The scoped coalescing loop survives individual failures and defects:
@@ -933,9 +1084,11 @@ export const makeProjection = <
         yield* Effect.forever(
           Effect.gen(function* () {
             yield* Queue.take(wake)
-            while (dirty) {
+            while (dirty || recoveryDirty) {
+              const recovery = recoveryDirty
               dirty = false
-              yield* reconcile
+              recoveryDirty = false
+              yield* recovery ? recheck : reconcile
             }
           }).pipe(
             Effect.catchCauseIf(
@@ -1094,6 +1247,40 @@ export const makeProjection = <
             : [reset.binding, reset.token, reset.phase],
         ),
       ])
+
+    /**
+     * Recompute the durable identity a successful commit leaves behind, without
+     * an extra read transaction. A rebuild clears the ledger and writes exactly
+     * the targets; an apply appends the targets to the readable ledger.
+     */
+    const identityAfter = (
+      snapshot: Snapshot,
+      meta: MetaRow,
+      rebuilt: boolean,
+      targets: ReadonlyArray<EventJournal.Entry>,
+    ): string => {
+      const base =
+        rebuilt || snapshot.ledger._tag !== "ok" ? [] : snapshot.ledger.value
+      const rows: ReadonlyArray<LedgerRow> = [
+        ...base,
+        ...targets.map((entry) => ({
+          namespace: options.storeId,
+          entryId: entry.idString,
+          event: entry.event,
+          primaryKey: entry.primaryKey,
+          appliedAt: 0,
+        })),
+      ]
+      return identityOf({
+        meta: { _tag: "ok", value: meta },
+        ledger: { _tag: "ok", value: rows },
+        integrity: {
+          _tag: "ok",
+          value: { rowCount: meta.rowCount, rowDigest: meta.rowDigest },
+        },
+        reset: { _tag: "ok", value: undefined },
+      })
+    }
 
     const planFor = (
       snapshot: Snapshot,
@@ -1300,7 +1487,7 @@ export const makeProjection = <
       value: Opened<Version>,
       snapshot: Snapshot,
     ): Effect.Effect<
-      void,
+      MetaRow,
       ProjectionError | CasConflict | ProjectionSessionError
     > =>
       writeTransaction(
@@ -1309,7 +1496,7 @@ export const makeProjection = <
         Effect.gen(function* () {
           const integrity = yield* domain.integrity(value.qb, options.storeId)
           const updatedAt = yield* Clock.currentTimeMillis
-          yield* metaOf(value.qb).upsert({
+          const meta: MetaRow = {
             namespace: options.storeId,
             binding,
             generation: randomToken(),
@@ -1317,7 +1504,9 @@ export const makeProjection = <
             rowCount: integrity.rowCount,
             rowDigest: integrity.rowDigest,
             updatedAt,
-          })
+          }
+          yield* metaOf(value.qb).upsert(meta)
+          return meta
         }),
       )
 
@@ -1326,7 +1515,34 @@ export const makeProjection = <
       readonly committed: ReadonlyArray<EventJournal.Entry>
       readonly cleared: boolean
       readonly blocked: boolean
+      readonly identities:
+        | { readonly before: string; readonly after: string }
+        | undefined
     }
+
+    /**
+     * Post-commit projection notification. It runs outside every projection
+     * transaction, invalidates the same native registry, bumps the coarse
+     * `changes` fallback, and posts one content-free cross-tab hint. `undefined`
+     * keys mean a coarse rebuild/reset that wakes every collection and observed
+     * entity; otherwise only the named entities and their collection wake.
+     */
+    const publishCommitted = (
+      value: Opened<Version>,
+      known: ProjectionReactivityKeys | undefined,
+    ): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        const keys = known === undefined ? coarseKeys() : knownKeys(known)
+        yield* invalidateAndWake(value, keys)
+        yield* projectionChannel
+          .post({
+            type: "projection",
+            storeId: options.storeId,
+            keys: known === undefined ? {} : keys,
+            all: known === undefined ? collectionKeys : [],
+          })
+          .pipe(Effect.ignore)
+      })
 
     const resetGate = options.resetGate
     // Explicit three-state marker evidence. `unavailable` must never be read as
@@ -1496,7 +1712,7 @@ export const makeProjection = <
       targets: ReadonlyArray<EventJournal.Entry>,
       prepared: ReadonlyArray<Prepared>,
     ): Effect.Effect<
-      void,
+      MetaRow,
       ProjectionError | CasConflict | ProjectionSessionError
     > =>
       commit(
@@ -1505,7 +1721,7 @@ export const makeProjection = <
         { _tag: "rebuild", targets },
         prepared,
         resetOf(value.qb).delete().equals(options.storeId),
-      ).pipe(Effect.asVoid)
+      )
 
     const resetOnce = (
       value: Opened<Version>,
@@ -1526,6 +1742,9 @@ export const makeProjection = <
         }
         if (reset === undefined) {
           yield* fenceReset(value, snapshot)
+          // The fence cleared this resource's rows in a committed transaction.
+          // Notify after it commits; the phase advance below changes no rows.
+          yield* publishCommitted(value, undefined)
         }
         // `needs-request` recovery always republishes and advances. Marker
         // absence never proves completion for this phase.
@@ -1573,6 +1792,7 @@ export const makeProjection = <
     > =>
       Effect.gen(function* () {
         const snapshot = yield* readSnapshot(value.qb)
+        const before = identityOf(snapshot)
         const entries = yield* value.journal.entries.pipe(
           Effect.mapBoth({
             onFailure: (cause) =>
@@ -1590,6 +1810,7 @@ export const makeProjection = <
               committed: [],
               cleared: false,
               blocked: true,
+              identities: undefined,
             }),
           )
 
@@ -1623,13 +1844,17 @@ export const makeProjection = <
             return yield* block({ _tag: "resetPending", phase: "requested" })
           const relevant = entries.filter(domain.isRelevant)
           const prepared = yield* prepareEntries(relevant, entries)
-          yield* completeReset(value, snapshot, relevant, prepared)
+          const meta = yield* completeReset(value, snapshot, relevant, prepared)
           appliedEntries += relevant.length
           return {
             journalEntries: entries.length,
             committed: relevant,
             cleared: true,
             blocked: false,
+            identities: {
+              before,
+              after: identityAfter(snapshot, meta, true, relevant),
+            },
           }
         }
         // A marker with no durable phase row is the legacy raw schedule path.
@@ -1644,53 +1869,82 @@ export const makeProjection = <
           return yield* block(plan.reason)
         }
         if (plan._tag === "noop") {
-          if (plan.initializeMeta) yield* initializeMeta(value, snapshot)
+          const meta = plan.initializeMeta
+            ? yield* initializeMeta(value, snapshot)
+            : undefined
           return {
             journalEntries: entries.length,
             committed: [],
             cleared: false,
             blocked: false,
+            identities: {
+              before,
+              after:
+                meta === undefined
+                  ? before
+                  : identityAfter(snapshot, meta, false, []),
+            },
           }
         }
         const targets = plan._tag === "apply" ? plan.pending : plan.relevant
         const prepared = yield* prepareEntries(targets, entries)
-        yield* commit(value, snapshot, { _tag: plan._tag, targets }, prepared)
+        const meta = yield* commit(
+          value,
+          snapshot,
+          { _tag: plan._tag, targets },
+          prepared,
+        )
         appliedEntries += targets.length
         return {
           journalEntries: entries.length,
           committed: targets,
           cleared: plan._tag === "rebuild",
           blocked: false,
+          identities: {
+            before,
+            after: identityAfter(
+              snapshot,
+              meta,
+              plan._tag === "rebuild",
+              targets,
+            ),
+          },
         }
       })
 
     const attemptReconcile = (
       value: Opened<Version>,
-    ): Effect.Effect<void, ProjectionError | ProjectionSessionError> =>
+    ): Effect.Effect<
+      string | undefined,
+      ProjectionError | ProjectionSessionError
+    > =>
       Effect.gen(function* () {
         const maxAttempts = 4
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
           const result = yield* Effect.exit(attemptOnce(value))
           if (Exit.isSuccess(result)) {
             const outcome = result.value
-            if (outcome.blocked) return
-            if (outcome.committed.length > 0 || outcome.cleared) {
-              // Post-commit only: never invalidate inside the transaction.
-              yield* value.reactivity
-                .invalidate(domain.reactivityKeys(outcome.committed))
-                .pipe(
-                  Effect.mapError(
-                    (cause) =>
-                      new ProjectionError({
-                        operation: "invalidate",
-                        cause,
-                      }),
-                  ),
-                )
-              yield* SubscriptionRef.update(revision, (value) => value + 1)
+            if (outcome.identities !== undefined) {
+              const { before, after } = outcome.identities
+              // Advance the observed identity only when no unrelated external
+              // change was already pending. Otherwise leave it stale so
+              // `recheck` still coarse-invalidates for the external rows.
+              if (lastIdentity === undefined || before === lastIdentity)
+                lastIdentity = after
             }
-            yield* setReady(outcome.journalEntries, journalScans)
-            return
+            if (!outcome.blocked) {
+              if (outcome.committed.length > 0 || outcome.cleared) {
+                // Post-commit only: never invalidate inside the transaction.
+                yield* publishCommitted(
+                  value,
+                  outcome.cleared
+                    ? undefined
+                    : domain.reactivityKeys(outcome.committed),
+                )
+              }
+              yield* setReady(outcome.journalEntries, journalScans)
+            }
+            return outcome.identities?.after
           }
           const error = errorOf(result)
           if (error instanceof CasConflict) continue
@@ -1733,6 +1987,106 @@ export const makeProjection = <
 
     const started = sync(false)
     const reconcile = sync(true)
+
+    const healthSignal = SubscriptionRef.changes(health).pipe(
+      // Skip the replayed current tag; only a real health transition wakes.
+      Stream.drop(1),
+      Stream.map(() => undefined),
+    )
+
+    /**
+     * Lifecycle/focus recovery for a missed projection hint. Reconcile covers a
+     * journal committed before materialization; comparing the durable identity
+     * additionally detects another tab's commit that this tab never applied.
+     * Never fails.
+     */
+    const recheckCore = lock.withPermit(
+      Effect.gen(function* () {
+        yield* ensureLoop
+        const value = yield* ensureOpen
+        const known = lastIdentity
+        const after = yield* lockedReconcile(value)
+        if (after === undefined) return
+        if (known === undefined) {
+          lastIdentity = after
+          return
+        }
+        if (lastIdentity === known && after !== known) {
+          // External change: wake every collection and every observed entity.
+          yield* invalidateAndWake(value, coarseKeys())
+          lastIdentity = after
+          return
+        }
+        // Reconcile already advanced past this tab's own safe commit.
+        lastIdentity = after
+      }),
+    )
+
+    const recheck: ProjectionService<Row>["recheck"] = settle(recheckCore)
+
+    /**
+     * Register the caller's actual effect as a native keyed query, then start a
+     * scoped health watcher that invalidates only the same key. Registration
+     * precedes the first run, so no commit can slip between subscription and
+     * read.
+     */
+    const establish = <A, E>(
+      value: Opened<Version>,
+      keys: ReadonlyArray<string>,
+      effect: Effect.Effect<A, E>,
+    ): Stream.Stream<A, E> =>
+      Stream.unwrap(
+        healthSignal.pipe(
+          Stream.runForEach(() =>
+            value.reactivity.invalidate(keys).pipe(Effect.ignore),
+          ),
+          Effect.forkScoped,
+          Effect.as(value.reactivity.stream(keys, effect)),
+        ),
+      )
+
+    const observe = <A, E>(
+      keys: ReadonlyArray<string>,
+      effect: Effect.Effect<A, E>,
+    ): Stream.Stream<A, E> => {
+      function attempt(): Stream.Stream<A, E> {
+        return Stream.unwrap(
+          Effect.gen(function* () {
+            yield* started
+            const opened = yield* Effect.exit(ensureOpen)
+            if (Exit.isSuccess(opened))
+              return establish(opened.value, keys, effect)
+            // No registry exists during an open/session failure, so no
+            // successful read can race. Surface the failure once as a value and
+            // keep the observation alive for the next health transition.
+            return Stream.fromEffect(effect).pipe(
+              Stream.concat(
+                healthSignal.pipe(Stream.switchMap(() => attempt())),
+              ),
+            )
+          }),
+        )
+      }
+      return attempt()
+    }
+
+    const observeCollection: ProjectionService<Row>["observeCollection"] = (
+      table,
+      effect,
+    ) => observe([collectionKey(table)], effect)
+
+    const observeEntity: ProjectionService<Row>["observeEntity"] = (
+      table,
+      id,
+      effect,
+    ) =>
+      Stream.unwrap(
+        Effect.gen(function* () {
+          const release = trackEntity(table, id)
+          yield* Effect.addFinalizer(() => Effect.sync(release))
+          return observe([entityKey(table, id)], effect)
+        }),
+      )
 
     const dieBlocked = (
       reason: ProjectionBlockedReason,
@@ -1821,15 +2175,9 @@ export const makeProjection = <
           prepared,
         )
         appliedEntries += relevant.length
-        yield* value.reactivity
-          .invalidate(domain.reactivityKeys(relevant))
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProjectionError({ operation: "invalidate", cause }),
-            ),
-          )
-        yield* SubscriptionRef.update(revision, (revision) => revision + 1)
+        // A repair rebuild changes every row, so wake every collection and
+        // observed entity after its transaction commits, then post one hint.
+        yield* publishCommitted(value, undefined)
         yield* setReady(entries.length, journalScans)
         return { _tag: "repaired", generation: meta.generation }
       })
@@ -2046,6 +2394,9 @@ export const makeProjection = <
       ),
       status: SubscriptionRef.get(status),
       reconcile,
+      recheck,
+      observeCollection,
+      observeEntity,
       started,
       reset,
       repair,

@@ -15,6 +15,9 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Layer from "effect/Layer"
 import * as KeyValueStore from "effect/persistence/KeyValueStore"
+import type * as AsyncResult from "effect/reactivity/AsyncResult"
+import * as Atom from "effect/reactivity/Atom"
+import * as AtomRegistry from "effect/reactivity/AtomRegistry"
 import * as Schedule from "effect/Schedule"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
@@ -46,6 +49,7 @@ import {
   makeProjectionDatabase,
   type ProjectionDatabase,
 } from "../src/replication/ProjectionDatabase.ts"
+import * as ReplicaAtom from "../src/replication/ReplicaAtom.ts"
 import {
   replicaAddressForDatabase,
   type ReplicaPlatform,
@@ -1997,4 +2001,254 @@ export const runPendingReleaseProbe = async (label: string) => {
     }
   })
   return Effect.runPromise(program)
+}
+
+// ---------------------------------------------------------------------------
+// P04: cross-tab reactivity on the real registry and projection hint channel.
+// Production bookmarks remain on the in-memory replica; this probe builds the
+// experimental persistent graph in each page.
+// ---------------------------------------------------------------------------
+
+interface ReactiveProbe {
+  readonly scope: Scope.Closeable
+  readonly projection: ProjectionService<Bookmark>
+  readonly journalDatabase: string
+  readonly projectionDatabase: string
+  readonly registry: AtomRegistry.AtomRegistry
+  readonly atom: Atom.Atom<
+    AsyncResult.AsyncResult<ReadonlyMap<string, Bookmark>, unknown>
+  >
+  readonly write: Atom.Writable<
+    AsyncResult.AsyncResult<Bookmark, unknown>,
+    unknown
+  >
+  readonly atomUpdates: { count: number }
+  readonly unsubscribe: () => void
+}
+
+const reactiveProbes = new Map<string, ReactiveProbe>()
+
+const requireReactive = (label: string) =>
+  requireEntry(reactiveProbes, label, "reactive")
+
+const reactiveStoreId = (label: string) =>
+  BookmarksDescriptor.resource.make(label)
+
+const reactiveAtomValue = (probe: ReactiveProbe) =>
+  probe.registry.get(probe.atom) as AsyncResult.AsyncResult<
+    ReadonlyMap<string, Bookmark>,
+    unknown
+  >
+
+const reactiveRows = (probe: ReactiveProbe) => {
+  const value = reactiveAtomValue(probe)
+  return value._tag === "Success" ? rowsOf(value.value.values()) : []
+}
+
+const waitReactiveSuccess = (probe: ReactiveProbe) =>
+  Effect.retry(
+    Effect.suspend(() =>
+      reactiveAtomValue(probe)._tag === "Success"
+        ? Effect.void
+        : Effect.fail("not ready"),
+    ),
+    { schedule: Schedule.spaced("10 millis"), times: 400 },
+  )
+
+/** Wait for the mounted atom to reflect the committed row set. */
+const waitReactiveRows = (
+  probe: ReactiveProbe,
+  predicate: (rows: ReadonlyArray<ProbeRow>) => boolean,
+) =>
+  Effect.retry(
+    Effect.suspend(() =>
+      predicate(reactiveRows(probe)) ? Effect.void : Effect.fail("not applied"),
+    ),
+    { schedule: Schedule.spaced("10 millis"), times: 400 },
+  )
+
+export const openReactiveProbe = async (label: string) => {
+  const program = Effect.gen(function* () {
+    const scope = yield* Scope.make()
+    const platform = replicaPlatform(window.location.origin)
+    const projectionDatabase = platform.resolveAddress("projection").database
+    const layer = BookmarkProjectionReplica.layer(
+      Layer.succeed(BrowserReplica.Owner, { userId: label, platform }),
+    ).pipe(
+      Layer.provide(
+        Layer.effect(
+          AccountProjection,
+          makeAccountProjection({ database: projectionDatabase }).pipe(
+            Effect.provideService(Scope.Scope, scope),
+          ),
+        ),
+      ),
+    )
+    const context = yield* Layer.buildWithScope(layer, scope)
+    const projection = Context.get(context, MaterializedBookmarks)
+    // Reuse the already-built replica context so the atom and the recheck/
+    // status service observe the same instance.
+    const graph = ReplicaAtom.make(Layer.succeedContext(context))
+    const registry = AtomRegistry.make()
+    const atom = graph.query(reactiveStoreId(label), ReadBookmarks)(undefined)
+    const atomUpdates = { count: 0 }
+    const unsubscribe = registry.subscribe(atom, () => {
+      atomUpdates.count += 1
+    })
+    registry.mount(atom)
+    const write = graph.mutation(reactiveStoreId(label), WriteBookmark)
+    const journalDatabase = platform.resolveAddress(
+      BookmarksDescriptor.resource.journalDatabase(label),
+    ).database
+    const probe: ReactiveProbe = {
+      scope,
+      projection,
+      journalDatabase,
+      projectionDatabase,
+      registry,
+      atom,
+      write: write as unknown as Atom.Writable<
+        AsyncResult.AsyncResult<Bookmark, unknown>,
+        unknown
+      >,
+      atomUpdates,
+      unsubscribe,
+    }
+    reactiveProbes.set(label, probe)
+    yield* waitReactiveSuccess(probe).pipe(Effect.orDie)
+    return {
+      rows: reactiveRows(probe),
+      atomUpdates: atomUpdates.count,
+      storeId: reactiveStoreId(label),
+      journalDatabase,
+      projectionDatabase,
+    }
+  })
+  return Effect.runPromise(program)
+}
+
+export const reactiveStateProbe = async (label: string) => {
+  const probe = requireReactive(label)
+  const program = Effect.gen(function* () {
+    const status = yield* probe.projection.status
+    return {
+      rows: reactiveRows(probe),
+      atomUpdates: probe.atomUpdates.count,
+      tag: reactiveAtomValue(probe)._tag,
+      status: status._tag,
+      appliedEntries: status._tag === "ready" ? status.appliedEntries : -1,
+      journalScans:
+        status._tag === "ready" || status._tag === "blocked"
+          ? status.journalScans
+          : -1,
+    }
+  })
+  return Effect.runPromise(program)
+}
+
+export const reactiveMutateProbe = async (
+  label: string,
+  id: string,
+  msecs: number,
+) => {
+  const probe = requireReactive(label)
+  const program = Effect.gen(function* () {
+    probe.registry.set(
+      probe.write,
+      BookmarkRow.set({ characterId: id, createdAt: new Date(msecs) }).payload,
+    )
+    yield* AtomRegistry.getResult(probe.registry, probe.write, {
+      suspendOnWaiting: true,
+    }).pipe(Effect.orDie)
+    yield* waitReactiveRows(probe, (rows) =>
+      rows.some((row) => row.id === id),
+    ).pipe(Effect.orDie)
+    const status = yield* probe.projection.status
+    return {
+      rows: reactiveRows(probe),
+      atomUpdates: probe.atomUpdates.count,
+      appliedEntries: status._tag === "ready" ? status.appliedEntries : -1,
+    }
+  })
+  return Effect.runPromise(program)
+}
+
+/** Lifecycle/focus recovery entry point in place of a real visibility event. */
+export const reactiveRecheckProbe = async (
+  label: string,
+  expectedId?: string,
+) => {
+  const probe = requireReactive(label)
+  const program = Effect.gen(function* () {
+    yield* probe.projection.recheck
+    yield* (
+      expectedId === undefined
+        ? waitReactiveSuccess(probe)
+        : waitReactiveRows(probe, (rows) =>
+            rows.some((row) => row.id === expectedId),
+          )
+    ).pipe(Effect.orDie)
+    const status = yield* probe.projection.status
+    return {
+      rows: reactiveRows(probe),
+      atomUpdates: probe.atomUpdates.count,
+      appliedEntries: status._tag === "ready" ? status.appliedEntries : -1,
+    }
+  })
+  return Effect.runPromise(program)
+}
+
+/**
+ * Commit to the journal without materializing or posting: the writer "crashed"
+ * between the durable journal commit and the projection transaction.
+ */
+export const reactiveStageJournalProbe = async (
+  label: string,
+  id: string,
+  msecs: number,
+) => {
+  const probe = requireReactive(label)
+  const program = Effect.gen(function* () {
+    const scope = yield* Scope.make()
+    const context = yield* Layer.buildWithScope(
+      localProjection.journal(probe.journalDatabase),
+      scope,
+    )
+    const journal = Context.get(context, EventJournal.EventJournal)
+    const payload = Schema.encodeSync(
+      SchemaBinary.toCodec(BookmarkRow.payload),
+    )(BookmarkRow.set({ characterId: id, createdAt: new Date(msecs) }).payload)
+    yield* journal.writeMany({
+      entries: [{ event: BookmarkRow.tag, primaryKey: id, payload }],
+      effect: () => Effect.void,
+    })
+    const entries = (yield* journal.entries).length
+    yield* Scope.close(scope, Exit.void)
+    return { journalEntries: entries }
+  })
+  return Effect.runPromise(program)
+}
+
+/**
+ * Post one valid projection invalidation that yields an unchanged row set, so
+ * the receiver reruns its keyed query and equivalent-result equality is the
+ * only thing preventing a visible update.
+ */
+export const reactiveRedundantHintProbe = async (label: string) => {
+  const probe = requireReactive(label)
+  const value = reactiveAtomValue(probe)
+  const ids = value._tag === "Success" ? [...value.value.keys()] : []
+  const storeId = String(reactiveStoreId(label))
+  const key = `${storeId}:${BookmarkProjectionTable.tableName}`
+  const channel = new BroadcastChannel(
+    `effect-projection-hints:${probe.projectionDatabase}`,
+  )
+  channel.postMessage({
+    type: "projection",
+    storeId,
+    keys: { [key]: ids },
+    all: [],
+  })
+  channel.close()
+  return { posted: ids.length, key }
 }
