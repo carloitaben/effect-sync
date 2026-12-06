@@ -8,6 +8,7 @@ import * as AsyncResult from "effect/reactivity/AsyncResult"
 import * as Atom from "effect/reactivity/Atom"
 import * as AtomRegistry from "effect/reactivity/AtomRegistry"
 import type * as Reactivity from "effect/reactivity/Reactivity"
+import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import * as BrowserReplica from "./BrowserReplica.ts"
 import type * as Mutation from "./Mutation.ts"
@@ -62,25 +63,45 @@ export const make = <E, Services = never>(
         })
 
   const queries = Atom.family(({ spaceId, definition, payload }: QueryKey) => {
+    const successEquivalence = Schema.toEquivalence(definition.successSchema)
+    /**
+     * Suppress only equivalent successes. Failures, tag transitions, and
+     * waiting changes always notify, so a failed read can never be hidden by a
+     * previous success or a stale `previousSuccess`.
+     */
+    const equal = (
+      current: AsyncResult.AsyncResult<unknown, unknown>,
+      next: AsyncResult.AsyncResult<unknown, unknown>,
+    ): boolean =>
+      current._tag === "Success" &&
+      next._tag === "Success" &&
+      current.waiting === next.waiting &&
+      successEquivalence(current.value, next.value)
+
     const observed = runtime
       .atom(
         Stream.unwrap(
           BrowserReplica.Service.use((replica) =>
             Effect.map(replica.space(spaceId), (space) =>
-              // Changes starts with the current projection, so there is no gap
-              // between the initial read and starting to observe invalidations.
-              space.changes.pipe(
+              // The observed effect is the actual query, wrapped so a failed
+              // read is a value. A keyed implementation registers its keys in
+              // the journal's own registry before this effect first runs; an
+              // unregistered query keeps the coarse `changes` fallback.
+              space.observe(
+                definition,
+                payload,
                 // The family erases individual query payloads and errors.
-                Stream.mapEffect(() =>
-                  // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context
-                  Effect.exit(replica.query(definition, payload)),
-                ),
+                // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context
+                Effect.exit(replica.query(definition, payload)),
               ),
             ),
           ),
         ),
       )
-      .pipe(Atom.map(AsyncResult.flatMap(AsyncResult.fromExit)))
+      .pipe(
+        Atom.map(AsyncResult.flatMap(AsyncResult.fromExit)),
+        Atom.withEquality(equal),
+      )
     const owned = view(observed)
     return options?.idleTTL === undefined
       ? owned

@@ -21,10 +21,15 @@ import {
 import { discardGate, localProjection } from "../sync/BrowserPlatform.ts"
 import {
   BookmarkProjectionDomain,
+  BookmarkProjectionTable,
   MaterializedBookmarks,
 } from "./BookmarkProjection.ts"
 import * as BookmarkProjectionHandlers from "./BookmarkProjectionHandlers.ts"
-import { BookmarkCompaction, BookmarksDefinition } from "./Bookmarks.ts"
+import {
+  BookmarkCompaction,
+  BookmarksDefinition,
+  ReadBookmarks,
+} from "./Bookmarks.ts"
 import { BookmarksDescriptor } from "./BookmarksDescriptor.ts"
 
 const resource = {
@@ -84,6 +89,9 @@ const locals = (
         storeId,
         journal: options.journal ?? localProjection.journal,
         resetGate,
+        // The existing focus/pageshow/visibility signals cover a missed
+        // journal/projection hint without a poll.
+        recoveryHints: platform.recoveryHints,
       })
       const writeGate = yield* makeProjectionWriteGate({
         database: accountProjection,
@@ -95,6 +103,17 @@ const locals = (
       return Layer.mergeAll(
         Layer.succeed(MaterializedBookmarks, projection),
         Layer.succeed(ProjectionWriteGate, writeGate),
+        // Keyed observation of this resource's collection. Unregistered queries
+        // keep the coarse committed/health fallback in `changes`.
+        Layer.succeed(BrowserReplica.QueryObserver, {
+          observe: (operation, _payload, effect) =>
+            operation === ReadBookmarks
+              ? projection.observeCollection(
+                  BookmarkProjectionTable.tableName,
+                  effect,
+                )
+              : undefined,
+        }),
         Layer.succeed(Mutation.ClientLifecycle, {
           afterApply: () => Effect.void,
           afterWrite: () => projection.reconcile,
