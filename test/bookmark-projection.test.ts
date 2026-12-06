@@ -29,7 +29,6 @@ import {
   BookmarkProjectionTable,
   MaterializedBookmarks,
 } from "../src/bookmarks/BookmarkProjection.ts"
-import * as BookmarkProjectionReplica from "../src/bookmarks/BookmarkProjectionReplica.ts"
 import {
   BookmarkRow,
   ReadBookmarks,
@@ -37,6 +36,7 @@ import {
   type Bookmark,
 } from "../src/bookmarks/Bookmarks.ts"
 import { BookmarksDescriptor } from "../src/bookmarks/BookmarksDescriptor.ts"
+import * as BookmarksReplica from "../src/bookmarks/BookmarksReplica.ts"
 import * as BrowserReplica from "../src/replication/BrowserReplica.ts"
 import {
   ProgressTable,
@@ -921,7 +921,7 @@ describe("durable projection seam (fake IndexedDB)", () => {
 })
 
 // ---------------------------------------------------------------------------
-// Experimental replica composition through the ordinary mutation/query APIs.
+// Persistent replica composition through the ordinary mutation/query APIs.
 // ---------------------------------------------------------------------------
 
 const remoteNever = () =>
@@ -957,16 +957,16 @@ const accountProjectionLayer = (
     }),
   )
 
-const openExperimental = (
+const openPersistent = (
   userId: string,
   journal: EventJournal.EventJournal["Service"],
-  options: BookmarkProjectionReplica.ExperimentalOptions = {},
+  options: BookmarksReplica.PersistentOptions = {},
 ) =>
   Effect.gen(function* () {
     const serverUrl = uniqueDatabase("server")
     const scope = yield* Scope.make()
     const context = yield* Layer.buildWithScope(
-      BookmarkProjectionReplica.layer(
+      BookmarksReplica.layer(
         Layer.succeed(BrowserReplica.Owner, {
           userId,
           platform: memoryPlatform(userId, journal, serverUrl),
@@ -985,7 +985,7 @@ const openExperimental = (
     return { scope, space, context, serverUrl }
   })
 
-/** Durable marker double for the experimental layer reset gate. */
+/** Durable marker double for the persistent layer reset gate. */
 const resetGateDouble = (
   options: { readonly marker?: boolean; readonly gateDelayMs?: number } = {},
 ) =>
@@ -1002,8 +1002,8 @@ const resetGateDouble = (
     return { gate, marker }
   })
 
-describe("experimental bookmark replica", () => {
-  it("infers the experimental query success type", () => {
+describe("persistent bookmark replica", () => {
+  it("infers the persistent query success type", () => {
     const platform: ReplicaPlatform = {
       resolveAddress: (database) =>
         resolveReplicaAddress(database, {
@@ -1019,7 +1019,7 @@ describe("experimental bookmark replica", () => {
       recoveryHints: Stream.empty,
     }
     const graph = ReplicaAtom.make(
-      BookmarkProjectionReplica.layer(
+      BookmarksReplica.layer(
         Layer.succeed(BrowserReplica.Owner, { userId: "alice", platform }),
       ).pipe(Layer.provide(accountProjectionLayer("http://type", "alice"))),
     )
@@ -1047,7 +1047,7 @@ describe("experimental bookmark replica", () => {
       yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
       const serverUrl = uniqueDatabase("server")
       const context = yield* Layer.buildWithScope(
-        BookmarkProjectionReplica.layer(
+        BookmarksReplica.layer(
           Layer.succeed(BrowserReplica.Owner, {
             userId: "alice",
             platform: memoryPlatform("alice", journal, serverUrl),
@@ -1079,7 +1079,7 @@ describe("experimental bookmark replica", () => {
       yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
       const serverUrl = uniqueDatabase("server")
       const context = yield* Layer.buildWithScope(
-        BookmarkProjectionReplica.layer(
+        BookmarksReplica.layer(
           Layer.succeed(BrowserReplica.Owner, {
             userId: "alice",
             platform: memoryPlatform("alice", journal, serverUrl),
@@ -1105,7 +1105,7 @@ describe("experimental bookmark replica", () => {
   it.live("commits through the journal then reads the materialized row", () =>
     Effect.gen(function* () {
       const journal = yield* EventJournal.makeMemory
-      const { scope, space, serverUrl } = yield* openExperimental(
+      const { scope, space, serverUrl } = yield* openPersistent(
         "alice",
         journal,
       )
@@ -1145,7 +1145,7 @@ describe("experimental bookmark replica", () => {
       const scope = yield* Scope.make()
       yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
       const graph = ReplicaAtom.make(
-        BookmarkProjectionReplica.layer(
+        BookmarksReplica.layer(
           Layer.succeed(BrowserReplica.Owner, {
             userId: "alice",
             platform: memoryPlatform("alice", journal),
@@ -1195,7 +1195,7 @@ describe("experimental bookmark replica", () => {
         const serverUrl = uniqueDatabase("server")
         const platform = memoryPlatform("alice", base, serverUrl)
         const graph = ReplicaAtom.make(
-          BookmarkProjectionReplica.layer(
+          BookmarksReplica.layer(
             Layer.succeed(BrowserReplica.Owner, {
               userId: "alice",
               platform,
@@ -1249,7 +1249,7 @@ describe("experimental bookmark replica", () => {
       Effect.gen(function* () {
         const journal = yield* EventJournal.makeMemory
         const gate = yield* resetGateDouble()
-        const { scope, space, context } = yield* openExperimental(
+        const { scope, space, context } = yield* openPersistent(
           "alice",
           journal,
           { resetGate: gate.gate },
@@ -1317,7 +1317,7 @@ describe("experimental bookmark replica", () => {
       yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
       const serverUrl = uniqueDatabase("gate-scope")
       const context = yield* Layer.buildWithScope(
-        BookmarkProjectionReplica.layer(
+        BookmarksReplica.layer(
           Layer.succeed(BrowserReplica.Owner, {
             userId: "alice",
             platform: memoryPlatform("alice", journal, serverUrl),
@@ -1351,7 +1351,7 @@ describe("experimental bookmark replica", () => {
     Effect.gen(function* () {
       const journal = yield* EventJournal.makeMemory
       const gate = yield* resetGateDouble({ gateDelayMs: 200 })
-      const { scope, space, context } = yield* openExperimental(
+      const { scope, space, context } = yield* openPersistent(
         "alice",
         journal,
         { resetGate: gate.gate },

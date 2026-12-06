@@ -23,7 +23,7 @@ Scalars live in `CharacterRow.v1` events. Text edits are binary Yjs updates insi
 
 ### Browser lifecycle
 
-[`ReplicaRuntime.ts`](src/sync/ReplicaRuntime.ts) shares one WebSocket protocol per active server/account runtime. Each character, preferences, and private bookmarks graph binds **one** store and projection; graphs share transport, not data. [`BrowserReplica.layer`](src/replication/BrowserReplica.ts) builds that bound graph. Internally, [`Replica.openLog`](src/replication/Replica.ts) resolves the address, initializes identity, installs native handlers, restores the in-memory projection from the journal, and starts sync and status observation. It is infrastructure, not the feature opening API.
+[`ReplicaRuntime.ts`](src/sync/ReplicaRuntime.ts) shares one WebSocket protocol per active server/account runtime. Each character, preferences, and private bookmarks graph binds **one** store and projection; graphs share transport, not data. [`BrowserReplica.layer`](src/replication/BrowserReplica.ts) builds that bound graph. Internally, [`Replica.openLog`](src/replication/Replica.ts) resolves the address, initializes identity, installs native handlers, restores its projection from the journal (character/preferences in memory; bookmarks from the shared account projection by default), and starts sync and status observation. It is infrastructure, not the feature opening API.
 
 [`ReplicaPlatform.ts`](src/replication/ReplicaPlatform.ts) defines the platform and address helpers; [`BrowserPlatform.ts`](src/sync/BrowserPlatform.ts) supplies browser storage and transport. The account resolver scopes physical journal addresses and related remote-ID, offline, discard, and hint keys by server and account. A physical address is not a native EventLog store ID. Browser identity startup requires Web Locks and fails explicitly when they are unavailable.
 
@@ -153,7 +153,7 @@ Define store metadata with `ReplicaDescriptor.make`; [`BookmarksDescriptor.ts`](
 
 ### 2. Implement handlers and supply the browser owner
 
-[`BookmarkHandlers.ts`](src/bookmarks/BookmarkHandlers.ts) implements the declared operations against a scoped in-memory `Projection` service. `.toLayer` takes a handler or a typed Effect that builds one:
+[`BookmarkProjectionHandlers.ts`](src/bookmarks/BookmarkProjectionHandlers.ts) is the production handler layer: a journal-only write plus reads from the materialized `AccountProjection`. [`BookmarkHandlers.ts`](src/bookmarks/BookmarkHandlers.ts) remains the explicit in-memory adapter used by `BookmarksReplica.layerMemory`, the independent oracle, and generic replica tests. `.toLayer` takes a handler or a typed Effect that builds one:
 
 ```ts
 const readBookmarks = ReadBookmarks.toLayer(
@@ -169,7 +169,7 @@ const writeBookmark = WriteBookmark.toLayer(
 export const layer = Layer.merge(writeBookmark, readBookmarks)
 ```
 
-The app's `browserOwner` Layer supplies the account ID, platform, and shared transport state. [`BookmarksReplica.ts`](src/bookmarks/BookmarksReplica.ts) binds that owner to its account resource and provides the handler and projection Layers. The `changes` stream emits on subscription and invalidates queries when projected state changes; the browser replica routes native handlers through the replay gate.
+The app's `browserOwner` Layer supplies the account ID, platform, and shared transport state. [`BookmarksReplica.ts`](src/bookmarks/BookmarksReplica.ts) binds that owner to its account resource. The production `layer` additionally requires the account-owned `AccountProjection` and bundles the materializer, pre-commit `ProjectionWriteGate`, keyed `ReadBookmarks` observer, and post-commit reconcile. The explicit memory adapter is `layerMemory`:
 
 ```ts
 const resource = {
@@ -178,7 +178,7 @@ const resource = {
   compaction: BookmarkCompaction,
 }
 
-export const layer = <E, R>(
+export const layerMemory = <E, R>(
   layerOwner: Layer.Layer<BrowserReplica.Owner, E, R>,
 ) =>
   BrowserReplica.layer(BrowserReplica.accountResource(layerOwner, resource), {
@@ -193,13 +193,21 @@ export const layer = <E, R>(
   })
 ```
 
+Memory is an explicit storage choice, not an environment-selected fallback. The production layer's projection and write gate share the account owner; its changes stream merges committed rows with health transitions so a mounted query wakes on both.
+
 ### 3. Wire read-only queries and concurrent commands
 
-In [`ReplicaRuntime.ts`](src/sync/ReplicaRuntime.ts), `browserOwner` and `rawKey` refer to the app's account owner family and its encoded account key. Each graph gets its store ID from the same account key:
+In [`ReplicaRuntime.ts`](src/sync/ReplicaRuntime.ts), `browserOwner` and `rawKey` refer to the app's account owner family and its encoded account key. Each graph gets its store ID from the same account key; the production bookmarks layer provides the same lazy `AccountProjection` owner and the account's no-discard journal:
 
 ```ts
 const bookmarksLayer = Atom.family((rawKey: string) =>
-  BookmarksReplica.layer(browserOwner(rawKey)),
+  Layer.unwrap(
+    Effect.map(AccountRuntime, (runtime) =>
+      BookmarksReplica.layer(browserOwner(rawKey), {
+        journal: runtime.platform.directoryJournal,
+      }),
+    ),
+  ).pipe(Layer.provide(accountLayer(rawKey))),
 )
 const bookmarkGraph = accountGraphs((rawKey) =>
   ReplicaAtom.make(bookmarksLayer(rawKey)),
@@ -207,6 +215,8 @@ const bookmarkGraph = accountGraphs((rawKey) =>
 const bookmarkSpace = (rawKey: string) =>
   bookmarkStoreIdFor(decodeAccountKey(rawKey).userId)
 ```
+
+The app composition root passes `IndexedDb.layerWindow` to `makeReplicaAtoms(platformFor, indexedDb)`; Node tests pass a fake native layer at the same seam. The account runtime constructs `makeAccountProjection` lazily from that layer, so public routes do not open it.
 
 The read-only query is `bookmarkGraph(rawKey).query(bookmarkSpace(rawKey), ReadBookmarks)(undefined)`; each command uses `bookmarkGraph(rawKey).mutation(bookmarkSpace(rawKey), WriteBookmark)`. Read and write Atoms share one resource scope. The account family keeps a graph reachable while a view or command holds its runtime, even across collection of weakly cached values. Concurrent command invocations each pin that runtime through startup and their write. There is no copied writable query state or per-query forwarding fiber.
 

@@ -264,8 +264,8 @@ const rawPut = (
   )
 
 /**
- * Independent cold oracle: the production memory `BookmarksReplica` and its
- * `BookmarkHandlers` replay a fresh journal seeded with the same entries. It
+ * Independent cold oracle: the explicit `BookmarksReplica.layerMemory` adapter
+ * and its `BookmarkHandlers` replay a fresh journal seeded with the same entries. It
  * does not use `BookmarkProjectionDomain.prepare`, so the persistent path and
  * the oracle cannot share the operation-resolution code under test.
  */
@@ -298,7 +298,7 @@ const oracleRows = (entries: ReadonlyArray<EventJournal.Entry>) =>
     }
     const scope = yield* Scope.make()
     const context = yield* Layer.buildWithScope(
-      BookmarksReplica.layer(
+      BookmarksReplica.layerMemory(
         Layer.succeed(BrowserReplica.Owner, { platform, userId }),
       ),
       scope,

@@ -26,7 +26,6 @@ import {
   BookmarkProjectionTable,
   MaterializedBookmarks,
 } from "../src/bookmarks/BookmarkProjection.ts"
-import * as BookmarkProjectionReplica from "../src/bookmarks/BookmarkProjectionReplica.ts"
 import {
   BookmarkRow,
   ReadBookmarks,
@@ -34,6 +33,7 @@ import {
   type Bookmark,
 } from "../src/bookmarks/Bookmarks.ts"
 import { BookmarksDescriptor } from "../src/bookmarks/BookmarksDescriptor.ts"
+import * as BookmarksReplica from "../src/bookmarks/BookmarksReplica.ts"
 import * as BrowserReplica from "../src/replication/BrowserReplica.ts"
 import {
   ProgressTable,
@@ -226,7 +226,7 @@ export const runBookmarkProjectionProbe = async (label: string) => {
     const removeMaterializedMs = performance.now() - removeWaitStarted
     const afterRemoveRows = yield* projection.read
 
-    // Awaited post-commit materialization, the path the experimental mutation
+    // Awaited post-commit materialization, the path the production mutation
     // uses after the journal write resolves. The plain journal posts no hint.
     const plainJournalContext = yield* Layer.buildWithScope(
       localProjection.journal(journalDatabase),
@@ -1131,7 +1131,7 @@ export const clearMarkerProbe = async (label: string) => {
   )
 }
 
-// --- Experimental replica probes: real pre-commit write gate ---------------
+// --- Replica probes: real pre-commit write gate ---------------
 
 type ReplicaSpace = Effect.Success<
   ReturnType<BrowserReplica.Service["Service"]["space"]>
@@ -1168,7 +1168,7 @@ const openReplicaProgram = (label: string) =>
     const platform = replicaPlatform(window.location.origin)
     const projectionDatabase = platform.resolveAddress("projection").database
     const context = yield* Layer.buildWithScope(
-      BookmarkProjectionReplica.layer(
+      BookmarksReplica.layer(
         Layer.succeed(BrowserReplica.Owner, { userId, platform }),
       ).pipe(
         Layer.provide(
@@ -1176,6 +1176,7 @@ const openReplicaProgram = (label: string) =>
             AccountProjection,
             makeAccountProjection({
               database: projectionDatabase,
+              indexedDb: IndexedDb.layerWindow,
             }).pipe(Effect.provideService(Scope.Scope, scope)),
           ),
         ),
@@ -2006,7 +2007,7 @@ export const runPendingReleaseProbe = async (label: string) => {
 // ---------------------------------------------------------------------------
 // P04: cross-tab reactivity on the real registry and projection hint channel.
 // Production bookmarks remain on the in-memory replica; this probe builds the
-// experimental persistent graph in each page.
+// persistent graph in each page.
 // ---------------------------------------------------------------------------
 
 interface ReactiveProbe {
@@ -2072,15 +2073,16 @@ export const openReactiveProbe = async (label: string) => {
     const scope = yield* Scope.make()
     const platform = replicaPlatform(window.location.origin)
     const projectionDatabase = platform.resolveAddress("projection").database
-    const layer = BookmarkProjectionReplica.layer(
+    const layer = BookmarksReplica.layer(
       Layer.succeed(BrowserReplica.Owner, { userId: label, platform }),
     ).pipe(
       Layer.provide(
         Layer.effect(
           AccountProjection,
-          makeAccountProjection({ database: projectionDatabase }).pipe(
-            Effect.provideService(Scope.Scope, scope),
-          ),
+          makeAccountProjection({
+            database: projectionDatabase,
+            indexedDb: IndexedDb.layerWindow,
+          }).pipe(Effect.provideService(Scope.Scope, scope)),
         ),
       ),
     )

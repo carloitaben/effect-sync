@@ -124,8 +124,11 @@ export class AccountProjection extends Context.Service<
 
 export const makeAccountProjection = (options: {
   readonly database: string
-  /** Test override; production uses the browser window factory. */
-  readonly indexedDb?: Layer.Layer<IndexedDb.IndexedDb>
+  /**
+   * The native IndexedDB layer. The production composition root supplies
+   * `IndexedDb.layerWindow`; Node tests supply a native fake at the same seam.
+   */
+  readonly indexedDb: Layer.Layer<IndexedDb.IndexedDb>
 }): Effect.Effect<
   ProjectionDatabase<typeof AccountProjectionVersion>,
   never,
@@ -134,11 +137,11 @@ export const makeAccountProjection = (options: {
   makeProjectionDatabase({
     database: options.database,
     schema: AccountProjectionSchema,
-    indexedDb: options.indexedDb ?? IndexedDb.layerWindow,
+    indexedDb: options.indexedDb,
   })
 
 export const layer = (options: {
   readonly database: string
-  readonly indexedDb?: Layer.Layer<IndexedDb.IndexedDb>
+  readonly indexedDb: Layer.Layer<IndexedDb.IndexedDb>
 }): Layer.Layer<AccountProjection> =>
   Layer.effect(AccountProjection, makeAccountProjection(options))
