@@ -579,4 +579,122 @@ These are single-run dev-server numbers, not a benchmark. They distinguish journ
 
 Independent review approved P02 with no blocker. Durable evidence is in `/Users/carloitaben/Desktop/effect-sync-persistent-recovery/p02-final-2026-12-06/` (`summary.txt`, per-check logs and exit files, and `candidate.sha256`); the source/config candidate hashes match the reviewed working tree, and only these documentation files changed for closure. The quality pass (a table-name type alias and a deduplicated sync wakeup in `Projection.ts`) is part of the approved candidate.
 
-The first-attempt full dev E2E run passed 47 tests with 1 production-only skip and 0 failures. The known baseline `identity-lock` test also passed alone in 5.9s. Cold Chromium passed 13 tests (2 P02 + 11 P01) with no optimizer-reload or navigation-abort markers. Verification also recorded 42 files / 231 unit tests, 5 related files / 22 tests, 19 focused P02 tests, typecheck and build exit 0, lint exit 0 with 323 advisory warnings and none from the new source modules, the inherited `README.md`-only `format:check` failure (not waived), and a clean `git diff --check`. The production offline shell passed and the probe is absent from `.output`. P02 is closed at this checkpoint. It remains experimental and test-selected; production memory handlers, atoms, and UI are unchanged. P03a is next; P03a–P03c are not started. No Firefox/WebKit, quota/eviction, power-loss, or cross-process evidence is claimed.
+The first-attempt full dev E2E run passed 47 tests with 1 production-only skip and 0 failures. The known baseline `identity-lock` test also passed alone in 5.9s. Cold Chromium passed 13 tests (2 P02 + 11 P01) with no optimizer-reload or navigation-abort markers. Verification also recorded 42 files / 231 unit tests, 5 related files / 22 tests, 19 focused P02 tests, typecheck and build exit 0, lint exit 0 with 323 advisory warnings and none from the new source modules, the inherited `README.md`-only `format:check` failure (not waived), and a clean `git diff --check`. The production offline shell passed and the probe is absent from `.output`. P02 is closed at this checkpoint. It remains experimental and test-selected; production memory handlers, atoms, and UI are unchanged. P03a was next at this checkpoint; §7.18 records the next layer. No Firefox/WebKit, quota/eviction, power-loss, or cross-process evidence is claimed.
+
+### 7.18 P03a — Durable progress, crash recovery, and conflict/compaction equivalence (2026-12-06)
+
+P03a upgrades the experimental P02 bookmark projection into the durable protocol/recovery checkpoint. It is still **experimental and test-selected**: `BookmarksReplica.layer`, `ReplicaRuntime.bookmarks`, `useBookmarks`, and the production UI remain on the in-memory projection. No P03b cross-tab/reset fencing or P03c shared account schema is included. Independent review approved the corrected/quality tree; P03a closes as a bounded checkpoint, not as all L scenarios or all deliverable work. Committed and published as a draft PR based on the P02 branch; no merge or production adoption is included.
+
+#### Provenance
+
+| Item                      | Value                                                                               |
+| ------------------------- | ----------------------------------------------------------------------------------- |
+| Base                      | `persistent/p02-bookmark-materialization` @ `9e9f0e7` (`main` @ `faf7cd4`)          |
+| Branch                    | `persistent/p03a-durable-progress` (new gh-stack layer; P01/P02 preserved)          |
+| Effect / platform-browser | `4.1.5` / `4.1.5`; `fake-indexeddb@6.2.9` dev-only                                  |
+| Browser probe             | Playwright 1.65.1, Chromium headless on Darwin arm64                                |
+| Evidence                  | `/Users/carloitaben/Desktop/effect-sync-persistent-recovery/p03a-final-2026-12-06/` |
+
+#### Identity distinctions
+
+| Identity                     | Representation                                                                              | Use / non-use                                                                                                                                                      |
+| ---------------------------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Event logical id             | UUID v7 `EntryId`; creation-ordered, canonical lowercase string form                        | Ordering and conflicts only. Never a materialization cursor.                                                                                                       |
+| Physical insertion           | Journal append order; public `entries` exposes full entries, `entriesById` only known ids   | Not read. The private `entrySequence` is not used. No physical local pruning exists.                                                                               |
+| Remote sequence / checkpoint | Per-remote `remoteSequence`, `nextRemoteSequence`, upload/download cursors                  | Journal sync bookkeeping only; not projection progress.                                                                                                            |
+| Materialization progress     | `projection-progress` rows keyed `(namespace, entryId)` with `event`/`primaryKey`           | Exact applied ids for the bound `storeId`. `event`/`primaryKey` are diagnostics only; a lost id is never classified as compaction. No ever-growing removed-id set. |
+| Projection schema version    | Domain constant (`2`) persisted in `projection-meta` and the native v1→v2 migration chain   | A persisted mismatch triggers an explicit derived rebuild.                                                                                                         |
+| Binding / generation         | Opaque binding string (projection DB, journal DB, store) and opaque random generation token | Binding isolates account/resource; generation is regenerated on every rebuild and is never reused by normal applies.                                               |
+
+#### Protocol
+
+1. Lazily open the projection database and the no-discard journal into an owned attempt scope.
+2. Under `journal.withLock(storeId)` (the same physical journal DB and store used by `EventLog`), sample **P** in one readonly projection transaction: meta identity, this namespace's exact ledger, and the domain row aggregate (`rowCount` + canonical digest). Then read the full journal once as **J** and sort by `EntryIdOrder`.
+3. Classify against P/J: apply missing entries, rebuild derived state only when the readable ledger has no recorded ID missing from retained history, or block. `prepare` (schema decode + native `EventRow` conflict resolution from the full J) runs before the transaction.
+4. Open one read-write transaction over `[projection-meta, projection-progress, ...domain tables]`. Re-read the **full identity** and compare it to P (binding, generation, schema version, row count/digest, exact ledger ids/events/keys, aggregate). A mismatch aborts the transaction and retries from fresh P and J; no stale-P/new-J pairing commits.
+5. Write rows, exact ledger rows, and meta (same generation for apply, fresh generation for rebuild) in that single transaction. Compute the post-write row aggregate inside the transaction.
+6. Only after the transaction returns: `reactivity.invalidate`, the committed `changes` signal, and the ready/blocked status. Health transitions remain a separate stream. A failed transaction emits no committed signal.
+
+The journal is read in full every scan; `status` reports `journalEntries`, `journalScans`, and cumulative `appliedEntries` so full-scan and handler counts are honest. No bounded-read or startup-performance claim is made.
+
+#### Recovery, rebuild, and authority loss
+
+- **Crash after journal commit before projection commit**: the next open reads the durable journal and progress and applies missing entries. Covered by fake IndexedDB and a real Chromium stage → reload → recover probe.
+- **Row/ledger/meta atomicity**: a failure after row writes rolls back rows, ledger, and meta together (typed failure injected after row writes / in integrity); retry recovers. The rebuild clear is in the same transaction as replay, so a failed rebuild does not leave half-cleared rows.
+- **Journal failure**: any journal read failure is an observable `failed` status and `ProjectionUnavailable` read; it is never converted to an empty projection and never writes projection/meta state.
+- **Independently readable snapshot parts**: meta, ledger, and row integrity are read separately. A decode failure marks only that part unreadable; a readable ledger still drives the authority check even when meta or rows are malformed.
+- **`L \ J` is always authority loss**: every ledger id missing from the readable journal blocks with `authorityLoss` before any rebuild, even when a newer same-event/row entry exists. The local journal is append-only; compaction affects incoming/server backlog and cold views, not physical retained entries. A successful empty journal with a non-empty ledger is therefore never "ready empty".
+- **Unreadable ledger**: if the ledger cannot be decoded, authority cannot be established. The projection blocks with `authorityUnknown` and leaves rows, ledger, and meta untouched rather than silently clearing.
+- **Unreadable meta**: a malformed meta row could hide a different binding. It blocks with `identityUnreadable`; the binding guard is not bypassed by unreadable metadata.
+- **Rows unreadable, readable ledger with no recorded ID missing**: if the ledger is readable and no recorded id is missing from retained history, corrupt/missing derived rows may rebuild explicitly from J (clear rows+ledger, rewrite meta with a fresh generation). Missing meta and schema-version/row-count/digest mismatches use the same bounded rebuild. This is not a history-integrity proof; an empty ledger cannot detect external joint journal/progress loss, so a rebuild can be empty when both the journal and ledger are empty. The journal is never modified or deleted.
+- **Ledger/meta corruption is fail-closed, not auto-repaired**: a corrupt ledger yields `authorityUnknown`; corrupt meta yields `identityUnreadable`. Rows, ledger, and meta are preserved. Explicit repair or manual versioned rebuild is deferred to P03b/P03c, not silently performed in P03a.
+- **Binding mismatch**: a persisted binding that differs from the derived account/resource binding blocks the projection (fail closed) rather than reading or clearing foreign rows.
+- **Reset**: `ProjectionService.reset` fails closed (`ProjectionResetClosed`) until P03b adds the resetPending/fencing protocol. No data is cleared by a reset in P03a.
+
+#### Compaction
+
+The local browser journal is append-only: `writeMany`/`writeFromRemote` add entries, and native compaction changes the incoming handler batch or a cold view, not the physical retained entries. Source inspection: both `makeMemory` and `makeIndexedDb` append in `writeMany`/`writeFromRemote`; the only removal path is `destroy` (database delete), and the private insertion `entrySequence` is not used here. Supported behavior is therefore native `EventRow` drop-only compaction over a fresh retained history and over an incoming/server backlog; both are tested against the production memory `BookmarksReplica`/`BookmarkHandlers` cold oracle, not against the persistent projection's own resolver. There is no custom operation-shadow classifier and no payload copy or digest-as-equivalence proof.
+
+Physical local history loss is unsupported: if an existing projection's ledger contains ids the retained journal no longer has, the projection blocks as `authorityLoss` and preserves its rows/ledger/meta. A simulated physical shrink of a retained subset (even one the native compactor would have produced) is a blocked unsupported combination, not a rebuild. Unsupported replacement (for example Yjs merges or cross-row effects) is likewise never silently adopted; no custom LWW or Yjs replacement is introduced. **L acceptance is therefore partial**: supported fresh retained and incoming native drop-only cases pass, physical retained-history shrink is unsupported/blocked/not implemented, and P03a does not claim all L scenarios or all deliverable work.
+
+#### Concurrency and locks
+
+- `journal.withLock(storeId)` wraps snapshot, scan, prepare, and commit. Lock order is journal lock → projection transaction; the journal lock is never acquired inside a projection transaction.
+- The awaited `afterWrite` reconcile runs after the native client write resolves; the write's journal lock is released before `afterWrite` acquires it.
+- The lock serializes EventLog writers and the local materializer for the bound store. It is **not** a reset/discard fence and P03b owns cross-tab coordination/reset proofs. The per-instance semaphore fallback of `EventJournal` is not claimed as cross-tab support. CAS interleaving is tested with fake IndexedDB; no two-real-tab claim is made in P03a.
+- Concurrent `reconcile` calls are serialized by the local semaphore and apply each entry once.
+
+#### Tests introduced
+
+`test/projection-protocol.test.ts` (29 fake-IndexedDB tests): first-scan/second-scan/new-entry handler counts; late older set/patch/remove against the independent production memory `BookmarksReplica` cold oracle; same-id duplicate idempotence and native duplicate-id/changed-payload dedup; deterministic stale-P CAS abort and fresh retry; post-row failure rollback of rows/ledger/meta; journal-only crash recovery; deleted-row, deleted-ledger, missing-meta, and schema-version rebuilds; successful empty vs unavailable vs empty-with-ledger; corrupt meta/rows/ledger with and without history loss (preserve or fail closed); every `L \ J` block including patch-only and lost-remove/newer-patch cases; incoming native compaction with append-only journal assertions; fresh retained drop-only compaction vs the independent oracle; simulated physical shrink blocked; poison entry preserved without skip/clear; atomic rebuild rollback; binding persistence, generation non-reuse, and binding mismatch; concurrent reconciles; closed reset; and the P02 v1→v2 native migration rebuild. The existing 19 P02 tests continue to pass.
+
+Chromium (`e2e/bookmark-projection-probe.ts` / `.spec.ts`) adds real IndexedDB evidence: journal commit with no projection, page reload, and recovery; deleted-row/ledger rebuilds and a corrupt-ledger fail-closed status through a second real connection; and a real P02 v1 → v2 migration/rebuild. The migration case stages the v1 cache, reloads the page, then opens v2, so a lingering v1 connection cannot block the upgrade. The P02 commit/reopen and mid-transaction rollback probes remain.
+
+#### Verification
+
+| Check                                           | Result                                                                                                                                                                                                                                   |
+| ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Focused unit (`bookmark-projection` + protocol) | 48 pass (19 + 29)                                                                                                                                                                                                                        |
+| Whole unit suite                                | 43 files / 260 tests pass                                                                                                                                                                                                                |
+| `pnpm typecheck`                                | Pass (exit 0)                                                                                                                                                                                                                            |
+| `pnpm build`                                    | Pass (exit 0)                                                                                                                                                                                                                            |
+| `pnpm lint`                                     | Exit 0; 376 advisory warnings (323 inherited + new test/probe advisories; none from the new source modules)                                                                                                                              |
+| `pnpm format:check`                             | `README.md` only (inherited baseline failure); new files formatted                                                                                                                                                                       |
+| `git diff --check`                              | Clean                                                                                                                                                                                                                                    |
+| Guard regressions                               | 12/12 pass: `L \ J` blocks preserve rows/ledger/meta; corrupt meta/ledger fail closed; corrupt rows without loss rebuild; physical retained shrink blocks.                                                                               |
+| Independent oracle/CAS                          | 8/8 pass: production memory `BookmarksReplica` cold oracle, native same-ID/changed-payload dedup, stale-P CAS retry, concurrent reconcile, rollback, atomic rebuild.                                                                     |
+| Related Chromium (bookmark projection + P01)    | 18/18 pass on the final tree; 7/7 bookmark probes. Earlier cold runs recorded the known Vite optimizer first-import race and a same-page migration block; the migration probe now stages the v1 cache, reloads, then opens v2.           |
+| Full dev E2E                                    | First attempt: 52 passed / 1 production-only skipped / 0 failed (2.9m); `identity-lock` passed first attempt (6.0s). Earlier runs recorded the known baseline timeout and same-page migration block; logs are in the evidence directory. |
+| Production offline shell                        | 1 pass (18.4s); new probes absent from `.output`                                                                                                                                                                                         |
+
+#### Limits and deferred gates
+
+- Experimental only; production handlers/atoms/UI and ordinary memory resources are unchanged.
+- No cross-tab correctness, reset, discard, rejection fencing, or two-real-page claim. P03b owns those; the reset hook is closed.
+- The ledger relies on the journal's immutable-entry/unique-id contract. Direct IndexedDB tampering that rewrites an existing entry's payload under the same id is outside the contract and is not detected by an id ledger; no payload copies or checksum engine are added for that unrequested authoritative corruption. P03b's reset/binding work must distinguish a legitimate journal recreation that reimports the same ids, which remains deferred.
+- The binding deliberately includes the projection DB, journal DB, and store. A legitimate journal-DB rename would currently block with `bindingMismatch`; P03c owns shared-schema/lifecycle coordination. A deleted-and-recreated journal with the same name is not proven to retain identity; a fully wiped derived state cannot be distinguished from a fresh install.
+- Row integrity is a collision-prone canonical aggregate for detecting deleted/corrupted derived rows, not a proof, tamper guarantee, or compaction-equivalence witness. Domains must include every persisted field that affects a row, not just the key.
+- A readable ledger with no recorded ID missing is the rebuild condition, not a validated history-integrity guarantee. An empty or deleted readable ledger is not an authority witness: if the journal and ledger are both empty while derived rows are unreadable, a rebuild can be empty. External joint journal/progress loss is not detectable here; P03b reset identity/fencing owns distinguishing a recreated journal.
+- Corrupt ledger/meta is fail-closed and preserved, not auto-repaired. Explicit repair or manual versioned rebuild is P03b/P03c work.
+- Physical local journal pruning/replacement is unsupported and fails closed. No local pruning exists today; supporting it would require a separate protocol, not a heuristic classifier.
+- Every reconcile reads all journal entries and all domain rows for the integrity aggregate. This is honest full-scan behavior, not a bounded/performance claim.
+- No Firefox/WebKit, quota/eviction, private-mode, power-loss, or cross-process evidence. A quota failure would surface as a transaction failure, not a proven recovery path.
+
+#### Decisions
+
+- Removed the permissive same-row compaction classifier: every `L \ J` is unsupported authority loss. The local journal is append-only, so a retained-history shrink is not a compaction equivalence claim.
+- Kept P02's exact-id ledger rather than a max-id cursor. `event`/`primaryKey` remain diagnostics only.
+- Read meta, ledger, and row integrity independently; a malformed meta fails closed, a malformed ledger fails closed, and a malformed row set may rebuild only when the readable ledger has no recorded ID missing from retained history (not a history-integrity proof).
+- Used a single meta row per namespace for binding/generation/schema/row aggregate rather than a new database or per-version DB names.
+- Chose a structural `ProjectionSchema` slice so a native migration chain is assignable without freezing the P03c account schema.
+- Used the production memory `BookmarksReplica` as the cold oracle so the persistent resolver and the oracle do not share `prepare`.
+- Made row integrity an explicit domain aggregate with unambiguous length-prefixed tuple encoding; documented it as a heuristic, not authority.
+- Independent review approved the corrected/quality tree before closing P03a. The checkpoint closes as bounded, not as all L scenarios or all deliverable work.
+
+#### Final independent approval and P03a closure (2026-12-06)
+
+Independent review approved the corrected/quality tree with no P03a blocker. Durable evidence is in `/Users/carloitaben/Desktop/effect-sync-persistent-recovery/p03a-final-2026-12-06/` (`summary.txt`, per-check logs and exits, `candidate.sha256`, `docs.sha256`); source/test/probe candidate hashes match the reviewed tree, and only these documentation files changed for closure.
+
+First-attempt verification: typecheck exit 0; focused 48 (19 + 29); 43 files / 260 unit tests; lint exit 0 with 376 advisory warnings and none from new source; build exit 0; `oxfmt --check .` fails only on inherited `README.md`; `git diff --check` clean; related Chromium 18/18; full dev E2E 52 passed / 1 production-only skip / 0 failed with identity-lock passing first attempt; production offline 1 pass (18.4s) with probes absent from `.output`; guard regressions 12/12; independent oracle/CAS 8/8.
+
+P03a completes as a bounded checkpoint, not all L scenarios or all deliverable work. Supported fresh retained and incoming native drop-only compaction pass; physical retained-history shrink is unsupported, blocks as authority loss, is not implemented, and L acceptance remains partial. Ledger/meta corruption fails closed as `authorityUnknown`/`identityUnreadable` and is preserved, not auto-repaired; explicit repair is P03b/P03c. Integrity is a heuristic, not a history-integrity proof; an empty ledger cannot detect external joint journal/progress loss, and a raw same-ID IndexedDB rewrite is outside the immutable-entry/unique-ID contract. Production remains on the in-memory UI; P03b is next, P03b/P03c are not started, and no P03b/c or production-adoption claim is made.

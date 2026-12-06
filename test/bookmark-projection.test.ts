@@ -40,6 +40,8 @@ import * as BrowserReplica from "../src/replication/BrowserReplica.ts"
 import {
   ProgressTable,
   ProjectionError,
+  ProjectionMetaTable,
+  digestRows,
   makeProjection,
   type ProjectionDomain,
 } from "../src/replication/Projection.ts"
@@ -175,12 +177,17 @@ const makeTestDomain = (options: TestDomainOptions = {}) => {
     schema: Schema.Struct({ id: Schema.String, value: Schema.String }),
     keyPath: "id",
   })
-  const version = IndexedDbVersion.make(table, ProgressTable)
+  const version = IndexedDbVersion.make(
+    table,
+    ProgressTable,
+    ProjectionMetaTable,
+  )
   const schema = IndexedDbDatabase.make(version, (api) =>
     Effect.gen(function* () {
       yield* api.createObjectStore(table.tableName)
       yield* api.createObjectStore(ProgressTable.tableName)
       yield* api.createIndex(ProgressTable.tableName, "byNamespace")
+      yield* api.createObjectStore(ProjectionMetaTable.tableName)
     }),
   )
   let applied = 0
@@ -190,6 +197,7 @@ const makeTestDomain = (options: TestDomainOptions = {}) => {
     { readonly key: string }
   > = {
     schema,
+    schemaVersion: 1,
     tables: [table.tableName],
     isRelevant: (entry) => entry.event === "TestRow.v1",
     prepare: ({ entry }) =>
@@ -227,6 +235,21 @@ const makeTestDomain = (options: TestDomainOptions = {}) => {
         .pipe(
           Effect.mapError(
             (cause) => new ProjectionError({ operation: "read", cause }),
+          ),
+        ),
+    integrity: (qb) =>
+      qb
+        .from(table.tableName)
+        .select()
+        .pipe(
+          Effect.map((rows) => ({
+            rowCount: rows.length,
+            rowDigest: digestRows(
+              rows.map((row) => [row.id, row.value] as const),
+            ),
+          })),
+          Effect.mapError(
+            (cause) => new ProjectionError({ operation: "integrity", cause }),
           ),
         ),
     reactivityKeys: (entries) => ({
@@ -276,10 +299,11 @@ const testProjection = (
   domain: ProjectionDomain<any, { id: string; value: string }, any>,
   journal: EventJournal.EventJournal["Service"],
   database: string,
+  journalDatabase: string = uniqueDatabase("journal"),
 ) =>
   makeProjection(domain, {
     database,
-    journalDatabase: uniqueDatabase("journal"),
+    journalDatabase,
     storeId,
     indexedDb: fakeIndexedDb,
     journal: () => Layer.succeed(EventJournal.EventJournal, journal),
@@ -404,6 +428,7 @@ describe("durable projection seam (fake IndexedDB)", () => {
     Effect.gen(function* () {
       const journal = yield* EventJournal.makeMemory
       const database = uniqueDatabase("reopen")
+      const journalDatabase = uniqueDatabase("reopen-journal")
       const test = makeTestDomain()
       yield* Effect.scoped(
         Effect.gen(function* () {
@@ -411,6 +436,7 @@ describe("durable projection seam (fake IndexedDB)", () => {
             test.domain,
             journal,
             database,
+            journalDatabase,
           )
           yield* test.write(journal, ["a", "b"])
           yield* projection.reconcile
@@ -424,6 +450,7 @@ describe("durable projection seam (fake IndexedDB)", () => {
             test.domain,
             journal,
             database,
+            journalDatabase,
           )
           expect(yield* projection.read).toHaveLength(2)
           expect(test.applied()).toBe(appliedBefore)
