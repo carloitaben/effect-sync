@@ -207,7 +207,12 @@ const makeClient = <
       Ref.set(closed, true).pipe(Effect.andThen(failWriter), Effect.asVoid),
     )
     const localsContext = yield* Layer.buildWithScope(
-      Layer.fresh(locals).pipe(Layer.provide(writerLayer)),
+      Layer.fresh(locals).pipe(
+        Layer.provide(writerLayer),
+        // Locals may derive account-scoped resources (for example an
+        // experimental persistent projection) without widening the public API.
+        Layer.provide(Layer.succeed(BoundOwner, owner)),
+      ),
       localsScope,
     ).pipe(guardWriter)
     const privateLocals = Context.merge(
@@ -352,6 +357,8 @@ const makeClient = <
       Context.omit(
         Mutation.ClientWriter,
         Mutation.ClientLifecycle,
+        // Input-only capability for locals; never part of the returned context.
+        BoundOwner,
       )(localsContext),
       Context.make(Service, service),
       Context.make(Controls, controls(native)),
