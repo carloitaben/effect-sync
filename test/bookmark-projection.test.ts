@@ -5,6 +5,7 @@ import {
   IndexedDbVersion,
 } from "@effect/platform-browser"
 import { describe, expect, it } from "@effect/vitest"
+import * as Cause from "effect/Cause"
 import * as Context from "effect/Context"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -16,6 +17,7 @@ import * as Layer from "effect/Layer"
 import * as KeyValueStore from "effect/persistence/KeyValueStore"
 import * as Atom from "effect/reactivity/Atom"
 import * as AtomRegistry from "effect/reactivity/AtomRegistry"
+import * as Ref from "effect/Ref"
 import * as Schedule from "effect/Schedule"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
@@ -41,9 +43,12 @@ import {
   ProgressTable,
   ProjectionError,
   ProjectionMetaTable,
+  ProjectionResetPending,
+  ProjectionResetTable,
   digestRows,
   makeProjection,
   type ProjectionDomain,
+  type ProjectionResetGate,
 } from "../src/replication/Projection.ts"
 import * as ReplicaAtom from "../src/replication/ReplicaAtom.ts"
 import {
@@ -181,6 +186,7 @@ const makeTestDomain = (options: TestDomainOptions = {}) => {
     table,
     ProgressTable,
     ProjectionMetaTable,
+    ProjectionResetTable,
   )
   const schema = IndexedDbDatabase.make(version, (api) =>
     Effect.gen(function* () {
@@ -188,6 +194,7 @@ const makeTestDomain = (options: TestDomainOptions = {}) => {
       yield* api.createObjectStore(ProgressTable.tableName)
       yield* api.createIndex(ProgressTable.tableName, "byNamespace")
       yield* api.createObjectStore(ProjectionMetaTable.tableName)
+      yield* api.createObjectStore(ProjectionResetTable.tableName)
     }),
   )
   let applied = 0
@@ -904,6 +911,7 @@ const memoryPlatform = (
 const openExperimental = (
   userId: string,
   journal: EventJournal.EventJournal["Service"],
+  options: BookmarkProjectionReplica.ExperimentalOptions = {},
 ) =>
   Effect.gen(function* () {
     const serverUrl = uniqueDatabase("server")
@@ -917,6 +925,7 @@ const openExperimental = (
         {
           journal: () => Layer.succeed(EventJournal.EventJournal, journal),
           indexedDb: fakeIndexedDb,
+          ...options,
         },
       ),
       scope,
@@ -926,6 +935,23 @@ const openExperimental = (
       BookmarksDescriptor.resource.make(userId),
     )
     return { scope, space, context, serverUrl }
+  })
+
+/** Durable marker double for the experimental layer reset gate. */
+const resetGateDouble = (
+  options: { readonly marker?: boolean; readonly gateDelayMs?: number } = {},
+) =>
+  Effect.gen(function* () {
+    const marker = yield* Ref.make(options.marker ?? false)
+    const read = Ref.get(marker)
+    const gate: ProjectionResetGate = {
+      request: Ref.set(marker, true),
+      scheduled:
+        options.gateDelayMs === undefined
+          ? read
+          : read.pipe(Effect.delay(`${options.gateDelayMs} millis`)),
+    }
+    return { gate, marker }
   })
 
 describe("experimental bookmark replica", () => {
@@ -1172,5 +1198,138 @@ describe("experimental bookmark replica", () => {
         )
         expect(recovered.value).toEqual(new Map())
       }),
+  )
+
+  it.live(
+    "a local mutation dies before the journal insert while a reset is pending",
+    () =>
+      Effect.gen(function* () {
+        const journal = yield* EventJournal.makeMemory
+        const gate = yield* resetGateDouble()
+        const { scope, space, context } = yield* openExperimental(
+          "alice",
+          journal,
+          { resetGate: gate.gate },
+        )
+        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+        yield* space.mutate(
+          WriteBookmark,
+          BookmarkRow.set(bookmark("fox", 1)).payload,
+        )
+        expect(yield* journal.entries).toHaveLength(1)
+
+        const projection = Context.get(context, MaterializedBookmarks)
+        expect(yield* projection.reset).toEqual({
+          _tag: "pending",
+          phase: "requested",
+        })
+        expect(yield* journal.entries).toHaveLength(1)
+
+        // The gate runs inside the journal lock before writeMany inserts, so
+        // the pre-commit rejection leaves the journal unchanged.
+        const mutation = yield* Effect.exit(
+          space.mutate(
+            WriteBookmark,
+            BookmarkRow.set(bookmark("bear", 2)).payload,
+          ),
+        )
+        expect(Exit.isFailure(mutation)).toBe(true)
+        if (Exit.isFailure(mutation)) {
+          const defect = Cause.findDefect(mutation.cause)
+          expect(defect._tag).toBe("Success")
+          if (defect._tag === "Success")
+            expect(defect.success).toBeInstanceOf(ProjectionResetPending)
+        }
+        expect(yield* journal.entries).toHaveLength(1)
+        expect(
+          (yield* journal.entries).some((entry) => entry.primaryKey === "bear"),
+        ).toBe(false)
+
+        // Reads fail closed while the fence is pending.
+        const read = yield* Effect.exit(space.query(ReadBookmarks, undefined))
+        expect(Exit.isFailure(read)).toBe(true)
+
+        // Consumer deleted the journal and removed the marker last.
+        yield* journal.destroy
+        yield* Ref.set(gate.marker, false)
+        yield* projection.reconcile
+        expect((yield* projection.status)._tag).toBe("ready")
+        expect(yield* space.query(ReadBookmarks, undefined)).toEqual(new Map())
+
+        yield* space.mutate(
+          WriteBookmark,
+          BookmarkRow.set(bookmark("bear", 2)).payload,
+        )
+        expect(yield* space.query(ReadBookmarks, undefined)).toEqual(
+          new Map([["bear", bookmark("bear", 2)]]),
+        )
+      }),
+  )
+
+  it.live("the pre-commit gate connection closes with the replica scope", () =>
+    Effect.gen(function* () {
+      const journal = yield* EventJournal.makeMemory
+      const tracking = trackingIndexedDb()
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const context = yield* Layer.buildWithScope(
+        BookmarkProjectionReplica.layer(
+          Layer.succeed(BrowserReplica.Owner, {
+            userId: "alice",
+            platform: memoryPlatform(
+              "alice",
+              journal,
+              uniqueDatabase("gate-scope"),
+            ),
+          }),
+          {
+            indexedDb: tracking.layer,
+            journal: () => Layer.succeed(EventJournal.EventJournal, journal),
+          },
+        ),
+        scope,
+      )
+      const space = yield* Context.get(context, BrowserReplica.Service).space(
+        BookmarksDescriptor.resource.make("alice"),
+      )
+      yield* space.mutate(
+        WriteBookmark,
+        BookmarkRow.set(bookmark("fox", 1)).payload,
+      )
+      // Projection connection plus the gate's dedicated connection.
+      expect(tracking.opens).toHaveLength(2)
+      expect(tracking.closes).toHaveLength(0)
+      yield* Scope.close(scope, Exit.void)
+      expect(tracking.closes).toHaveLength(2)
+    }),
+  )
+
+  it.live("the gate check does not deadlock with a concurrent reconcile", () =>
+    Effect.gen(function* () {
+      const journal = yield* EventJournal.makeMemory
+      const gate = yield* resetGateDouble({ gateDelayMs: 200 })
+      const { scope, space, context } = yield* openExperimental(
+        "alice",
+        journal,
+        { resetGate: gate.gate },
+      )
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const projection = Context.get(context, MaterializedBookmarks)
+      yield* space.mutate(
+        WriteBookmark,
+        BookmarkRow.set(bookmark("fox", 1)).payload,
+      )
+      // The mutate holds the journal lock while its gate reads the marker;
+      // the reconcile concurrently holds the projection semaphore and waits
+      // for the journal lock. A gate that took the semaphore would deadlock.
+      const mutate = yield* space
+        .mutate(WriteBookmark, BookmarkRow.set(bookmark("bear", 2)).payload)
+        .pipe(Effect.forkChild)
+      yield* Effect.all([Fiber.join(mutate), projection.reconcile], {
+        concurrency: "unbounded",
+      }).pipe(Effect.timeout("5 seconds"))
+      expect(yield* journal.entries).toHaveLength(2)
+      expect(yield* projection.read).toHaveLength(2)
+    }),
   )
 })

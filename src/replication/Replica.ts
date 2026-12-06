@@ -10,6 +10,7 @@ import * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import { makeAppliedEntries, makeJournalReplay } from "./JournalReplay.ts"
+import { ProjectionWriteGate } from "./ProjectionGate.ts"
 import type { ReplicaResource } from "./ReplicaDescriptor.ts"
 import type { ReplicaPlatform } from "./ReplicaPlatform.ts"
 import * as SyncStatus from "./SyncStatus.ts"
@@ -151,6 +152,14 @@ export const openLog = <
     ) =>
       Effect.gen(function* () {
         const source = yield* ReplaySource
+        // Pre-commit gate for local writes: this handler effect runs inside
+        // `journal.withLock(storeId)`, before `writeMany` inserts. The gate uses
+        // its own read-only connection and must not take the projection
+        // semaphore; remote import/replay paths are never gated.
+        if (source === "local") {
+          const gate = yield* Effect.serviceOption(ProjectionWriteGate)
+          if (gate._tag === "Some") yield* gate.value.check
+        }
         const result = yield* source === "rehydrate"
           ? effect
           : projection.withPermit(effect)

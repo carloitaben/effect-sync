@@ -19,6 +19,7 @@ import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import * as Layer from "effect/Layer"
 import * as KeyValueStore from "effect/persistence/KeyValueStore"
+import * as Ref from "effect/Ref"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
@@ -41,11 +42,14 @@ import * as BookmarksReplica from "../src/bookmarks/BookmarksReplica.ts"
 import * as BrowserReplica from "../src/replication/BrowserReplica.ts"
 import {
   bindingToken,
+  ProjectionBlocked,
   ProjectionMetaTable,
+  ProjectionResetTable,
   ProgressTable,
   ProjectionError,
   digestRows,
   makeProjection,
+  type ProjectionResetGate,
 } from "../src/replication/Projection.ts"
 import {
   resolveReplicaAddress,
@@ -105,6 +109,7 @@ const projection = (
   database: string,
   journalDatabase: string,
   domain: typeof BookmarkProjectionDomain = BookmarkProjectionDomain,
+  resetGate?: ProjectionResetGate,
 ) =>
   makeProjection(domain, {
     database,
@@ -112,6 +117,7 @@ const projection = (
     storeId,
     indexedDb: fakeIndexedDb,
     journal: () => Layer.succeed(EventJournal.EventJournal, journal),
+    ...(resetGate === undefined ? {} : { resetGate }),
   })
 
 const withSchema = <A, E>(
@@ -147,6 +153,10 @@ const inspect = (database: string) =>
           .from(ProjectionMetaTable.tableName)
           .select()
           .equals(storeId),
+        reset: yield* qb
+          .from(ProjectionResetTable.tableName)
+          .select()
+          .equals(storeId),
       }
     }),
   ).pipe(Effect.orDie)
@@ -158,6 +168,10 @@ const inspectRowsMeta = (database: string) =>
         rows: yield* qb.from(BookmarkProjectionTable.tableName).select(),
         meta: yield* qb
           .from(ProjectionMetaTable.tableName)
+          .select()
+          .equals(storeId),
+        reset: yield* qb
+          .from(ProjectionResetTable.tableName)
           .select()
           .equals(storeId),
       }
@@ -187,6 +201,10 @@ const inspectLedgerMeta = (database: string) =>
           .equals(storeId),
         meta: yield* qb
           .from(ProjectionMetaTable.tableName)
+          .select()
+          .equals(storeId),
+        reset: yield* qb
+          .from(ProjectionResetTable.tableName)
           .select()
           .equals(storeId),
       }
@@ -335,56 +353,108 @@ const mutableJournal = (base: EventJournal.EventJournal["Service"]) => {
   }
 }
 
+/**
+ * Durable reset marker double. `marker` models the existing scheduled-discard
+ * localStorage key; `requests` counts idempotent publishes.
+ */
+const testResetGate = (
+  options: {
+    readonly marker?: boolean
+    readonly requestFailures?: number
+  } = {},
+) =>
+  Effect.gen(function* () {
+    const marker = yield* Ref.make(options.marker ?? false)
+    const requests = yield* Ref.make(0)
+    const failures = { remaining: options.requestFailures ?? 0 }
+    const gate: ProjectionResetGate = {
+      request: Effect.gen(function* () {
+        yield* Ref.update(requests, (value) => value + 1)
+        if (failures.remaining > 0) {
+          failures.remaining -= 1
+          return yield* Effect.fail(
+            new ProjectionError({
+              operation: "reset",
+              cause: new Error("marker request failed"),
+            }),
+          )
+        }
+        yield* Ref.set(marker, true)
+      }),
+      scheduled: Ref.get(marker),
+    }
+    return {
+      gate,
+      marker,
+      requests,
+      consume: Ref.set(marker, false),
+    }
+  })
+
 const draftDomain = (
   options: {
     readonly failIntegrityOnce?: { remaining: number }
+    readonly failIntegrityOnCall?: number
     readonly failWriteOnce?: { remaining: number }
     readonly onPrepare?: () => void
   } = {},
-): typeof BookmarkProjectionDomain => ({
-  ...BookmarkProjectionDomain,
-  prepare: (input) =>
-    BookmarkProjectionDomain.prepare(input).pipe(
-      Effect.tap(() =>
-        Effect.sync(() => {
-          options.onPrepare?.()
-        }),
+): typeof BookmarkProjectionDomain => {
+  let integrityCalls = 0
+  return {
+    ...BookmarkProjectionDomain,
+    prepare: (input) =>
+      BookmarkProjectionDomain.prepare(input).pipe(
+        Effect.tap(() =>
+          Effect.sync(() => {
+            options.onPrepare?.()
+          }),
+        ),
       ),
-    ),
-  write: (input) =>
-    BookmarkProjectionDomain.write(input).pipe(
-      Effect.andThen(
-        Effect.suspend(() => {
-          const fault = options.failWriteOnce
-          if (fault === undefined || fault.remaining <= 0) return Effect.void
-          fault.remaining -= 1
-          return Effect.fail(
-            new ProjectionError({
-              operation: "apply",
-              cause: new Error("write failed after row writes"),
-            }),
-          )
-        }),
+    write: (input) =>
+      BookmarkProjectionDomain.write(input).pipe(
+        Effect.andThen(
+          Effect.suspend(() => {
+            const fault = options.failWriteOnce
+            if (fault === undefined || fault.remaining <= 0) return Effect.void
+            fault.remaining -= 1
+            return Effect.fail(
+              new ProjectionError({
+                operation: "apply",
+                cause: new Error("write failed after row writes"),
+              }),
+            )
+          }),
+        ),
       ),
-    ),
-  integrity: (qb) =>
-    BookmarkProjectionDomain.integrity(qb).pipe(
-      Effect.flatMap((value) =>
-        Effect.suspend(() => {
-          const fault = options.failIntegrityOnce
-          if (fault === undefined || fault.remaining <= 0)
-            return Effect.succeed(value)
-          fault.remaining -= 1
-          return Effect.fail(
-            new ProjectionError({
-              operation: "integrity",
-              cause: new Error("integrity failed after row writes"),
-            }),
-          )
-        }),
+    integrity: (qb) =>
+      BookmarkProjectionDomain.integrity(qb).pipe(
+        Effect.flatMap((value) =>
+          Effect.suspend(() => {
+            integrityCalls += 1
+            if (options.failIntegrityOnCall === integrityCalls)
+              return Effect.fail(
+                new ProjectionError({
+                  operation: "integrity",
+                  cause: new Error(
+                    "integrity failed inside the fence transaction",
+                  ),
+                }),
+              )
+            const fault = options.failIntegrityOnce
+            if (fault === undefined || fault.remaining <= 0)
+              return Effect.succeed(value)
+            fault.remaining -= 1
+            return Effect.fail(
+              new ProjectionError({
+                operation: "integrity",
+                cause: new Error("integrity failed after row writes"),
+              }),
+            )
+          }),
+        ),
       ),
-    ),
-})
+  }
+}
 
 describe("durable projection protocol (fake IndexedDB)", () => {
   it.live("counts the first scan, a no-op scan, and one new handler", () =>
@@ -1603,7 +1673,7 @@ describe("durable projection protocol (fake IndexedDB)", () => {
       }),
   )
 
-  it.live("resets are explicitly closed until P03b", () =>
+  it.live("a reset without the platform marker gate fails closed", () =>
     Effect.gen(function* () {
       const journal = yield* EventJournal.makeMemory
       const service = yield* projection(
@@ -1618,9 +1688,730 @@ describe("durable projection protocol (fake IndexedDB)", () => {
         const error = Cause.findErrorOption(exit.cause)
         expect(error._tag).toBe("Some")
         if (error._tag === "Some")
-          expect(error.value._tag).toBe("ProjectionResetClosed")
+          expect(error.value._tag).toBe("ProjectionResetUnavailable")
       }
     }),
+  )
+
+  it.live(
+    "fence-first reset clears rows/ledger, blocks reads, then completes on a fresh journal",
+    () =>
+      Effect.gen(function* () {
+        const journal = yield* EventJournal.makeMemory
+        const mutable = mutableJournal(journal)
+        const remoteId = EventJournal.makeRemoteIdUnsafe()
+        const database = uniqueDatabase("reset-fence")
+        const journalDatabase = uniqueDatabase("reset-fence-journal")
+        const gate = yield* testResetGate()
+        const service = yield* projection(
+          mutable.service,
+          database,
+          journalDatabase,
+          BookmarkProjectionDomain,
+          gate.gate,
+        )
+        yield* importEntries(mutable.service, remoteId, [
+          remoteEntry(1_000, 1, BookmarkRow.set(bookmark("fox", 1))),
+        ])
+        yield* mutable.sync
+        expect(yield* readSorted(service)).toEqual([bookmark("fox", 1)])
+        const before = yield* inspect(database)
+        const generation = before.meta[0]?.generation
+
+        const outcome = yield* service.reset
+        expect(outcome).toEqual({ _tag: "pending", phase: "requested" })
+        expect(yield* Ref.get(gate.marker)).toBe(true)
+        expect(yield* Ref.get(gate.requests)).toBe(1)
+        const fenced = yield* inspect(database)
+        expect(fenced.rows).toEqual([])
+        expect(fenced.ledger).toEqual([])
+        expect(fenced.reset).toHaveLength(1)
+        expect(fenced.reset[0]?.phase).toBe("requested")
+        const token = fenced.reset[0]?.token
+        expect(token?.length).toBeGreaterThan(0)
+
+        const status = yield* service.status
+        expect(status._tag).toBe("blocked")
+        if (status._tag === "blocked")
+          expect(status.reason).toEqual({
+            _tag: "resetPending",
+            phase: "requested",
+          })
+        const readExit = yield* Effect.exit(service.read)
+        expect(Exit.isFailure(readExit)).toBe(true)
+
+        // Repeated reset reuses the phase and token and never re-requests.
+        expect(yield* service.reset).toEqual({
+          _tag: "pending",
+          phase: "requested",
+        })
+        expect(yield* Ref.get(gate.requests)).toBe(1)
+        expect((yield* inspect(database)).reset[0]?.token).toBe(token)
+
+        // The consumer deleted the journal and removed the marker last; the new
+        // journal only has a reimported entry.
+        mutable.set([])
+        yield* gate.consume
+        yield* service.reconcile
+        const completed = yield* inspect(database)
+        expect(completed.reset).toEqual([])
+        expect(completed.rows).toEqual([])
+        expect(completed.ledger).toEqual([])
+        expect(completed.meta).toHaveLength(1)
+        expect(completed.meta[0]?.generation).not.toBe(generation)
+        expect((yield* service.status)._tag).toBe("ready")
+        expect(yield* readSorted(service)).toEqual([])
+
+        const bear = remoteEntry(2_000, 2, BookmarkRow.set(bookmark("bear", 2)))
+        yield* importEntries(mutable.service, remoteId, [bear])
+        // The consumer deleted the old journal; only the reimported entry is
+        // visible to the reset projection.
+        mutable.set([bear.entry])
+        yield* service.reconcile
+        expect(yield* readSorted(service)).toEqual([bookmark("bear", 2)])
+        expect((yield* inspect(database)).ledger).toHaveLength(1)
+      }),
+  )
+
+  it.live(
+    "a failed marker request keeps needs-request and recovers without a new reset",
+    () =>
+      Effect.gen(function* () {
+        const journal = yield* EventJournal.makeMemory
+        const remoteId = EventJournal.makeRemoteIdUnsafe()
+        const database = uniqueDatabase("reset-fail")
+        const gate = yield* testResetGate({ requestFailures: 1 })
+        const service = yield* projection(
+          journal,
+          database,
+          uniqueDatabase("reset-fail-journal"),
+          BookmarkProjectionDomain,
+          gate.gate,
+        )
+        yield* importEntries(journal, remoteId, [
+          remoteEntry(1_000, 1, BookmarkRow.set(bookmark("fox", 1))),
+        ])
+        expect(yield* readSorted(service)).toEqual([bookmark("fox", 1)])
+
+        const exit = yield* Effect.exit(service.reset)
+        expect(Exit.isFailure(exit)).toBe(true)
+        const fenced = yield* inspect(database)
+        expect(fenced.rows).toEqual([])
+        expect(fenced.ledger).toEqual([])
+        expect(fenced.reset[0]?.phase).toBe("needs-request")
+        const token = fenced.reset[0]?.token
+        expect(yield* Ref.get(gate.marker)).toBe(false)
+        const blocked = yield* service.status
+        expect(blocked._tag).toBe("blocked")
+        if (blocked._tag === "blocked")
+          expect(blocked.reason._tag).toBe("resetPending")
+
+        // Marker absence never proves completion at `needs-request`; the next
+        // reconcile republishes and advances to `requested` with the same token.
+        yield* service.reconcile
+        expect(yield* Ref.get(gate.marker)).toBe(true)
+        const recovered = yield* inspect(database)
+        expect(recovered.reset[0]?.phase).toBe("requested")
+        expect(recovered.reset[0]?.token).toBe(token)
+        expect(recovered.rows).toEqual([])
+        expect((yield* service.status)._tag).toBe("blocked")
+      }),
+  )
+
+  it.live(
+    "needs-request recovery on a fresh service never completes on a present or absent marker",
+    () =>
+      Effect.gen(function* () {
+        for (const markerPresent of [true, false]) {
+          const journal = yield* EventJournal.makeMemory
+          const remoteId = EventJournal.makeRemoteIdUnsafe()
+          const database = uniqueDatabase("reset-crash")
+          const journalDatabase = uniqueDatabase("reset-crash-journal")
+          const failing = yield* testResetGate({ requestFailures: 1 })
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const service = yield* projection(
+                journal,
+                database,
+                journalDatabase,
+                BookmarkProjectionDomain,
+                failing.gate,
+              )
+              yield* importEntries(journal, remoteId, [
+                remoteEntry(1_000, 1, BookmarkRow.set(bookmark("fox", 1))),
+              ])
+              yield* readSorted(service)
+              expect(Exit.isFailure(yield* Effect.exit(service.reset))).toBe(
+                true,
+              )
+            }),
+          )
+          const interrupted = yield* inspect(database)
+          expect(interrupted.reset[0]?.phase).toBe("needs-request")
+          const token = interrupted.reset[0]?.token
+
+          const gate = yield* testResetGate({ marker: markerPresent })
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const service = yield* projection(
+                journal,
+                database,
+                journalDatabase,
+                BookmarkProjectionDomain,
+                gate.gate,
+              )
+              yield* service.started
+              expect((yield* service.status)._tag).toBe("blocked")
+              const inspected = yield* inspect(database)
+              // Recovery always advances; absence of the marker at
+              // `needs-request` is never treated as completion.
+              expect(inspected.reset[0]?.phase).toBe("requested")
+              expect(inspected.reset[0]?.token).toBe(token)
+              expect(inspected.rows).toEqual([])
+              expect(inspected.ledger).toEqual([])
+            }),
+          )
+          expect(yield* Ref.get(gate.marker)).toBe(true)
+        }
+      }),
+  )
+
+  it.live("reset binding mismatch blocks without publishing the marker", () =>
+    Effect.gen(function* () {
+      const journal = yield* EventJournal.makeMemory
+      const database = uniqueDatabase("reset-binding")
+      const gate = yield* testResetGate()
+      const service = yield* projection(
+        journal,
+        database,
+        uniqueDatabase("reset-binding-journal"),
+        BookmarkProjectionDomain,
+        gate.gate,
+      )
+      yield* service.started
+      yield* withSchema(database, (qb) =>
+        qb.from(ProjectionResetTable.tableName).upsert({
+          phase: "needs-request",
+          namespace: storeId,
+          binding: "other-binding",
+          token: "other-token",
+          requestedAt: 1,
+          phaseAt: 1,
+        }),
+      )
+      const exit = yield* Effect.exit(service.reset)
+      expect(Exit.isFailure(exit)).toBe(true)
+      if (Exit.isFailure(exit)) {
+        const error = Cause.findErrorOption(exit.cause)
+        expect(error._tag).toBe("Some")
+        if (error._tag === "Some")
+          expect(error.value).toBeInstanceOf(ProjectionBlocked)
+      }
+      expect(yield* Ref.get(gate.marker)).toBe(false)
+      expect(yield* Ref.get(gate.requests)).toBe(0)
+      yield* service.reconcile
+      const status = yield* service.status
+      expect(status._tag).toBe("blocked")
+      if (status._tag === "blocked")
+        expect(status.reason._tag).toBe("bindingMismatch")
+    }),
+  )
+
+  it.live(
+    "a failed fence transaction leaves rows, ledger, and phase untouched",
+    () =>
+      Effect.gen(function* () {
+        const journal = yield* EventJournal.makeMemory
+        const remoteId = EventJournal.makeRemoteIdUnsafe()
+        const database = uniqueDatabase("reset-atomic")
+        const gate = yield* testResetGate()
+        // Three integrity reads happen before reset (snapshot, CAS re-read, and
+        // post-write commit); the fourth is the reset preflight and the fifth is
+        // the identity re-read inside the fence transaction.
+        const domain = draftDomain({ failIntegrityOnCall: 5 })
+        const service = yield* projection(
+          journal,
+          database,
+          uniqueDatabase("reset-atomic-journal"),
+          domain,
+          gate.gate,
+        )
+        yield* importEntries(journal, remoteId, [
+          remoteEntry(1_000, 1, BookmarkRow.set(bookmark("fox", 1))),
+        ])
+        expect(yield* readSorted(service)).toEqual([bookmark("fox", 1)])
+        const before = yield* inspect(database)
+        expect(Exit.isFailure(yield* Effect.exit(service.reset))).toBe(true)
+        const after = yield* inspect(database)
+        expect(after.rows).toEqual(before.rows)
+        expect(after.ledger).toEqual(before.ledger)
+        expect(after.reset).toEqual([])
+        expect(yield* Ref.get(gate.marker)).toBe(false)
+      }),
+  )
+
+  it.live(
+    "a completed reset reimports the same entry id without suppression or resurrection",
+    () =>
+      Effect.gen(function* () {
+        const journal = yield* EventJournal.makeMemory
+        const mutable = mutableJournal(journal)
+        const remoteId = EventJournal.makeRemoteIdUnsafe()
+        const database = uniqueDatabase("reset-reimport")
+        const gate = yield* testResetGate()
+        const service = yield* projection(
+          mutable.service,
+          database,
+          uniqueDatabase("reset-reimport-journal"),
+          BookmarkProjectionDomain,
+          gate.gate,
+        )
+        const foxEntry = remoteEntry(
+          1_000,
+          1,
+          BookmarkRow.set(bookmark("fox", 1)),
+        ).entry
+        yield* importEntries(mutable.service, remoteId, [
+          remoteEntry(1_000, 1, BookmarkRow.set(bookmark("fox", 1))),
+        ])
+        mutable.set([foxEntry])
+        expect(yield* readSorted(service)).toEqual([bookmark("fox", 1)])
+        const before = yield* inspect(database)
+        yield* service.reset
+        mutable.set([])
+        yield* gate.consume
+        yield* service.reconcile
+        expect((yield* inspect(database)).rows).toEqual([])
+
+        // A legitimate journal recreation reimports the same immutable entry
+        // id; the cleared ledger must not suppress it.
+        mutable.set([foxEntry])
+        yield* service.reconcile
+        const reapplied = yield* inspect(database)
+        expect(reapplied.rows).toEqual(before.rows)
+        expect(reapplied.ledger.map((row) => row.entryId)).toEqual([
+          foxEntry.idString,
+        ])
+        expect(reapplied.meta[0]?.generation).not.toBe(
+          before.meta[0]?.generation,
+        )
+
+        // A second reset fences it again; completion does not resurrect it.
+        yield* service.reset
+        mutable.set([])
+        yield* gate.consume
+        yield* service.reconcile
+        expect((yield* inspect(database)).rows).toEqual([])
+        expect((yield* service.status)._tag).toBe("ready")
+      }),
+  )
+
+  it.live(
+    "a gate-less projection blocks on a durable reset instead of inferring marker absence",
+    () =>
+      Effect.gen(function* () {
+        const journal = yield* EventJournal.makeMemory
+        const remoteId = EventJournal.makeRemoteIdUnsafe()
+        const database = uniqueDatabase("reset-gateless")
+        const journalDatabase = uniqueDatabase("reset-gateless-journal")
+        const gate = yield* testResetGate()
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const service = yield* projection(
+              journal,
+              database,
+              journalDatabase,
+              BookmarkProjectionDomain,
+              gate.gate,
+            )
+            yield* importEntries(journal, remoteId, [
+              remoteEntry(1_000, 1, BookmarkRow.set(bookmark("fox", 1))),
+            ])
+            yield* readSorted(service)
+            expect(yield* service.reset).toEqual({
+              _tag: "pending",
+              phase: "requested",
+            })
+          }),
+        )
+        expect(yield* Ref.get(gate.marker)).toBe(true)
+        const fenced = yield* inspect(database)
+        const generation = fenced.meta[0]?.generation
+
+        // Same durable reset, no marker transport. Absence is unknown, not
+        // proven, so this must block and preserve rows/ledger/phase/meta.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const service = yield* projection(
+              journal,
+              database,
+              journalDatabase,
+            )
+            yield* service.started
+            const status = yield* service.status
+            expect(status._tag).toBe("blocked")
+            if (status._tag === "blocked")
+              expect(status.reason).toEqual({
+                _tag: "resetPending",
+                phase: "requested",
+              })
+            const inspected = yield* inspect(database)
+            expect(inspected.rows).toEqual([])
+            expect(inspected.ledger).toEqual([])
+            expect(inspected.reset[0]?.phase).toBe("requested")
+            expect(inspected.meta[0]?.generation).toBe(generation)
+            expect(Exit.isFailure(yield* Effect.exit(service.read))).toBe(true)
+          }),
+        )
+        expect((yield* inspect(database)).reset[0]?.phase).toBe("requested")
+
+        // `needs-request` is equally blocked without a transport and is never
+        // advanced or completed.
+        const needsDatabase = uniqueDatabase("reset-gateless-needs")
+        const needsJournal = uniqueDatabase("reset-gateless-needs-journal")
+        const failing = yield* testResetGate({ requestFailures: 1 })
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const service = yield* projection(
+              journal,
+              needsDatabase,
+              needsJournal,
+              BookmarkProjectionDomain,
+              failing.gate,
+            )
+            yield* readSorted(service)
+            expect(Exit.isFailure(yield* Effect.exit(service.reset))).toBe(true)
+          }),
+        )
+        const needsToken = (yield* inspect(needsDatabase)).reset[0]?.token
+        expect((yield* inspect(needsDatabase)).reset[0]?.phase).toBe(
+          "needs-request",
+        )
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const service = yield* projection(
+              journal,
+              needsDatabase,
+              needsJournal,
+            )
+            yield* service.started
+            const status = yield* service.status
+            expect(status._tag).toBe("blocked")
+            if (status._tag === "blocked")
+              expect(status.reason).toEqual({
+                _tag: "resetPending",
+                phase: "needs-request",
+              })
+            const inspected = yield* inspect(needsDatabase)
+            expect(inspected.reset[0]?.phase).toBe("needs-request")
+            expect(inspected.reset[0]?.token).toBe(needsToken)
+            expect(inspected.rows).toEqual([])
+            expect(inspected.ledger).toEqual([])
+          }),
+        )
+
+        // Reset-free projections remain usable without a gate.
+        const plainJournal = yield* EventJournal.makeMemory
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const plain = yield* projection(
+              plainJournal,
+              uniqueDatabase("reset-gateless-plain"),
+              uniqueDatabase("reset-gateless-plain-journal"),
+            )
+            yield* plain.started
+            expect((yield* plain.status)._tag).toBe("ready")
+            expect(yield* plain.read).toEqual([])
+          }),
+        )
+      }),
+  )
+
+  it.live(
+    "a completion failure after the clear rolls back rows/ledger and keeps the requested phase",
+    () =>
+      Effect.gen(function* () {
+        const journal = yield* EventJournal.makeMemory
+        const remoteId = EventJournal.makeRemoteIdUnsafe()
+        const database = uniqueDatabase("reset-complete-rollback")
+        const journalDatabase = uniqueDatabase(
+          "reset-complete-rollback-journal",
+        )
+        const gate = yield* testResetGate()
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const service = yield* projection(
+              journal,
+              database,
+              journalDatabase,
+              BookmarkProjectionDomain,
+              gate.gate,
+            )
+            yield* importEntries(journal, remoteId, [
+              remoteEntry(1_000, 1, BookmarkRow.set(bookmark("fox", 1))),
+            ])
+            yield* readSorted(service)
+            yield* service.reset
+          }),
+        )
+        yield* gate.consume
+        const before = yield* inspect(database)
+        expect(before.reset[0]?.phase).toBe("requested")
+        expect(before.rows).toEqual([])
+        expect(before.ledger).toEqual([])
+        const generation = before.meta[0]?.generation
+
+        // Inside the completion transaction: snapshot (1), CAS re-read (2),
+        // post-write integrity (3). The third call fails after rows and ledger
+        // were written, so the whole clear+rebuild must roll back. The counter
+        // proves the write ran before the injected failure.
+        let wrote = 0
+        const faultyBase = draftDomain({ failIntegrityOnCall: 3 })
+        const faulty: typeof BookmarkProjectionDomain = {
+          ...faultyBase,
+          write: (
+            input: Parameters<typeof BookmarkProjectionDomain.write>[0],
+          ) =>
+            faultyBase.write(input).pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  wrote += 1
+                }),
+              ),
+            ),
+        }
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const service = yield* projection(
+              journal,
+              database,
+              journalDatabase,
+              faulty,
+              gate.gate,
+            )
+            yield* service.reconcile
+            expect((yield* service.status)._tag).toBe("failed")
+            expect(wrote).toBeGreaterThan(0)
+            const rolledBack = yield* inspect(database)
+            expect(rolledBack.rows).toEqual([])
+            expect(rolledBack.ledger).toEqual([])
+            expect(rolledBack.reset[0]?.phase).toBe("requested")
+            expect(rolledBack.meta[0]?.generation).toBe(generation)
+
+            // Retry without the fault completes the same requested reset.
+            yield* service.reconcile
+            expect((yield* service.status)._tag).toBe("ready")
+            const completed = yield* inspect(database)
+            expect(completed.rows).toEqual([bookmark("fox", 1)])
+            expect(completed.ledger).toHaveLength(1)
+            expect(completed.reset).toEqual([])
+            expect(completed.meta[0]?.generation).not.toBe(generation)
+          }),
+        )
+      }),
+  )
+
+  it.live(
+    "a reset clears the configured row table while only ledger/phase are namespaced (P03c)",
+    () =>
+      Effect.gen(function* () {
+        const journal = yield* EventJournal.makeMemory
+        const remoteId = EventJournal.makeRemoteIdUnsafe()
+        const database = uniqueDatabase("reset-shared-table")
+        const journalDatabase = uniqueDatabase("reset-shared-table-journal")
+        const bobStore = EventLogMessage.StoreId.make("bookmarks:bob")
+        const gate = yield* testResetGate()
+        const service = yield* projection(
+          journal,
+          database,
+          journalDatabase,
+          BookmarkProjectionDomain,
+          gate.gate,
+        )
+        yield* importEntries(journal, remoteId, [
+          remoteEntry(1_000, 1, BookmarkRow.set(bookmark("fox", 1))),
+        ])
+        yield* readSorted(service)
+        // A second namespace in the same row table (P03c will make this
+        // per-resource; P03b only namespaces ledger and phase).
+        yield* withSchema(database, (qb) =>
+          Effect.gen(function* () {
+            yield* qb
+              .from(BookmarkProjectionTable.tableName)
+              .upsert(bookmark("bob", 9))
+            yield* qb.from(ProgressTable.tableName).upsert({
+              namespace: bobStore,
+              entryId: "bob-entry",
+              event: BookmarkRow.tag,
+              primaryKey: "bob",
+              appliedAt: 1,
+            })
+            yield* qb.from(ProjectionMetaTable.tableName).upsert({
+              namespace: bobStore,
+              binding: bindingToken({
+                database,
+                journalDatabase,
+                storeId: bobStore,
+              }),
+              generation: "bob-generation",
+              schemaVersion: 2,
+              rowCount: 1,
+              rowDigest: digestRows([["bob", 9]]),
+              updatedAt: 1,
+            })
+          }),
+        )
+        yield* service.reset
+        const fenced = yield* inspect(database)
+        // Current limitation: the row clear is table-wide, not per namespace.
+        expect(fenced.rows).toEqual([])
+        expect(fenced.reset[0]?.phase).toBe("requested")
+        expect(fenced.ledger).toEqual([])
+        const bobLedger = yield* withSchema(database, (qb) =>
+          qb
+            .from(ProgressTable.tableName)
+            .select("byNamespace")
+            .equals(bobStore),
+        )
+        const bobMeta = yield* withSchema(database, (qb) =>
+          qb.from(ProjectionMetaTable.tableName).select().equals(bobStore),
+        )
+        expect(bobLedger).toHaveLength(1)
+        expect(bobMeta).toHaveLength(1)
+      }),
+  )
+
+  it.live("a marker without a phase row fails reads closed as unfenced", () =>
+    Effect.gen(function* () {
+      const journal = yield* EventJournal.makeMemory
+      const database = uniqueDatabase("reset-unfenced")
+      const gate = yield* testResetGate({ marker: true })
+      const service = yield* projection(
+        journal,
+        database,
+        uniqueDatabase("reset-unfenced-journal"),
+        BookmarkProjectionDomain,
+        gate.gate,
+      )
+      yield* service.started
+      const status = yield* service.status
+      expect(status._tag).toBe("blocked")
+      if (status._tag === "blocked")
+        expect(status.reason).toEqual({
+          _tag: "resetPending",
+          phase: "unfenced",
+        })
+      expect(Exit.isFailure(yield* Effect.exit(service.read))).toBe(true)
+      // A reset can still fence from this state; it reuses no prior token.
+      const outcome = yield* service.reset
+      expect(outcome).toEqual({ _tag: "pending", phase: "requested" })
+      expect((yield* inspect(database)).reset[0]?.phase).toBe("requested")
+    }),
+  )
+
+  it.live("a corrupt reset row preserves state and blocks reset/read", () =>
+    Effect.gen(function* () {
+      const journal = yield* EventJournal.makeMemory
+      const database = uniqueDatabase("reset-corrupt")
+      const gate = yield* testResetGate()
+      const service = yield* projection(
+        journal,
+        database,
+        uniqueDatabase("reset-corrupt-journal"),
+        BookmarkProjectionDomain,
+        gate.gate,
+      )
+      yield* service.started
+      yield* rawPut(database, ProjectionResetTable.tableName, {
+        namespace: storeId,
+        phase: "not-a-phase",
+      })
+      yield* service.reconcile
+      const status = yield* service.status
+      expect(status._tag).toBe("blocked")
+      if (status._tag === "blocked")
+        expect(status.reason._tag).toBe("resetUnreadable")
+      const exit = yield* Effect.exit(service.reset)
+      expect(Exit.isFailure(exit)).toBe(true)
+      if (Exit.isFailure(exit)) {
+        const error = Cause.findErrorOption(exit.cause)
+        expect(error._tag).toBe("Some")
+        if (error._tag === "Some")
+          expect(error.value).toBeInstanceOf(ProjectionBlocked)
+      }
+      expect(yield* Ref.get(gate.requests)).toBe(0)
+      expect(yield* rawCount(database, ProjectionResetTable.tableName)).toBe(1)
+    }),
+  )
+
+  it.live("concurrent resets share one fence and one token", () =>
+    Effect.gen(function* () {
+      const journal = yield* EventJournal.makeMemory
+      const database = uniqueDatabase("reset-concurrent")
+      const gate = yield* testResetGate()
+      const remoteId = EventJournal.makeRemoteIdUnsafe()
+      const service = yield* projection(
+        journal,
+        database,
+        uniqueDatabase("reset-concurrent-journal"),
+        BookmarkProjectionDomain,
+        gate.gate,
+      )
+      yield* importEntries(journal, remoteId, [
+        remoteEntry(1_000, 1, BookmarkRow.set(bookmark("fox", 1))),
+      ])
+      yield* readSorted(service)
+      const outcomes = yield* Effect.all([service.reset, service.reset], {
+        concurrency: "unbounded",
+      })
+      expect(outcomes).toEqual([
+        { _tag: "pending", phase: "requested" },
+        { _tag: "pending", phase: "requested" },
+      ])
+      const inspected = yield* inspect(database)
+      expect(inspected.reset).toHaveLength(1)
+      expect(yield* Ref.get(gate.requests)).toBe(1)
+    }),
+  )
+
+  it.live(
+    "read validates pending rows even when the cached status is ready",
+    () =>
+      Effect.gen(function* () {
+        const journal = yield* EventJournal.makeMemory
+        const database = uniqueDatabase("reset-read-race")
+        const journalDatabase = uniqueDatabase("reset-read-race-journal")
+        const gate = yield* testResetGate()
+        const service = yield* projection(
+          journal,
+          database,
+          journalDatabase,
+          BookmarkProjectionDomain,
+          gate.gate,
+        )
+        yield* service.started
+        expect((yield* service.status)._tag).toBe("ready")
+        // Another connection fences after the last reconcile; the ephemeral
+        // status is not authority for the read gate.
+        yield* withSchema(database, (qb) =>
+          qb.from(ProjectionResetTable.tableName).upsert({
+            phase: "needs-request",
+            namespace: storeId,
+            binding: bindingToken({ database, journalDatabase, storeId }),
+            token: "external",
+            requestedAt: 1,
+            phaseAt: 1,
+          }),
+        )
+        const exit = yield* Effect.exit(service.read)
+        expect(Exit.isFailure(exit)).toBe(true)
+        if (Exit.isFailure(exit)) {
+          const defect = Cause.findDefect(exit.cause)
+          expect(defect._tag).toBe("Success")
+          if (defect._tag === "Success")
+            expect(defect.success).toBeInstanceOf(ProjectionBlocked)
+        }
+      }),
   )
 })
 

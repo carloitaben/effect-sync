@@ -4,12 +4,15 @@ import {
   IndexedDbQueryBuilder,
   IndexedDbVersion,
 } from "@effect/platform-browser"
+import * as BrowserKeyValueStore from "@effect/platform-browser/BrowserKeyValueStore"
+import * as Cause from "effect/Cause"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as SchemaBinary from "effect/encoding/SchemaBinary"
-import { EventJournal, EventLogMessage } from "effect/eventlog"
+import { EventJournal, EventLogMessage, EventLogRemote } from "effect/eventlog"
 import * as Exit from "effect/Exit"
 import * as Layer from "effect/Layer"
+import * as KeyValueStore from "effect/persistence/KeyValueStore"
 import * as Schedule from "effect/Schedule"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
@@ -18,17 +21,36 @@ import {
   BookmarkProjectionSchema,
   BookmarkProjectionTable,
   BookmarkProjectionVersion,
+  BookmarkProjectionVersionV2,
   LegacyProgressTable,
+  MaterializedBookmarks,
 } from "../src/bookmarks/BookmarkProjection.ts"
-import { BookmarkRow, type Bookmark } from "../src/bookmarks/Bookmarks.ts"
+import * as BookmarkProjectionReplica from "../src/bookmarks/BookmarkProjectionReplica.ts"
+import {
+  BookmarkRow,
+  ReadBookmarks,
+  WriteBookmark,
+  type Bookmark,
+} from "../src/bookmarks/Bookmarks.ts"
+import { BookmarksDescriptor } from "../src/bookmarks/BookmarksDescriptor.ts"
+import * as BrowserReplica from "../src/replication/BrowserReplica.ts"
 import {
   ProgressTable,
   ProjectionError,
   ProjectionMetaTable,
+  ProjectionResetTable,
+  bindingToken,
+  digestRows,
   makeProjection,
 } from "../src/replication/Projection.ts"
 import type { ProjectionService } from "../src/replication/Projection.ts"
 import {
+  replicaAddressForDatabase,
+  type ReplicaPlatform,
+} from "../src/replication/ReplicaPlatform.ts"
+import {
+  discardGate,
+  discardIfScheduled,
   localProjection,
   make as makePlatform,
 } from "../src/sync/BrowserPlatform.ts"
@@ -407,6 +429,10 @@ const inspectProjection = (
           .from(ProjectionMetaTable.tableName)
           .select()
           .equals(storeId),
+        reset: yield* qb
+          .from(ProjectionResetTable.tableName)
+          .select()
+          .equals(storeId),
       }
     }),
   )
@@ -433,6 +459,10 @@ const inspectRowsMeta = (database: string, storeId: EventLogMessage.StoreId) =>
         rows: yield* qb.from(BookmarkProjectionTable.tableName).select(),
         meta: yield* qb
           .from(ProjectionMetaTable.tableName)
+          .select()
+          .equals(storeId),
+        reset: yield* qb
+          .from(ProjectionResetTable.tableName)
           .select()
           .equals(storeId),
       }
@@ -707,6 +737,625 @@ export const runMigrationProbe = async (label: string) => {
         primaryKey: row.primaryKey,
       })),
       meta: inspected.meta.length,
+    }
+  })
+  return Effect.runPromise(program)
+}
+
+// ---------------------------------------------------------------------------
+// P03b: fence-first reset, cross-tab coordination, and the write gate.
+// ---------------------------------------------------------------------------
+
+type ProbeRow = { readonly id: string; readonly createdAt: number }
+
+const rowsOf = (rows: Iterable<Bookmark>): ReadonlyArray<ProbeRow> =>
+  Array.from(rows)
+    .map((row) => ({ id: row.characterId, createdAt: row.createdAt.getTime() }))
+    .sort((a, b) => a.id.localeCompare(b.id))
+
+const probeStore = (label: string) =>
+  EventLogMessage.StoreId.make(`bookmarks:${label}`)
+
+interface ProbeSession {
+  readonly scope: Scope.Closeable
+  readonly projection: ProjectionService<Bookmark>
+  readonly journal: EventJournal.EventJournal["Service"]
+  readonly database: string
+  readonly journalDatabase: string
+  readonly storage: KeyValueStore.KeyValueStore
+}
+
+const sessions = new Map<string, ProbeSession>()
+
+const requireEntry = <A>(
+  entries: ReadonlyMap<string, A>,
+  label: string,
+  kind: string,
+): A => {
+  const entry = entries.get(label)
+  if (entry === undefined) throw new Error(`no ${kind} ${label}`)
+  return entry
+}
+
+const requireSession = (label: string) =>
+  requireEntry(sessions, label, "session")
+
+const probeOptions = (
+  database: string,
+  journalDatabase: string,
+  storeId: EventLogMessage.StoreId,
+  storage: KeyValueStore.KeyValueStore,
+) => ({
+  ...projectionOptions(database, journalDatabase, storeId),
+  resetGate: discardGate(replicaAddressForDatabase(journalDatabase), storage),
+})
+
+const sessionOptions = (label: string) => ({
+  database: `p03b-projection-${label}`,
+  journalDatabase: `p03b-journal-${label}`,
+  storeId: probeStore(label),
+})
+
+const openSession = async (
+  key: string,
+  options: {
+    readonly database: string
+    readonly journalDatabase: string
+    readonly storeId: EventLogMessage.StoreId
+  },
+) => {
+  const program = Effect.gen(function* () {
+    const scope = yield* Scope.make()
+    const storageContext = yield* Layer.buildWithScope(
+      BrowserKeyValueStore.layerLocalStorage,
+      scope,
+    )
+    const storage = Context.get(storageContext, KeyValueStore.KeyValueStore)
+    const journalContext = yield* Layer.buildWithScope(
+      localProjection.journal(options.journalDatabase),
+      scope,
+    )
+    const journal = Context.get(journalContext, EventJournal.EventJournal)
+    const projection = yield* makeProjection(
+      BookmarkProjectionDomain,
+      probeOptions(
+        options.database,
+        options.journalDatabase,
+        options.storeId,
+        storage,
+      ),
+    ).pipe(Effect.provideService(Scope.Scope, scope))
+    yield* projection.started
+    sessions.set(key, {
+      scope,
+      projection,
+      journal,
+      database: options.database,
+      journalDatabase: options.journalDatabase,
+      storage,
+    })
+    return {
+      status: (yield* projection.status)._tag,
+      database: options.database,
+    }
+  })
+  return Effect.runPromise(program)
+}
+
+export const openProbeSession = async (label: string) =>
+  openSession(label, sessionOptions(label))
+
+/** Commit to the durable journal without opening a projection. */
+export const writeJournalOnlyProbe = async (
+  journalDatabase: string,
+  id: string,
+  msecs: number,
+) => {
+  const program = Effect.gen(function* () {
+    const scope = yield* Scope.make()
+    const context = yield* Layer.buildWithScope(
+      localProjection.journal(journalDatabase),
+      scope,
+    )
+    const journal = Context.get(context, EventJournal.EventJournal)
+    yield* writeCrashEntries(journal, [{ characterId: id, msecs }])
+    const count = (yield* journal.entries).length
+    yield* Scope.close(scope, Exit.void)
+    return count
+  })
+  return Effect.runPromise(program)
+}
+
+/**
+ * Open a probe session with explicit physical database names and store id.
+ * Used to prove resource-scoped journal locks share one journal database.
+ */
+export const openProbeSessionScoped = async (
+  key: string,
+  journalDatabase: string,
+  database: string,
+  storeIdLabel: string,
+) => {
+  const opened = await openSession(key, {
+    database,
+    journalDatabase,
+    storeId: EventLogMessage.StoreId.make(storeIdLabel),
+  })
+  return { status: opened.status }
+}
+
+export const writeProbeEntry = async (
+  label: string,
+  id: string,
+  msecs: number,
+) => {
+  const session = requireSession(label)
+  const program = Effect.gen(function* () {
+    yield* writeCrashEntries(session.journal, [{ characterId: id, msecs }])
+    yield* session.projection.reconcile
+    return (yield* session.journal.entries).length
+  })
+  return Effect.runPromise(program)
+}
+
+export const writeProbeEntriesConcurrently = async (
+  label: string,
+  ids: ReadonlyArray<string>,
+) => {
+  const session = requireSession(label)
+  return Effect.runPromise(
+    Effect.forEach(
+      ids,
+      (id, index) =>
+        writeCrashEntries(session.journal, [
+          { characterId: id, msecs: index + 1 },
+        ]),
+      { concurrency: 1, discard: true },
+    ),
+  )
+}
+
+export const reconcileProbeSession = async (label: string) => {
+  const session = requireSession(label)
+  const program = Effect.gen(function* () {
+    yield* session.projection.reconcile
+    const status = yield* session.projection.status
+    return { status: status._tag }
+  })
+  return Effect.runPromise(program)
+}
+
+export const readProbeSession = async (label: string) => {
+  const session = requireSession(label)
+  const program = Effect.gen(function* () {
+    const status = yield* session.projection.status
+    const read = yield* Effect.exit(session.projection.read)
+    const inspected = yield* inspectProjection(
+      session.database,
+      probeStore(label),
+    )
+    return {
+      status: status._tag,
+      reason: status._tag === "blocked" ? status.reason._tag : undefined,
+      phase:
+        status._tag === "blocked" && status.reason._tag === "resetPending"
+          ? status.reason.phase
+          : undefined,
+      rows: rowsOf(Exit.isSuccess(read) ? read.value : []),
+      readBlocked: Exit.isFailure(read),
+      journalEntries: (yield* session.journal.entries).length,
+      ledger: inspected.ledger.length,
+      reset: inspected.reset.map((row) => ({
+        phase: row.phase,
+        token: row.token,
+        binding: row.binding,
+      })),
+      meta: inspected.meta.map((row) => ({
+        generation: row.generation,
+        rowCount: row.rowCount,
+      })),
+    }
+  })
+  return Effect.runPromise(program)
+}
+
+export const resetProbeSession = async (label: string) => {
+  const session = requireSession(label)
+  const program = Effect.gen(function* () {
+    const result = yield* Effect.exit(session.projection.reset)
+    const marker = yield* session.storage.get(
+      replicaAddressForDatabase(session.journalDatabase).discardKey,
+    )
+    return {
+      outcome: Exit.isSuccess(result) ? result.value : null,
+      errorTag: Exit.isSuccess(result) ? undefined : errorTagOf(result.cause),
+      marker: marker !== undefined,
+    }
+  })
+  return Effect.runPromise(program)
+}
+
+export const closeProbeSession = async (label: string) => {
+  const session = sessions.get(label)
+  if (session === undefined) return false
+  sessions.delete(label)
+  await Effect.runPromise(Scope.close(session.scope, Exit.void))
+  return true
+}
+
+const localStorageService = () =>
+  Effect.runPromise(
+    Effect.scoped(
+      Effect.map(
+        Layer.build(BrowserKeyValueStore.layerLocalStorage),
+        (context) => Context.get(context, KeyValueStore.KeyValueStore),
+      ),
+    ),
+  )
+
+const probeJournalDatabase = (label: string) =>
+  sessions.get(label)?.journalDatabase ??
+  replicaProbes.get(label)?.journalDatabase ??
+  `p03b-journal-${label}`
+
+const probeStorage = (label: string) =>
+  sessions.get(label)?.storage ?? localStorageService()
+
+const keyState = (
+  storage: KeyValueStore.KeyValueStore,
+  journalDatabase: string,
+) =>
+  Effect.gen(function* () {
+    const address = replicaAddressForDatabase(journalDatabase)
+    return {
+      marker: (yield* storage.get(address.discardKey)) !== undefined,
+      checkpoint: (yield* storage.get(address.remoteIdKey)) !== undefined,
+    }
+  })
+
+const errorTagOf = <E extends { readonly _tag: string }>(
+  cause: Cause.Cause<E>,
+): string => {
+  const error = Cause.findErrorOption(cause)
+  return error._tag === "Some" ? error.value._tag : "defect"
+}
+
+/** Run the existing consumer on this page (journal delete + checkpoint, marker last). */
+export const consumeDiscardProbe = async (label: string) => {
+  const storage = await probeStorage(label)
+  const journalDatabase = probeJournalDatabase(label)
+  return Effect.runPromise(
+    Effect.gen(function* () {
+      const result = yield* Effect.exit(
+        discardIfScheduled(journalDatabase, storage),
+      )
+      const keys = yield* keyState(storage, journalDatabase)
+      return {
+        ok: Exit.isSuccess(result),
+        error: Exit.isSuccess(result)
+          ? undefined
+          : String(Cause.squash(result.cause)),
+        ...keys,
+      }
+    }),
+  )
+}
+
+export const markerProbe = async (label: string) => {
+  const storage = await probeStorage(label)
+  const journalDatabase = probeJournalDatabase(label)
+  return Effect.runPromise(keyState(storage, journalDatabase))
+}
+
+export const clearMarkerProbe = async (label: string) => {
+  const storage = await probeStorage(label)
+  const journalDatabase = probeJournalDatabase(label)
+  return Effect.runPromise(
+    Effect.gen(function* () {
+      yield* storage.remove(
+        replicaAddressForDatabase(journalDatabase).discardKey,
+      )
+      return true
+    }),
+  )
+}
+
+// --- Experimental replica probes: real pre-commit write gate ---------------
+
+type ReplicaSpace = Effect.Success<
+  ReturnType<BrowserReplica.Service["Service"]["space"]>
+>
+
+interface ReplicaProbe {
+  readonly scope: Scope.Closeable
+  readonly userId: string
+  readonly space: ReplicaSpace
+  readonly projection: ProjectionService<Bookmark>
+  readonly journalDatabase: string
+  readonly projectionDatabase: string
+}
+
+const replicaProbes = new Map<string, ReplicaProbe>()
+
+const requireReplica = (label: string) =>
+  requireEntry(replicaProbes, label, "replica")
+
+/** Offline replica platform adapter: journal/identity read the real stores. */
+const replicaPlatform = (origin: string): ReplicaPlatform => {
+  const account = makePlatform(origin)
+  const { protocol: _protocol, remote: _remote, ...rest } = account
+  return {
+    ...rest,
+    remote: () => Layer.effect(EventLogRemote.EventLogRemote, Effect.never),
+  }
+}
+
+const openReplicaProgram = (label: string) =>
+  Effect.gen(function* () {
+    const scope = yield* Scope.make()
+    const userId = label
+    const platform = replicaPlatform(window.location.origin)
+    const context = yield* Layer.buildWithScope(
+      BookmarkProjectionReplica.layer(
+        Layer.succeed(BrowserReplica.Owner, { userId, platform }),
+      ),
+      scope,
+    )
+    const space = yield* Context.get(context, BrowserReplica.Service).space(
+      BookmarksDescriptor.resource.make(userId),
+    )
+    const projection = Context.get(context, MaterializedBookmarks)
+    const journalDatabase = platform.resolveAddress(
+      BookmarksDescriptor.resource.journalDatabase(userId),
+    ).database
+    const projectionDatabase = platform.resolveAddress("projection").database
+    replicaProbes.set(label, {
+      scope,
+      userId,
+      space,
+      projection,
+      journalDatabase,
+      projectionDatabase,
+    })
+    return { journalDatabase, projectionDatabase }
+  })
+
+export const openReplicaProbe = async (label: string) =>
+  Effect.runPromise(openReplicaProgram(label))
+
+const replicaProbeJournalCount = (probe: ReplicaProbe) =>
+  Effect.gen(function* () {
+    const scope = yield* Scope.make()
+    const context = yield* Layer.buildWithScope(
+      localProjection.journal(probe.journalDatabase),
+      scope,
+    )
+    const journal = Context.get(context, EventJournal.EventJournal)
+    const count = (yield* journal.entries).length
+    yield* Scope.close(scope, Exit.void)
+    return count
+  })
+
+export const replicaMutateProbe = async (
+  label: string,
+  id: string,
+  msecs: number,
+) => {
+  const probe = requireReplica(label)
+  const program = Effect.gen(function* () {
+    yield* probe.space.mutate(
+      WriteBookmark,
+      BookmarkRow.set({ characterId: id, createdAt: new Date(msecs) }).payload,
+    )
+    const rows = yield* probe.space.query(ReadBookmarks, undefined)
+    return {
+      rows: rowsOf(rows.values()),
+      journalEntries: yield* replicaProbeJournalCount(probe),
+    }
+  })
+  return Effect.runPromise(program)
+}
+
+export const replicaResetProbe = async (label: string) => {
+  const probe = requireReplica(label)
+  const program = Effect.gen(function* () {
+    const result = yield* Effect.exit(probe.projection.reset)
+    const status = yield* probe.projection.status
+    return {
+      outcome: Exit.isSuccess(result) ? result.value : null,
+      errorTag: Exit.isSuccess(result) ? undefined : errorTagOf(result.cause),
+      status: status._tag,
+      reason: status._tag === "blocked" ? status.reason._tag : undefined,
+    }
+  })
+  return Effect.runPromise(program)
+}
+
+/** The live local write must die before the journal insert while pending. */
+export const replicaPendingMutationProbe = async (
+  label: string,
+  id: string,
+) => {
+  const probe = requireReplica(label)
+  const program = Effect.gen(function* () {
+    const before = yield* replicaProbeJournalCount(probe)
+    const mutation = yield* Effect.exit(
+      probe.space.mutate(
+        WriteBookmark,
+        BookmarkRow.set({
+          characterId: id,
+          createdAt: new Date(99),
+        }).payload,
+      ),
+    )
+    const after = yield* replicaProbeJournalCount(probe)
+    const defect = Exit.isFailure(mutation)
+      ? Cause.findDefect(mutation.cause)
+      : undefined
+    return {
+      mutationFailed: Exit.isFailure(mutation),
+      defectTag:
+        defect !== undefined && defect._tag === "Success"
+          ? String((defect.success as { _tag?: unknown })._tag)
+          : undefined,
+      before,
+      after,
+    }
+  })
+  return Effect.runPromise(program)
+}
+
+export const replicaReadProbe = async (label: string) => {
+  const probe = requireReplica(label)
+  const program = Effect.gen(function* () {
+    const status = yield* probe.projection.status
+    const read = yield* Effect.exit(probe.space.query(ReadBookmarks, undefined))
+    return {
+      status: status._tag,
+      reason: status._tag === "blocked" ? status.reason._tag : undefined,
+      blocked: Exit.isFailure(read),
+      rows: Exit.isSuccess(read) ? rowsOf(read.value.values()) : [],
+    }
+  })
+  return Effect.runPromise(program)
+}
+
+export const closeReplicaProbe = async (label: string) => {
+  const probe = replicaProbes.get(label)
+  if (probe === undefined) return false
+  replicaProbes.delete(label)
+  await Effect.runPromise(Scope.close(probe.scope, Exit.void))
+  return true
+}
+
+/** Close every owner, consume the marker, then reopen and read. */
+export const replicaResumeProbe = async (label: string) => {
+  const closed = await closeReplicaProbe(label)
+  const storage = await localStorageService()
+  const journalDatabase = BookmarksDescriptor.resource.journalDatabase(label)
+  const consumed = await Effect.runPromise(
+    Effect.gen(function* () {
+      const exit = yield* Effect.exit(
+        discardIfScheduled(journalDatabase, storage),
+      )
+      const keys = yield* keyState(storage, journalDatabase)
+      return { ok: Exit.isSuccess(exit), ...keys }
+    }),
+  )
+  await Effect.runPromise(openReplicaProgram(label))
+  const probe = requireReplica(label)
+  const reopened = await Effect.runPromise(
+    Effect.gen(function* () {
+      // The query starts the projection; recovery completes on the new journal.
+      const read = yield* Effect.exit(
+        probe.space.query(ReadBookmarks, undefined),
+      )
+      const status = yield* probe.projection.status
+      return {
+        status: status._tag,
+        rows: Exit.isSuccess(read) ? rowsOf(read.value.values()) : [],
+      }
+    }),
+  )
+  return { closed, consumed, reopened }
+}
+
+// --- Explicit P03b v2 -> v3 additive reset-store migration ------------------
+
+// A genuine native v2 database: the real v1 -> v2 chain, without the P03b v3
+// step, so the upgrade under test is exactly the additive reset store.
+const v2ProjectionSchema = IndexedDbDatabase.make(
+  IndexedDbVersion.make(BookmarkProjectionTable, LegacyProgressTable),
+  (api) =>
+    Effect.gen(function* () {
+      yield* api.createObjectStore(BookmarkProjectionTable.tableName)
+      yield* api.createObjectStore(LegacyProgressTable.tableName)
+      yield* api.createIndex(LegacyProgressTable.tableName, "byNamespace")
+    }),
+).add(BookmarkProjectionVersionV2, (fromApi, toApi) =>
+  Effect.gen(function* () {
+    yield* fromApi.from(LegacyProgressTable.tableName).clear
+    yield* toApi.createObjectStore(ProjectionMetaTable.tableName)
+  }),
+)
+
+/** Stage a real P03a v2 database with a complete, non-rebuild identity. */
+export const runV2StageProbe = async (label: string) => {
+  const journalDatabase = `p03b-v2-journal-${label}`
+  const database = `p03b-v2-projection-${label}`
+  const storeId = EventLogMessage.StoreId.make(`bookmarks:v2-${label}`)
+  const program = Effect.gen(function* () {
+    const journalScope = yield* Scope.make()
+    const journalContext = yield* Layer.buildWithScope(
+      localProjection.journal(journalDatabase),
+      journalScope,
+    )
+    const journal = Context.get(journalContext, EventJournal.EventJournal)
+    yield* writeCrashEntries(journal, [{ characterId: "fox", msecs: 1 }])
+    const entry = (yield* journal.entries)[0]!
+    yield* Scope.close(journalScope, Exit.void)
+
+    yield* Effect.gen(function* () {
+      const qb = yield* v2ProjectionSchema.getQueryBuilder
+      yield* qb
+        .from(BookmarkProjectionTable.tableName)
+        .upsert({ characterId: "fox", createdAt: new Date(1) })
+      yield* qb.from(ProgressTable.tableName).upsert({
+        namespace: storeId,
+        entryId: entry.idString,
+        event: BookmarkRow.tag,
+        primaryKey: "fox",
+        appliedAt: 1,
+      })
+      yield* qb.from(ProjectionMetaTable.tableName).upsert({
+        namespace: storeId,
+        binding: bindingToken({ database, journalDatabase, storeId }),
+        generation: "v2-generation",
+        schemaVersion: 2,
+        rowCount: 1,
+        rowDigest: digestRows([["fox", 1]]),
+        updatedAt: 1,
+      })
+    }).pipe(
+      Effect.provide(
+        v2ProjectionSchema
+          .layer(database)
+          .pipe(Layer.provide(IndexedDb.layerWindow)),
+      ),
+      Effect.orDie,
+    )
+    return { journalEntries: 1, database }
+  })
+  return Effect.runPromise(program)
+}
+
+/** Open v3 and assert the additive control store does not rebuild v2 rows. */
+export const runV2UpgradeProbe = async (label: string) => {
+  const journalDatabase = `p03b-v2-journal-${label}`
+  const database = `p03b-v2-projection-${label}`
+  const storeId = EventLogMessage.StoreId.make(`bookmarks:v2-${label}`)
+  const program = Effect.gen(function* () {
+    const scope = yield* Scope.make()
+    const storageContext = yield* Layer.buildWithScope(
+      BrowserKeyValueStore.layerLocalStorage,
+      scope,
+    )
+    const storage = Context.get(storageContext, KeyValueStore.KeyValueStore)
+    const projection = yield* makeProjection(
+      BookmarkProjectionDomain,
+      probeOptions(database, journalDatabase, storeId, storage),
+    ).pipe(Effect.provideService(Scope.Scope, scope))
+    const rows = yield* projection.read
+    const status = yield* projection.status
+    const inspected = yield* inspectProjection(database, storeId)
+    yield* Scope.close(scope, Exit.void)
+    return {
+      rows: rowsOf(rows),
+      status: status._tag,
+      appliedEntries: status._tag === "ready" ? status.appliedEntries : -1,
+      generation: inspected.meta[0]?.generation,
+      ledger: inspected.ledger.length,
+      reset: inspected.reset.length,
     }
   })
   return Effect.runPromise(program)

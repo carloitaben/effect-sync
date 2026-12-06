@@ -1,20 +1,51 @@
 import * as Effect from "effect/Effect"
+import * as Layer from "effect/Layer"
 import * as KeyValueStore from "effect/persistence/KeyValueStore"
+import { IDBKeyRange, indexedDB as fakeIndexedDb } from "fake-indexeddb"
 import { describe, expect, it, vi } from "vitest"
 import { resolveReplicaAddress } from "../src/replication/ReplicaPlatform.ts"
 import * as BrowserPlatform from "../src/sync/BrowserPlatform.ts"
 
 const storage = () => {
   const values = new Map<string, string>()
+  const removed: Array<string> = []
   const service = KeyValueStore.makeStringOnly({
     get: (key) => Effect.succeed(values.get(key)),
     set: (key, value) => Effect.sync(() => void values.set(key, value)),
-    remove: (key) => Effect.sync(() => void values.delete(key)),
+    remove: (key) =>
+      Effect.sync(() => {
+        removed.push(key)
+        values.delete(key)
+      }),
     clear: Effect.sync(() => values.clear()),
     size: Effect.sync(() => values.size),
     keys: Effect.sync(() => [...values.keys()]),
   })
-  return { values, service }
+  return { values, removed, service }
+}
+
+const browserStorage = (localStorage: ReturnType<typeof storage>): Storage => ({
+  get length() {
+    return localStorage.values.size
+  },
+  clear: () => localStorage.values.clear(),
+  getItem: (key) => localStorage.values.get(key) ?? null,
+  key: (index) => [...localStorage.values.keys()][index] ?? null,
+  removeItem: (key) => void localStorage.values.delete(key),
+  setItem: (key, value) => void localStorage.values.set(key, value),
+})
+
+/** Deletion request that fires `onsuccess`/`onblocked` when the handler is set. */
+const deleteRequest = (event: "success" | "blocked") => {
+  const request = {} as IDBOpenDBRequest
+  Object.defineProperties(request, {
+    [`on${event}`]: {
+      set: (handler: ((event: Event) => void) | null) => {
+        handler?.(new Event(event))
+      },
+    },
+  })
+  return request
 }
 
 describe("replica local addresses", () => {
@@ -77,17 +108,7 @@ describe("replica local addresses", () => {
       userId: "alice",
     })
     const localStorage = storage()
-    const browserStorage: Storage = {
-      get length() {
-        return localStorage.values.size
-      },
-      clear: () => localStorage.values.clear(),
-      getItem: (key) => localStorage.values.get(key) ?? null,
-      key: (index) => [...localStorage.values.keys()][index] ?? null,
-      removeItem: (key) => localStorage.values.delete(key),
-      setItem: (key, value) => localStorage.values.set(key, value),
-    }
-    vi.stubGlobal("localStorage", browserStorage)
+    vi.stubGlobal("localStorage", browserStorage(localStorage))
     localStorage.values.set(target.remoteIdKey, "target-remote-id")
     localStorage.values.set(other.discardKey, "1")
     localStorage.values.set(other.remoteIdKey, "other-remote-id")
@@ -97,15 +118,7 @@ describe("replica local addresses", () => {
     vi.stubGlobal("indexedDB", {
       deleteDatabase: (database: string) => {
         deleted.push(database)
-        const request = {} as IDBOpenDBRequest
-        Object.defineProperties(request, {
-          onsuccess: {
-            set: (handler: ((event: Event) => void) | null) => {
-              handler?.(new Event("success"))
-            },
-          },
-        })
-        return request
+        return deleteRequest("success")
       },
     })
 
@@ -119,6 +132,12 @@ describe("replica local addresses", () => {
         ),
       )
       expect(deleted).toEqual([target.database])
+      // The marker's absence is the reset completion proof: the remote
+      // checkpoint goes first and the marker is removed last.
+      expect(localStorage.removed).toEqual([
+        target.remoteIdKey,
+        target.discardKey,
+      ])
       expect(localStorage.values.has(target.discardKey)).toBe(false)
       expect(localStorage.values.has(target.remoteIdKey)).toBe(false)
       expect(localStorage.values.get(other.discardKey)).toBe("1")
@@ -127,6 +146,77 @@ describe("replica local addresses", () => {
       expect(localStorage.values.get(otherServer.remoteIdKey)).toBe(
         "other-server-remote-id",
       )
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it("keeps the marker and checkpoint when the journal delete fails", async () => {
+    const target = resolveReplicaAddress("character-journal:fox", {
+      serverUrl: "https://primary.test",
+      userId: "alice",
+    })
+    const localStorage = storage()
+    localStorage.values.set(target.discardKey, "1")
+    localStorage.values.set(target.remoteIdKey, "remote-id")
+    vi.stubGlobal("localStorage", browserStorage(localStorage))
+    vi.stubGlobal("indexedDB", {
+      deleteDatabase: () => deleteRequest("blocked"),
+    })
+
+    try {
+      await expect(
+        Effect.runPromise(
+          BrowserPlatform.discardIfScheduled(
+            target.database,
+            localStorage.service,
+          ),
+        ),
+      ).rejects.toThrow(/open elsewhere/)
+      // A blocked/failed delete retains the pending intent and checkpoint.
+      expect(localStorage.removed).toEqual([])
+      expect(localStorage.values.get(target.discardKey)).toBe("1")
+      expect(localStorage.values.get(target.remoteIdKey)).toBe("remote-id")
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it("the read-only projection journal never consumes the marker", async () => {
+    const target = resolveReplicaAddress("character-journal:fox", {
+      serverUrl: "https://primary.test",
+      userId: "alice",
+    })
+    const localStorage = storage()
+    localStorage.values.set(target.discardKey, "1")
+    localStorage.values.set(target.remoteIdKey, "keep")
+    vi.stubGlobal("localStorage", browserStorage(localStorage))
+    const deleted: Array<string> = []
+    vi.stubGlobal(
+      "indexedDB",
+      new Proxy(fakeIndexedDb, {
+        get: (value, property, receiver) => {
+          if (property === "deleteDatabase") {
+            return (database: string) => {
+              deleted.push(database)
+              throw new Error("read-only projection journal deleted a database")
+            }
+          }
+          return Reflect.get(value, property, receiver)
+        },
+      }),
+    )
+    vi.stubGlobal("IDBKeyRange", IDBKeyRange)
+
+    try {
+      await Effect.runPromise(
+        Effect.scoped(
+          Layer.build(BrowserPlatform.localProjection.journal(target.database)),
+        ),
+      )
+      expect(deleted).toEqual([])
+      expect(localStorage.values.get(target.discardKey)).toBe("1")
+      expect(localStorage.values.get(target.remoteIdKey)).toBe("keep")
     } finally {
       vi.unstubAllGlobals()
     }
