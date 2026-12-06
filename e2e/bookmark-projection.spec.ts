@@ -614,7 +614,7 @@ test("resource-scoped journal locks do not disrupt an independent resource", asy
   await context.close()
 })
 
-test("a P03a v2 database upgrades to the additive v3 reset store without rebuilding", async ({
+test("a P03a v2 database upgrades to the namespaced account schema and rebuilds derived rows", async ({
   browser,
 }) => {
   const context = await browser.newContext()
@@ -627,7 +627,7 @@ test("a P03a v2 database upgrades to the additive v3 reset store without rebuild
   }
   expect(staged.journalEntries).toBe(1)
 
-  // Reload so the v2 connection is gone before the v3 upgrade.
+  // Reload so the v2 connection is gone before the v4 upgrade.
   await page.reload()
   const upgraded = (await runProbe(page, "runV2UpgradeProbe", label)) as {
     rows: Array<{ id: string; createdAt: number }>
@@ -639,11 +639,242 @@ test("a P03a v2 database upgrades to the additive v3 reset store without rebuild
   }
   expect(upgraded.status).toBe("ready")
   expect(upgraded.rows).toEqual([{ id: "fox", createdAt: 1 }])
-  // Derived content version stays 2: no rebuild, no handler replay.
-  expect(upgraded.appliedEntries).toBe(0)
-  expect(upgraded.generation).toBe("v2-generation")
+  // The namespaced key requires a new store, so derived rows rebuild from the
+  // readable durable journal with a fresh generation. Content version stays 2.
+  expect(upgraded.appliedEntries).toBe(1)
+  expect(upgraded.generation).not.toBe("v2-generation")
   expect(upgraded.ledger).toBe(1)
   expect(upgraded.reset).toBe(0)
 
+  await context.close()
+})
+
+// ---------------------------------------------------------------------------
+// P03c: account owner lifecycle and same-table per-resource isolation.
+// ---------------------------------------------------------------------------
+
+test("two independent resources sharing one physical row table stay isolated", async ({
+  browser,
+}) => {
+  const context = await browser.newContext()
+  const page = await context.newPage()
+  await page.goto("/")
+  const result = (await runProbe(
+    page,
+    "runIsolationProbe",
+    crypto.randomUUID(),
+  )) as {
+    afterRebuild: { a: Array<string>; b: Array<string> }
+    resetOutcome: { _tag: string; phase: string } | null
+    fencedA: string
+    resetRowsA: Array<string>
+    resetRowsB: Array<string>
+    bAfter: Array<string>
+    bStatus: string
+    databasePresent: boolean
+  }
+  expect(result.afterRebuild.a).toEqual(["fox"])
+  expect(result.afterRebuild.b).toEqual(["bear"])
+  expect(result.resetOutcome).toEqual({ _tag: "pending", phase: "requested" })
+  expect(result.fencedA).toBe("ProjectionBlocked")
+  expect(result.resetRowsA).toEqual([])
+  expect(result.resetRowsB).toEqual(["bear"])
+  expect(result.bAfter).toEqual(["bear", "wolf"])
+  expect(result.bStatus).toBe("ready")
+  // Data-level rebuild/reset does not delete the native database.
+  expect(result.databasePresent).toBe(true)
+  await context.close()
+})
+
+test("a live version change fences reads and stale code reports reload required", async ({
+  browser,
+}) => {
+  const context = await browser.newContext()
+  const page = await context.newPage()
+  await page.goto("/")
+  const label = crypto.randomUUID()
+  const opened = (await runProbe(page, "openLifecycleProbe", label)) as {
+    status: string
+    session: string
+    rows: Array<string>
+  }
+  expect(opened).toEqual({ status: "ready", session: "Open", rows: ["fox"] })
+
+  // A newer deployed version upgrades the same physical database.
+  const upgraded = (await runProbe(
+    page,
+    "openHigherLifecycleProbe",
+    label,
+    5,
+  )) as {
+    ok: boolean
+    session: string
+  }
+  expect(upgraded.ok).toBe(true)
+
+  const fenced = (await runProbe(page, "lifecycleStateProbe", label)) as {
+    status: string
+    reason?: string
+    newVersion?: number | null
+    session: string
+    readTag: string
+    rows: Array<{ id: string }>
+  }
+  expect(fenced.status).toBe("reloadRequired")
+  expect(fenced.reason).toBe("VersionChange")
+  expect(fenced.newVersion).toBe(5)
+  expect(fenced.session).toBe("ReloadRequired")
+  expect(fenced.readTag).toBe("ProjectionSessionError")
+  expect(fenced.rows).toEqual([])
+
+  // This tab still has the old code after reload: no silent fallback.
+  await page.reload()
+  const stale = (await runProbe(page, "openLifecycleProbe", label)) as {
+    status: string
+    session: string
+  }
+  expect(stale.status).toBe("reloadRequired")
+  expect(stale.session).toBe("ReloadRequired")
+  const staleState = (await runProbe(page, "lifecycleStateProbe", label)) as {
+    reason?: string
+    readTag: string
+  }
+  expect(staleState.reason).toBe("VersionTooNew")
+  expect(staleState.readTag).toBe("ProjectionSessionError")
+
+  await runProbe(page, "closeLifecycleProbe", label)
+  await context.close()
+})
+
+test("a blocked upgrade fails visibly and its late connection does not block cleanup", async ({
+  browser,
+}) => {
+  const context = await browser.newContext()
+  const pageA = await context.newPage()
+  const pageB = await context.newPage()
+  await pageA.goto("/")
+  await pageB.goto("/")
+  const label = crypto.randomUUID()
+  // Older deployed code holds a v4 connection with no versionchange handler.
+  expect(await runProbe(pageA, "openLegacyConnectionProbe", label)).toBe(true)
+
+  const blocked = (await runProbe(
+    pageB,
+    "openHigherLifecycleProbe",
+    label,
+    5,
+  )) as {
+    ok: boolean
+    session: string
+    reason?: string
+  }
+  expect(blocked.ok).toBe(false)
+  expect(blocked.session).toBe("ReloadRequired")
+  expect(blocked.reason).toBe("Blocked")
+
+  // Closing the old owner lets the abandoned request complete. The public
+  // factory guard must close that late connection; otherwise the next upgrade
+  // stays blocked forever.
+  expect(await runProbe(pageA, "closeLegacyConnectionProbe", label)).toBe(true)
+  let next: { ok: boolean; session: string; reason?: string } = {
+    ok: false,
+    session: "Uninitialized",
+  }
+  for (let attempt = 0; attempt < 5 && !next.ok; attempt++) {
+    next = (await runProbe(pageB, "openHigherLifecycleProbe", label, 6)) as {
+      ok: boolean
+      session: string
+      reason?: string
+    }
+    if (!next.ok) {
+      await runProbe(pageB, "closeHigherLifecycleProbe", label, 6)
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+  }
+  expect(next.ok).toBe(true)
+
+  await runProbe(pageB, "closeHigherLifecycleProbe", label, 6)
+  await runProbe(pageB, "closeHigherLifecycleProbe", label, 5)
+  await context.close()
+})
+
+test("account A disposal closes its owner while B works and A journal keys survive", async ({
+  browser,
+}) => {
+  const context = await browser.newContext()
+  const page = await context.newPage()
+  await page.goto("/")
+  const result = (await runProbe(
+    page,
+    "runAccountSwitchProbe",
+    crypto.randomUUID(),
+  )) as {
+    aRows: Array<string>
+    bRows: Array<string>
+    sessionAfterDispose: string
+    deleteResult: string
+    checkpointKept: boolean
+    pendingKept: boolean
+    databasesDiffer: boolean
+  }
+  expect(result.aRows).toEqual(["fox"])
+  expect(result.bRows).toEqual(["bear"])
+  expect(result.sessionAfterDispose).toBe("Released")
+  // The disposed connection must not block deleting its own database.
+  expect(result.deleteResult).toBe("deleted")
+  expect(result.checkpointKept).toBe(true)
+  expect(result.pendingKept).toBe(true)
+  expect(result.databasesDiffer).toBe(true)
+  await context.close()
+})
+
+test("an explicit data repair keeps the database and authoritative journal", async ({
+  browser,
+}) => {
+  const context = await browser.newContext()
+  const page = await context.newPage()
+  await page.goto("/")
+  const result = (await runProbe(
+    page,
+    "runDataRepairProbe",
+    crypto.randomUUID(),
+  )) as {
+    repaired: string
+    rows: Array<string>
+    journalEntries: number
+    databasePresent: boolean
+  }
+  expect(result.repaired).toBe("repaired")
+  expect(result.rows).toEqual(["fox"])
+  expect(result.journalEntries).toBe(1)
+  expect(result.databasePresent).toBe(true)
+  await context.close()
+})
+
+test("owner disposal while the first open is pending releases waiters and closes a late connection", async ({
+  browser,
+}) => {
+  const context = await browser.newContext()
+  const page = await context.newPage()
+  await page.goto("/")
+  const result = (await runProbe(
+    page,
+    "runPendingReleaseProbe",
+    crypto.randomUUID(),
+  )) as {
+    sessionAfterDispose: string
+    acquire: string
+    waiter: string
+    lateConnectionClosed: boolean
+    deleteResult: string
+    sessionAfterLate: string
+  }
+  // Scheduling is injected through a public factory facade, not an OS crash.
+  expect(result.sessionAfterDispose).toBe("Released")
+  expect(result.acquire).toBe("ProjectionSessionError")
+  expect(result.waiter).toBe("ProjectionSessionError")
+  expect(result.lateConnectionClosed).toBe(true)
+  expect(result.deleteResult).toBe("deleted")
+  expect(result.sessionAfterLate).toBe("Released")
   await context.close()
 })

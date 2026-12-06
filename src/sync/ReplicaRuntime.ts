@@ -20,6 +20,10 @@ import {
   resolveReplicaAddress,
   type AccountReplicaPlatform,
 } from "../replication/ReplicaPlatform.ts"
+import {
+  AccountProjection,
+  makeAccountProjection,
+} from "./AccountProjection.ts"
 import * as BrowserPlatform from "./BrowserPlatform.ts"
 import * as CharacterRuntime from "./CharacterRuntime.ts"
 import * as PreferencesReplica from "./PreferencesReplica.ts"
@@ -77,6 +81,12 @@ const makeAccountRuntime = (
       scope,
     ).pipe(Effect.map((context) => Context.get(context, RpcClient.Protocol)))
     const { protocol: _makeProtocol, remote, ...platform } = accountPlatform
+    // Pure refs; the native database opens only when a persistent projection
+    // first acquires it. Every resource and its pre-commit gate share this one
+    // owner, and the memory UI never opens it.
+    const accountProjection = yield* makeAccountProjection({
+      database: resolveAddress("projection").database,
+    })
     return {
       account,
       transport,
@@ -91,6 +101,7 @@ const makeAccountRuntime = (
             ),
           ),
       },
+      accountProjection,
     }
   })
 
@@ -125,8 +136,17 @@ const accountGraphs = <Graph extends { readonly runtime: Atom.Atom<unknown> }>(
 export const makeReplicaAtoms = (
   platformFor: (account: AccountKey) => AccountReplicaPlatform,
 ) => {
+  // One account runtime owns the lazy projection database. The layer exposes
+  // both services from the same instance so any layer composed on this memoized
+  // layer reuses the owner rather than opening a per-resource database.
   const accountLayer = Atom.family((rawKey: string) =>
-    Layer.effect(AccountRuntime, makeAccountRuntime(rawKey, platformFor)),
+    Layer.effectContext(
+      Effect.map(makeAccountRuntime(rawKey, platformFor), (runtime) =>
+        Context.make(AccountRuntime, runtime).pipe(
+          Context.add(AccountProjection, runtime.accountProjection),
+        ),
+      ),
+    ),
   )
   const accountRuntime = Atom.family((rawKey: string) =>
     Atom.runtime(accountLayer(rawKey)),
@@ -140,6 +160,16 @@ export const makeReplicaAtoms = (
           platform: runtime.platform,
           options: { _tag: "AccountTransport", transport: runtime.transport },
         }),
+      ),
+    ).pipe(Layer.provide(accountLayer(rawKey))),
+  )
+  // Same account runtime (and therefore the same lazy connection owner) as
+  // `browserOwner`; provided explicitly to the experimental persistent replica
+  // so the public memory layer contracts stay Owner-only.
+  const accountProjection = Atom.family((rawKey: string) =>
+    Layer.effectContext(
+      Effect.map(AccountProjection, (projection) =>
+        Context.make(AccountProjection, projection),
       ),
     ).pipe(Layer.provide(accountLayer(rawKey))),
   )
@@ -195,6 +225,8 @@ export const makeReplicaAtoms = (
 
   return {
     accountRuntime,
+    accountProjection: (account: AccountKey) =>
+      accountProjection(accountKey(account)),
     characterReplica,
     preferences: (account: AccountKey) => preferenceGraph(accountKey(account)),
     bookmarks: (account: AccountKey) => bookmarkGraph(accountKey(account)),

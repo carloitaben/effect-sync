@@ -22,7 +22,7 @@ import * as SessionRpc from "../auth/SessionRpc.ts"
 import {
   ProjectionError,
   type ProjectionResetGate,
-} from "../replication/Projection.ts"
+} from "../replication/ProjectionGate.ts"
 import {
   IdentityLockUnavailable,
   replicaAddressForDatabase,

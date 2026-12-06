@@ -26,10 +26,7 @@ import * as Stream from "effect/Stream"
 import { IDBKeyRange, indexedDB } from "fake-indexeddb"
 import {
   BookmarkProjectionDomain,
-  BookmarkProjectionSchema,
   BookmarkProjectionTable,
-  BookmarkProjectionVersion,
-  LegacyProgressTable,
 } from "../src/bookmarks/BookmarkProjection.ts"
 import {
   BookmarkCompaction,
@@ -51,10 +48,17 @@ import {
   makeProjection,
   type ProjectionResetGate,
 } from "../src/replication/Projection.ts"
+import { makeProjectionDatabase } from "../src/replication/ProjectionDatabase.ts"
 import {
   resolveReplicaAddress,
   type ReplicaPlatform,
 } from "../src/replication/ReplicaPlatform.ts"
+import {
+  AccountProjectionSchema,
+  AccountProjectionVersion,
+  LegacyBookmarkTable,
+  LegacyProgressTable,
+} from "../src/sync/AccountProjection.ts"
 
 const fakeIndexedDb = Layer.succeed(
   IndexedDb.IndexedDb,
@@ -111,29 +115,34 @@ const projection = (
   domain: typeof BookmarkProjectionDomain = BookmarkProjectionDomain,
   resetGate?: ProjectionResetGate,
 ) =>
-  makeProjection(domain, {
-    database,
-    journalDatabase,
-    storeId,
-    indexedDb: fakeIndexedDb,
-    journal: () => Layer.succeed(EventJournal.EventJournal, journal),
-    ...(resetGate === undefined ? {} : { resetGate }),
+  Effect.gen(function* () {
+    return yield* makeProjection(domain, {
+      database: yield* makeProjectionDatabase({
+        database,
+        schema: AccountProjectionSchema,
+        indexedDb: fakeIndexedDb,
+      }),
+      journalDatabase,
+      storeId,
+      journal: () => Layer.succeed(EventJournal.EventJournal, journal),
+      ...(resetGate === undefined ? {} : { resetGate }),
+    })
   })
 
 const withSchema = <A, E>(
   database: string,
   f: (
     qb: IndexedDbQueryBuilder.IndexedDbQueryBuilder<
-      typeof BookmarkProjectionVersion
+      typeof AccountProjectionVersion
     >,
   ) => Effect.Effect<A, E>,
 ) =>
   Effect.gen(function* () {
-    const qb = yield* BookmarkProjectionSchema.getQueryBuilder
+    const qb = yield* AccountProjectionSchema.getQueryBuilder
     return yield* f(qb)
   }).pipe(
     Effect.provide(
-      BookmarkProjectionSchema.layer(database).pipe(
+      AccountProjectionSchema.layer(database).pipe(
         Layer.provide(fakeIndexedDb),
       ),
     ),
@@ -144,7 +153,7 @@ const inspect = (database: string) =>
   withSchema(database, (qb) =>
     Effect.gen(function* () {
       return {
-        rows: yield* qb.from(BookmarkProjectionTable.tableName).select(),
+        rows: yield* BookmarkProjectionTable.read(qb, storeId),
         ledger: yield* qb
           .from(ProgressTable.tableName)
           .select("byNamespace")
@@ -165,7 +174,7 @@ const inspectRowsMeta = (database: string) =>
   withSchema(database, (qb) =>
     Effect.gen(function* () {
       return {
-        rows: yield* qb.from(BookmarkProjectionTable.tableName).select(),
+        rows: yield* BookmarkProjectionTable.read(qb, storeId),
         meta: yield* qb
           .from(ProjectionMetaTable.tableName)
           .select()
@@ -182,7 +191,7 @@ const inspectRowsLedger = (database: string) =>
   withSchema(database, (qb) =>
     Effect.gen(function* () {
       return {
-        rows: yield* qb.from(BookmarkProjectionTable.tableName).select(),
+        rows: yield* BookmarkProjectionTable.read(qb, storeId),
         ledger: yield* qb
           .from(ProgressTable.tableName)
           .select("byNamespace")
@@ -226,7 +235,7 @@ const rawCount = (database: string, table: string) =>
 
 const deleteRow = (database: string, characterId: string) =>
   withSchema(database, (qb) =>
-    qb.from(BookmarkProjectionTable.tableName).delete().equals(characterId),
+    BookmarkProjectionTable.remove(qb, storeId, characterId),
   )
 
 const deleteLedger = (database: string) =>
@@ -426,8 +435,8 @@ const draftDomain = (
           }),
         ),
       ),
-    integrity: (qb) =>
-      BookmarkProjectionDomain.integrity(qb).pipe(
+    integrity: (qb, storeId) =>
+      BookmarkProjectionDomain.integrity(qb, storeId).pipe(
         Effect.flatMap((value) =>
           Effect.suspend(() => {
             integrityCalls += 1
@@ -1015,6 +1024,7 @@ describe("durable projection protocol (fake IndexedDB)", () => {
           yield* service.reconcile
           const before = yield* inspectLedgerMeta(database)
           yield* rawPut(database, BookmarkProjectionTable.tableName, {
+            namespace: String(storeId),
             characterId: "broken",
           })
           view.set([])
@@ -1088,6 +1098,7 @@ describe("durable projection protocol (fake IndexedDB)", () => {
             const before = yield* inspectLedgerMeta(database)
             const generation = before.meta[0]?.generation
             yield* rawPut(database, BookmarkProjectionTable.tableName, {
+              namespace: String(storeId),
               characterId: "broken",
             })
             yield* service.reconcile
@@ -2212,7 +2223,7 @@ describe("durable projection protocol (fake IndexedDB)", () => {
   )
 
   it.live(
-    "a reset clears the configured row table while only ledger/phase are namespaced (P03c)",
+    "a reset clears only the bound resource namespace, never a sibling resource",
     () =>
       Effect.gen(function* () {
         const journal = yield* EventJournal.makeMemory
@@ -2232,13 +2243,15 @@ describe("durable projection protocol (fake IndexedDB)", () => {
           remoteEntry(1_000, 1, BookmarkRow.set(bookmark("fox", 1))),
         ])
         yield* readSorted(service)
-        // A second namespace in the same row table (P03c will make this
-        // per-resource; P03b only namespaces ledger and phase).
+        // A second independently synchronized resource sharing the same
+        // physical bookmark row table.
         yield* withSchema(database, (qb) =>
           Effect.gen(function* () {
-            yield* qb
-              .from(BookmarkProjectionTable.tableName)
-              .upsert(bookmark("bob", 9))
+            yield* BookmarkProjectionTable.write(
+              qb,
+              bobStore,
+              bookmark("bob", 9),
+            )
             yield* qb.from(ProgressTable.tableName).upsert({
               namespace: bobStore,
               entryId: "bob-entry",
@@ -2263,10 +2276,13 @@ describe("durable projection protocol (fake IndexedDB)", () => {
         )
         yield* service.reset
         const fenced = yield* inspect(database)
-        // Current limitation: the row clear is table-wide, not per namespace.
         expect(fenced.rows).toEqual([])
         expect(fenced.reset[0]?.phase).toBe("requested")
         expect(fenced.ledger).toEqual([])
+        const bobRows = yield* withSchema(database, (qb) =>
+          BookmarkProjectionTable.read(qb, bobStore),
+        )
+        expect(bobRows).toEqual([bookmark("bob", 9)])
         const bobLedger = yield* withSchema(database, (qb) =>
           qb
             .from(ProgressTable.tableName)
@@ -2436,7 +2452,7 @@ const externalApply = (database: string, row: Bookmark, entryId: string) =>
           .equals(storeId)
         const meta = current[0]
         if (meta === undefined) return yield* Effect.die("no meta")
-        yield* qb.from(BookmarkProjectionTable.tableName).upsert(row)
+        yield* BookmarkProjectionTable.write(qb, storeId, row)
         yield* qb.from(ProgressTable.tableName).upsert({
           namespace: storeId,
           entryId,
@@ -2444,7 +2460,7 @@ const externalApply = (database: string, row: Bookmark, entryId: string) =>
           primaryKey: row.characterId,
           appliedAt: Date.now(),
         })
-        const rows = yield* qb.from(BookmarkProjectionTable.tableName).select()
+        const rows = yield* BookmarkProjectionTable.read(qb, storeId)
         yield* qb.from(ProjectionMetaTable.tableName).upsert({
           ...meta,
           rowCount: rows.length,
@@ -2475,10 +2491,10 @@ describe("projection version migration", () => {
 
         // Create the version-1 (P02) database with its legacy ledger shape.
         const legacySchema = IndexedDbDatabase.make(
-          IndexedDbVersion.make(BookmarkProjectionTable, LegacyProgressTable),
+          IndexedDbVersion.make(LegacyBookmarkTable, LegacyProgressTable),
           (api) =>
             Effect.gen(function* () {
-              yield* api.createObjectStore(BookmarkProjectionTable.tableName)
+              yield* api.createObjectStore(LegacyBookmarkTable.tableName)
               yield* api.createObjectStore(LegacyProgressTable.tableName)
               yield* api.createIndex(
                 LegacyProgressTable.tableName,
@@ -2489,7 +2505,7 @@ describe("projection version migration", () => {
         yield* Effect.gen(function* () {
           const qb = yield* legacySchema.getQueryBuilder
           yield* qb
-            .from(BookmarkProjectionTable.tableName)
+            .from(LegacyBookmarkTable.tableName)
             .upsert(bookmark("fox", 1))
           yield* qb.from(LegacyProgressTable.tableName).upsert({
             namespace: storeId,

@@ -26,7 +26,6 @@ import { IDBKeyRange, indexedDB } from "fake-indexeddb"
 import { expectTypeOf } from "vitest"
 import {
   BookmarkProjectionDomain,
-  BookmarkProjectionSchema,
   BookmarkProjectionTable,
   MaterializedBookmarks,
 } from "../src/bookmarks/BookmarkProjection.ts"
@@ -50,11 +49,17 @@ import {
   type ProjectionDomain,
   type ProjectionResetGate,
 } from "../src/replication/Projection.ts"
+import { makeProjectionDatabase } from "../src/replication/ProjectionDatabase.ts"
 import * as ReplicaAtom from "../src/replication/ReplicaAtom.ts"
 import {
   resolveReplicaAddress,
   type ReplicaPlatform,
 } from "../src/replication/ReplicaPlatform.ts"
+import {
+  AccountProjection,
+  AccountProjectionSchema,
+  makeAccountProjection,
+} from "../src/sync/AccountProjection.ts"
 import { makeJournalHintPoster } from "../src/sync/JournalHints.ts"
 
 const fakeIndexedDb = Layer.succeed(
@@ -113,18 +118,26 @@ const bookmark = (characterId: string, msecs = 0): Bookmark => ({
   createdAt: new Date(msecs),
 })
 
+const bookmarkOwner = (database: string) =>
+  makeProjectionDatabase({
+    database,
+    schema: AccountProjectionSchema,
+    indexedDb: fakeIndexedDb,
+  })
+
 const bookmarkProjection = (
   journal: EventJournal.EventJournal["Service"],
   database: string,
   journalDatabase: string,
   domain: typeof BookmarkProjectionDomain = BookmarkProjectionDomain,
 ) =>
-  makeProjection(domain, {
-    database,
-    journalDatabase,
-    storeId,
-    indexedDb: fakeIndexedDb,
-    journal: () => Layer.succeed(EventJournal.EventJournal, journal),
+  Effect.gen(function* () {
+    return yield* makeProjection(domain, {
+      database: yield* bookmarkOwner(database),
+      journalDatabase,
+      storeId,
+      journal: () => Layer.succeed(EventJournal.EventJournal, journal),
+    })
   })
 
 const writeBookmark = (
@@ -150,9 +163,9 @@ const writeBookmark = (
 /** Inspect the projection database directly, outside the service's health gate. */
 const inspectBookmarks = (database: string) =>
   Effect.gen(function* () {
-    const qb = yield* BookmarkProjectionSchema.getQueryBuilder
+    const qb = yield* AccountProjectionSchema.getQueryBuilder
     return {
-      rows: yield* qb.from(BookmarkProjectionTable.tableName).select(),
+      rows: yield* BookmarkProjectionTable.read(qb, storeId),
       progress: yield* qb
         .from(ProgressTable.tableName)
         .select("byNamespace")
@@ -160,7 +173,7 @@ const inspectBookmarks = (database: string) =>
     }
   }).pipe(
     Effect.provide(
-      BookmarkProjectionSchema.layer(database).pipe(
+      AccountProjectionSchema.layer(database).pipe(
         Layer.provide(fakeIndexedDb),
       ),
     ),
@@ -203,9 +216,18 @@ const makeTestDomain = (options: TestDomainOptions = {}) => {
     { id: string; value: string },
     { readonly key: string }
   > = {
-    schema,
     schemaVersion: 1,
-    tables: [table.tableName],
+    stores: [
+      {
+        table: table.tableName,
+        clear: (qb, namespace) =>
+          qb
+            .from(table.tableName)
+            .delete()
+            .equals(namespace)
+            .pipe(Effect.orDie),
+      },
+    ],
     isRelevant: (entry) => entry.event === "TestRow.v1",
     prepare: ({ entry }) =>
       Effect.suspend(() => {
@@ -235,7 +257,7 @@ const makeTestDomain = (options: TestDomainOptions = {}) => {
             }),
           )
       }),
-    read: (qb) =>
+    read: (qb, _storeId) =>
       qb
         .from(table.tableName)
         .select()
@@ -244,7 +266,7 @@ const makeTestDomain = (options: TestDomainOptions = {}) => {
             (cause) => new ProjectionError({ operation: "read", cause }),
           ),
         ),
-    integrity: (qb) =>
+    integrity: (qb, _storeId) =>
       qb
         .from(table.tableName)
         .select()
@@ -278,6 +300,7 @@ const makeTestDomain = (options: TestDomainOptions = {}) => {
     )
   return {
     domain,
+    schema,
     write: (
       journal: EventJournal.EventJournal["Service"],
       [first, ...rest]: [string, ...Array<string>],
@@ -304,16 +327,22 @@ const makeTestDomain = (options: TestDomainOptions = {}) => {
 
 const testProjection = (
   domain: ProjectionDomain<any, { id: string; value: string }, any>,
+  schema: Parameters<typeof makeProjectionDatabase>[0]["schema"],
   journal: EventJournal.EventJournal["Service"],
   database: string,
   journalDatabase: string = uniqueDatabase("journal"),
 ) =>
-  makeProjection(domain, {
-    database,
-    journalDatabase,
-    storeId,
-    indexedDb: fakeIndexedDb,
-    journal: () => Layer.succeed(EventJournal.EventJournal, journal),
+  Effect.gen(function* () {
+    return yield* makeProjection(domain, {
+      database: yield* makeProjectionDatabase({
+        database,
+        schema,
+        indexedDb: fakeIndexedDb,
+      }),
+      journalDatabase,
+      storeId,
+      journal: () => Layer.succeed(EventJournal.EventJournal, journal),
+    })
   })
 
 describe("durable projection seam (fake IndexedDB)", () => {
@@ -409,6 +438,7 @@ describe("durable projection seam (fake IndexedDB)", () => {
         Effect.gen(function* () {
           const projection = yield* testProjection(
             test.domain,
+            test.schema,
             journal,
             database,
           )
@@ -441,6 +471,7 @@ describe("durable projection seam (fake IndexedDB)", () => {
         Effect.gen(function* () {
           const projection = yield* testProjection(
             test.domain,
+            test.schema,
             journal,
             database,
             journalDatabase,
@@ -455,6 +486,7 @@ describe("durable projection seam (fake IndexedDB)", () => {
         Effect.gen(function* () {
           const projection = yield* testProjection(
             test.domain,
+            test.schema,
             journal,
             database,
             journalDatabase,
@@ -653,20 +685,18 @@ describe("durable projection seam (fake IndexedDB)", () => {
           const aliceProjection = yield* makeProjection(
             BookmarkProjectionDomain,
             {
-              database: aliceDb,
+              database: yield* bookmarkOwner(aliceDb),
               journalDatabase: uniqueDatabase("alice-journal"),
               storeId: EventLogMessage.StoreId.make("bookmarks:alice"),
-              indexedDb: fakeIndexedDb,
               journal: () => Layer.succeed(EventJournal.EventJournal, alice),
             },
           )
           const bobProjection = yield* makeProjection(
             BookmarkProjectionDomain,
             {
-              database: bobDb,
+              database: yield* bookmarkOwner(bobDb),
               journalDatabase: uniqueDatabase("bob-journal"),
               storeId: EventLogMessage.StoreId.make("bookmarks:bob"),
-              indexedDb: fakeIndexedDb,
               journal: () => Layer.succeed(EventJournal.EventJournal, bob),
             },
           )
@@ -718,10 +748,9 @@ describe("durable projection seam (fake IndexedDB)", () => {
       yield* Effect.scoped(
         Effect.gen(function* () {
           const projection = yield* makeProjection(BookmarkProjectionDomain, {
-            database,
+            database: yield* bookmarkOwner(database),
             journalDatabase: uniqueDatabase("read-failure-journal"),
             storeId,
-            indexedDb: fakeIndexedDb,
             journal: () => Layer.succeed(EventJournal.EventJournal, failing),
           })
           yield* projection.reconcile
@@ -783,10 +812,13 @@ describe("durable projection seam (fake IndexedDB)", () => {
       yield* Effect.scoped(
         Effect.gen(function* () {
           const projection = yield* makeProjection(test.domain, {
-            database,
+            database: yield* makeProjectionDatabase({
+              database,
+              schema: test.schema,
+              indexedDb: fakeIndexedDb,
+            }),
             journalDatabase,
             storeId,
-            indexedDb: fakeIndexedDb,
             journal: () => Layer.succeed(EventJournal.EventJournal, journal),
           })
           yield* projection.started
@@ -820,7 +852,7 @@ describe("durable projection seam (fake IndexedDB)", () => {
   )
 
   it.live(
-    "a partial open closes its connections and disposal stops the loop",
+    "one lazy connection survives journal failures and closes with the scope",
     () =>
       Effect.gen(function* () {
         const base = yield* EventJournal.makeMemory
@@ -839,10 +871,13 @@ describe("durable projection seam (fake IndexedDB)", () => {
         const scope = yield* Scope.make()
         yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
         const projection = yield* makeProjection(BookmarkProjectionDomain, {
-          database,
+          database: yield* makeProjectionDatabase({
+            database,
+            schema: AccountProjectionSchema,
+            indexedDb: tracking.layer,
+          }).pipe(Effect.provideService(Scope.Scope, scope)),
           journalDatabase,
           storeId,
-          indexedDb: tracking.layer,
           journal: () =>
             journalOpen
               ? Layer.succeed(EventJournal.EventJournal, journal)
@@ -859,23 +894,23 @@ describe("durable projection seam (fake IndexedDB)", () => {
 
         yield* projection.reconcile
         expect((yield* projection.status)._tag).toBe("failed")
+        // The shared owner opened once and is retained across journal failures.
         expect(tracking.opens).toHaveLength(1)
-        expect(tracking.closes).toHaveLength(1)
+        expect(tracking.closes).toHaveLength(0)
 
         yield* projection.reconcile
-        expect(tracking.opens).toHaveLength(2)
-        expect(tracking.closes).toHaveLength(2)
+        expect(tracking.opens).toHaveLength(1)
+        expect(tracking.closes).toHaveLength(0)
 
         journalOpen = true
         yield* projection.reconcile
         expect((yield* projection.status)._tag).toBe("ready")
-        // The successful attempt is retained; its DB is not closed early.
-        expect(tracking.closes).toHaveLength(2)
+        expect(tracking.closes).toHaveLength(0)
         expect(yield* projection.read).toEqual([])
 
         const readsBefore = reads
         yield* Scope.close(scope, Exit.void)
-        expect(tracking.closes).toHaveLength(3)
+        expect(tracking.closes).toHaveLength(1)
         const post = yield* makeJournalHintPoster(journalDatabase)
         yield* post
         yield* Effect.sleep("50 millis")
@@ -908,6 +943,20 @@ const memoryPlatform = (
   recoveryHints: Stream.empty,
 })
 
+const accountProjectionLayer = (
+  serverUrl: string,
+  userId: string,
+  indexedDb: Layer.Layer<IndexedDb.IndexedDb> = fakeIndexedDb,
+) =>
+  Layer.effect(
+    AccountProjection,
+    makeAccountProjection({
+      database: resolveReplicaAddress("projection", { serverUrl, userId })
+        .database,
+      indexedDb,
+    }),
+  )
+
 const openExperimental = (
   userId: string,
   journal: EventJournal.EventJournal["Service"],
@@ -924,10 +973,9 @@ const openExperimental = (
         }),
         {
           journal: () => Layer.succeed(EventJournal.EventJournal, journal),
-          indexedDb: fakeIndexedDb,
           ...options,
         },
-      ),
+      ).pipe(Layer.provide(accountProjectionLayer(serverUrl, userId))),
       scope,
     )
     const service = Context.get(context, BrowserReplica.Service)
@@ -973,7 +1021,7 @@ describe("experimental bookmark replica", () => {
     const graph = ReplicaAtom.make(
       BookmarkProjectionReplica.layer(
         Layer.succeed(BrowserReplica.Owner, { userId: "alice", platform }),
-      ),
+      ).pipe(Layer.provide(accountProjectionLayer("http://type", "alice"))),
     )
     const rows = graph.query(
       BookmarksDescriptor.resource.make("alice"),
@@ -997,24 +1045,20 @@ describe("experimental bookmark replica", () => {
       let opened = 0
       const scope = yield* Scope.make()
       yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const serverUrl = uniqueDatabase("server")
       const context = yield* Layer.buildWithScope(
         BookmarkProjectionReplica.layer(
           Layer.succeed(BrowserReplica.Owner, {
             userId: "alice",
-            platform: memoryPlatform(
-              "alice",
-              journal,
-              uniqueDatabase("server"),
-            ),
+            platform: memoryPlatform("alice", journal, serverUrl),
           }),
           {
-            indexedDb: fakeIndexedDb,
             journal: () => {
               opened += 1
               return Layer.succeed(EventJournal.EventJournal, journal)
             },
           },
-        ),
+        ).pipe(Layer.provide(accountProjectionLayer(serverUrl, "alice"))),
         scope,
       )
       // Building the replica must not start the projection or touch the
@@ -1033,26 +1077,23 @@ describe("experimental bookmark replica", () => {
       const journal = yield* EventJournal.makeMemory
       const scope = yield* Scope.make()
       yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const serverUrl = uniqueDatabase("server")
       const context = yield* Layer.buildWithScope(
         BookmarkProjectionReplica.layer(
           Layer.succeed(BrowserReplica.Owner, {
             userId: "alice",
-            platform: memoryPlatform(
-              "alice",
-              journal,
-              uniqueDatabase("server"),
-            ),
+            platform: memoryPlatform("alice", journal, serverUrl),
           }),
           {
-            indexedDb: fakeIndexedDb,
             journal: () => Layer.succeed(EventJournal.EventJournal, journal),
           },
-        ),
+        ).pipe(Layer.provide(accountProjectionLayer(serverUrl, "alice"))),
         scope,
       )
       expect(
         Context.getOrUndefined(context, BrowserReplica.BoundOwner),
       ).toBeUndefined()
+      expect(Context.getOrUndefined(context, AccountProjection)).toBeUndefined()
       // The implementation service is reachable by convention; a formal
       // query-only encapsulation is P04.
       expect(
@@ -1109,8 +1150,8 @@ describe("experimental bookmark replica", () => {
             userId: "alice",
             platform: memoryPlatform("alice", journal),
           }),
-          { journal: failingJournal, indexedDb: fakeIndexedDb },
-        ),
+          { journal: failingJournal },
+        ).pipe(Layer.provide(accountProjectionLayer("http://test", "alice"))),
       )
       const registry = AtomRegistry.make()
       yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()))
@@ -1155,13 +1196,15 @@ describe("experimental bookmark replica", () => {
         const platform = memoryPlatform("alice", base, serverUrl)
         const graph = ReplicaAtom.make(
           BookmarkProjectionReplica.layer(
-            Layer.succeed(BrowserReplica.Owner, { userId: "alice", platform }),
+            Layer.succeed(BrowserReplica.Owner, {
+              userId: "alice",
+              platform,
+            }),
             {
               journal: () =>
                 Layer.succeed(EventJournal.EventJournal, projectionJournal),
-              indexedDb: fakeIndexedDb,
             },
-          ),
+          ).pipe(Layer.provide(accountProjectionLayer(serverUrl, "alice"))),
         )
         const registry = AtomRegistry.make()
         yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()))
@@ -1272,20 +1315,20 @@ describe("experimental bookmark replica", () => {
       const tracking = trackingIndexedDb()
       const scope = yield* Scope.make()
       yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const serverUrl = uniqueDatabase("gate-scope")
       const context = yield* Layer.buildWithScope(
         BookmarkProjectionReplica.layer(
           Layer.succeed(BrowserReplica.Owner, {
             userId: "alice",
-            platform: memoryPlatform(
-              "alice",
-              journal,
-              uniqueDatabase("gate-scope"),
-            ),
+            platform: memoryPlatform("alice", journal, serverUrl),
           }),
           {
-            indexedDb: tracking.layer,
             journal: () => Layer.succeed(EventJournal.EventJournal, journal),
           },
+        ).pipe(
+          Layer.provide(
+            accountProjectionLayer(serverUrl, "alice", tracking.layer),
+          ),
         ),
         scope,
       )
@@ -1296,11 +1339,11 @@ describe("experimental bookmark replica", () => {
         WriteBookmark,
         BookmarkRow.set(bookmark("fox", 1)).payload,
       )
-      // Projection connection plus the gate's dedicated connection.
-      expect(tracking.opens).toHaveLength(2)
+      // One owner connection shared by the projection and the write gate.
+      expect(tracking.opens).toHaveLength(1)
       expect(tracking.closes).toHaveLength(0)
       yield* Scope.close(scope, Exit.void)
-      expect(tracking.closes).toHaveLength(2)
+      expect(tracking.closes).toHaveLength(1)
     }),
   )
 

@@ -1,8 +1,3 @@
-import {
-  IndexedDbDatabase,
-  IndexedDbTable,
-  IndexedDbVersion,
-} from "@effect/platform-browser"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as SchemaBinary from "effect/encoding/SchemaBinary"
@@ -10,88 +5,27 @@ import { EventRow } from "effect/eventlog"
 import * as Schema from "effect/Schema"
 import {
   digestRows,
-  ProgressTable,
+  namespacedTable,
   ProjectionError,
-  ProjectionMetaTable,
-  ProjectionResetTable,
+  type ProjectionDomain,
+  type ProjectionService,
 } from "../replication/Projection.ts"
-import type {
-  ProjectionDomain,
-  ProjectionService,
-} from "../replication/Projection.ts"
+import type { AccountProjectionVersion } from "../sync/AccountProjection.ts"
 import { BookmarkRow, type Bookmark } from "./Bookmarks.ts"
 
-/** Materialized bookmark row store. Reuses the EventRow schema and key field. */
-export const BookmarkProjectionTable = IndexedDbTable.make({
-  name: "bookmark",
+/**
+ * Materialized bookmark rows, namespaced per bound resource. The wrapper reuses
+ * the EventRow schema and key field and adds only the resource namespace; two
+ * independently synchronized bookmark resources can share this physical table
+ * without deleting or serving each other's rows.
+ */
+export const BookmarkProjectionTable = namespacedTable({
+  name: "bookmark-resource",
   schema: BookmarkRow.schema,
-  keyPath: "characterId",
+  key: "characterId",
 })
 
-/**
- * P02's ledger shape. Kept only so the native version migration can recognize
- * the old store and clear its rows; it is never read by the P03a protocol.
- */
-export const LegacyProgressTable = IndexedDbTable.make({
-  name: "projection-progress",
-  schema: Schema.Struct({
-    namespace: Schema.String,
-    entryId: Schema.String,
-    appliedAt: Schema.Finite,
-  }),
-  keyPath: ["namespace", "entryId"],
-  indexes: {
-    byNamespace: "namespace",
-  },
-})
-
-export const BookmarkProjectionVersionV2 = IndexedDbVersion.make(
-  BookmarkProjectionTable,
-  ProgressTable,
-  ProjectionMetaTable,
-)
-
-/**
- * P03b adds only the additive reset control store. The derived-content
- * `schemaVersion` stays at 2, so v2 accounts do not rebuild on this upgrade.
- */
-export const BookmarkProjectionVersion = IndexedDbVersion.make(
-  BookmarkProjectionTable,
-  ProgressTable,
-  ProjectionMetaTable,
-  ProjectionResetTable,
-)
-
-/**
- * Explicit stores and indexes; declared tables do not create themselves.
- *
- * Version 1 is the P02 bookmark/progress schema. Version 2 adds the meta
- * identity store and the ledger's event/primaryKey columns. The upgrade clears
- * the old ledger rows (their shape cannot be classified) and leaves bookmark
- * rows in place; the runtime then treats the missing meta as derived state to
- * rebuild explicitly from a successfully read durable journal. Version 3 adds
- * the reset control store without changing derived row content.
- */
-export const BookmarkProjectionSchema = IndexedDbDatabase.make(
-  IndexedDbVersion.make(BookmarkProjectionTable, LegacyProgressTable),
-  (api) =>
-    Effect.gen(function* () {
-      yield* api.createObjectStore(BookmarkProjectionTable.tableName)
-      yield* api.createObjectStore(LegacyProgressTable.tableName)
-      yield* api.createIndex(LegacyProgressTable.tableName, "byNamespace")
-    }),
-)
-  .add(BookmarkProjectionVersionV2, (fromApi, toApi) =>
-    Effect.gen(function* () {
-      yield* fromApi.from(LegacyProgressTable.tableName).clear
-      yield* toApi.createObjectStore(ProjectionMetaTable.tableName)
-    }),
-  )
-  .add(BookmarkProjectionVersion, (_fromApi, toApi) =>
-    toApi.createObjectStore(ProjectionResetTable.tableName),
-  )
-
-/** Derived schema/rows/ledger generation described by this module. */
+/** Derived row/ledger generation described by this module. */
 const BookmarkProjectionSchemaVersion = 2
 
 /**
@@ -121,16 +55,16 @@ const withPayloadError = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
  * Bookmark half of the generic seam. `prepare` decodes and applies native
  * EventRow conflict resolution outside the transaction; `write` performs only
  * IndexedDB operations inside it. `BookmarkCompaction` is a native EventRow
- * compactor, so only drop-only retained history is supported.
+ * compactor, so only drop-only retained history is supported. Every row
+ * operation is scoped to the bound resource namespace, never the whole table.
  */
 export const BookmarkProjectionDomain: ProjectionDomain<
-  typeof BookmarkProjectionVersion,
+  typeof AccountProjectionVersion,
   Bookmark,
   ReadonlyArray<BookmarkOp>
 > = {
-  schema: BookmarkProjectionSchema,
   schemaVersion: BookmarkProjectionSchemaVersion,
-  tables: [BookmarkProjectionTable.tableName],
+  stores: [BookmarkProjectionTable],
   isRelevant: (entry) => entry.event === BookmarkRow.tag,
   prepare: ({ storeId, entry, conflicts }) =>
     Effect.gen(function* () {
@@ -159,62 +93,49 @@ export const BookmarkProjectionDomain: ProjectionDomain<
       })({ storeId, entry, payload, conflicts: decodedConflicts })
       return resolved
     }),
-  write: ({ qb, prepared }) =>
+  write: ({ qb, storeId, prepared }) =>
     Effect.gen(function* () {
       for (const op of prepared) {
         switch (op._tag) {
           case "set":
-            yield* qb.from(BookmarkProjectionTable.tableName).upsert(op.row)
+            yield* BookmarkProjectionTable.write(qb, storeId, op.row)
             break
           case "patch": {
             // Native patch semantics: update an existing row, ignore a missing one.
-            const rows = yield* qb
-              .from(BookmarkProjectionTable.tableName)
-              .select()
-              .equals(op.key)
-            const existing = rows[0]
+            const existing = yield* BookmarkProjectionTable.lookup(
+              qb,
+              storeId,
+              op.key,
+            )
             if (existing === undefined) break
-            yield* qb
-              .from(BookmarkProjectionTable.tableName)
-              .upsert({ ...existing, ...op.fields })
+            yield* BookmarkProjectionTable.write(qb, storeId, {
+              ...existing,
+              ...op.fields,
+            })
             break
           }
           case "remove":
-            yield* qb
-              .from(BookmarkProjectionTable.tableName)
-              .delete()
-              .equals(op.key)
+            yield* BookmarkProjectionTable.remove(qb, storeId, op.key)
             break
         }
       }
     }).pipe(Effect.orDie),
-  read: (qb) =>
-    qb
-      .from(BookmarkProjectionTable.tableName)
-      .select()
-      .pipe(
-        Effect.mapError(
-          (cause) => new ProjectionError({ operation: "read", cause }),
-        ),
-      ),
-  integrity: (qb) =>
-    qb
-      .from(BookmarkProjectionTable.tableName)
-      .select()
-      .pipe(
-        Effect.mapBoth({
-          onSuccess: (rows) => ({
-            rowCount: rows.length,
-            rowDigest: digestRows(
-              rows.map(
-                (row) => [row.characterId, row.createdAt.getTime()] as const,
-              ),
+  read: (qb, storeId) => BookmarkProjectionTable.read(qb, storeId),
+  integrity: (qb, storeId) =>
+    BookmarkProjectionTable.read(qb, storeId).pipe(
+      Effect.mapBoth({
+        onSuccess: (rows) => ({
+          rowCount: rows.length,
+          rowDigest: digestRows(
+            rows.map(
+              (row) => [row.characterId, row.createdAt.getTime()] as const,
             ),
-          }),
-          onFailure: (cause) =>
-            new ProjectionError({ operation: "integrity", cause }),
+          ),
         }),
-      ),
+        onFailure: (cause) =>
+          new ProjectionError({ operation: "integrity", cause }),
+      }),
+    ),
   reactivityKeys: (entries) => ({
     [BookmarkProjectionTable.tableName]: entries.map(
       (entry) => entry.primaryKey,

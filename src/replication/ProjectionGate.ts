@@ -2,6 +2,39 @@ import * as Context from "effect/Context"
 import * as Data from "effect/Data"
 import type * as Effect from "effect/Effect"
 
+export type ProjectionOperation =
+  | "open"
+  | "journal"
+  | "apply"
+  | "transaction"
+  | "read"
+  | "invalidate"
+  | "loop"
+  | "cas"
+  | "integrity"
+  | "reset"
+
+/**
+ * Opaque projection failure. It lives beside the control/gate contract so the
+ * production replica route does not need the materialization engine to type the
+ * scheduled-discard marker transport.
+ */
+export class ProjectionError extends Data.TaggedError("ProjectionError")<{
+  readonly operation: ProjectionOperation
+  readonly cause: unknown
+}> {}
+
+/**
+ * The marker half of the existing discard protocol. It is the same localStorage
+ * key `discardIfScheduled` consumes; this seam never deletes the journal.
+ */
+export interface ProjectionResetGate {
+  /** Idempotently publish the scheduled-discard marker. */
+  readonly request: Effect.Effect<void, ProjectionError>
+  /** Whether the marker is currently present. */
+  readonly scheduled: Effect.Effect<boolean, ProjectionError>
+}
+
 /** Durable reset phase shared by the control row, status, and pre-commit gate. */
 export const PROJECTION_RESET_PHASES = ["needs-request", "requested"] as const
 
