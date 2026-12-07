@@ -28,6 +28,11 @@ export interface ProjectionRuntimeShape<Row> {
     ProjectionRuntimeFailure
   >
   readonly all: Effect.Effect<ReadonlyArray<Row>, ProjectionRuntimeFailure>
+  /** Current durable rows without another journal apply. */
+  readonly persisted: Effect.Effect<
+    ReadonlyArray<Row>,
+    ProjectionRuntimeFailure
+  >
   /** Coarse invalidation: committed materialization, journal hints, resume, session health. */
   readonly changes: Stream.Stream<void>
   /**
@@ -112,6 +117,12 @@ export const makeProjectionRuntime = <Row>(options: {
       Effect.flatMap((materializer) => materializer.all),
     )
 
+    // Post-materialization reads use this: the journal was just applied by the
+    // write path, so re-reading persisted rows must not apply again.
+    const persisted = getMaterializer.pipe(
+      Effect.flatMap((materializer) => materializer.all),
+    )
+
     const afterWrite = runApply.pipe(
       Effect.asVoid,
       Effect.catchCause((cause) =>
@@ -161,6 +172,7 @@ export const makeProjectionRuntime = <Row>(options: {
     return {
       rebuild: runRebuild,
       all,
+      persisted,
       changes,
       afterWrite,
     }

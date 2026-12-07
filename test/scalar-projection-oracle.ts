@@ -5,8 +5,6 @@ import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import { Reactivity } from "effect/reactivity"
 import * as SubscriptionRef from "effect/SubscriptionRef"
-import { conflictsFor } from "../replication/JournalReplay.ts"
-import { journalOnlyHandler } from "../replication/RowProjection.ts"
 import {
   Character,
   CharacterCompaction,
@@ -15,7 +13,9 @@ import {
   CharacterRow,
   OutfitRow,
   storeIdFor,
-} from "./Character.ts"
+} from "../src/character/Character.ts"
+import { conflictsFor } from "../src/replication/JournalReplay.ts"
+import { journalOnlyHandler } from "../src/replication/RowProjection.ts"
 
 export const characterRowHandler = (
   character: SubscriptionRef.SubscriptionRef<Option.Option<Character>>,

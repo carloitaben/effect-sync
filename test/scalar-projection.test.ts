@@ -5,8 +5,8 @@ import { EventJournal, EventLog, EventLogEncryption } from "effect/eventlog"
 import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
 import { CharacterRow } from "../src/character/Character.ts"
-import { makeCharacterScalarProjector } from "../src/character/ScalarProjection.ts"
 import { UserPreferenceAssignment } from "../src/preferences/Preferences.ts"
+import { makeCharacterScalarProjector } from "./scalar-projection-oracle.ts"
 
 const fixture = Effect.gen(function* () {
   const identity = yield* EventLog.makeIdentity

@@ -8,11 +8,11 @@ import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as KeyValueStore from "effect/persistence/KeyValueStore"
 import * as Schema from "effect/Schema"
-import { CharacterRow, type Character } from "../src/character/Character.ts"
+import { CharacterRow } from "../src/character/Character.ts"
 import {
   type LocalProjectionPlatform,
   LocalProjectionError,
-  makeLocalProjectionReader,
+  makePendingScalarReader,
 } from "../src/directory/LocalProjection.ts"
 import { resolveReplicaAddress } from "../src/replication/ReplicaPlatform.ts"
 import {
@@ -25,14 +25,6 @@ const account = { serverUrl: "http://localhost:1", userId: "alice" }
 const characterId = "fox"
 const database = journalDatabase({ userId: account.userId, characterId })
 const address = resolveReplicaAddress(database, account)
-
-const row: Character = {
-  id: characterId,
-  name: "Fox",
-  species: "red fox",
-  status: "draft",
-  isArchived: false,
-}
 
 const encodeCharacter = Schema.encodeSync(
   SchemaBinary.toCodec(CharacterRow.payload),
@@ -92,33 +84,19 @@ const fixture = (withIdentity = true) =>
     }
   }).pipe(Effect.provide(EventLogEncryption.layerSubtle))
 
-const makeReader = (platform: LocalProjectionPlatform) =>
-  makeLocalProjectionReader(account, platform)
-
 const writeCharacter = (journal: EventJournal.EventJournal["Service"]) =>
   journal.write({
     event: CharacterRow.tag,
     primaryKey: characterId,
-    payload: encodeCharacter(CharacterRow.set(row).payload),
-    effect: () => Effect.void,
-  })
-
-const writePatch = (
-  journal: EventJournal.EventJournal["Service"],
-  fields: Partial<Omit<Character, "id">>,
-) =>
-  journal.write({
-    event: CharacterRow.tag,
-    primaryKey: characterId,
-    payload: encodeCharacter(CharacterRow.patch(characterId, fields).payload),
-    effect: () => Effect.void,
-  })
-
-const writeRemove = (journal: EventJournal.EventJournal["Service"]) =>
-  journal.write({
-    event: CharacterRow.tag,
-    primaryKey: characterId,
-    payload: encodeCharacter(CharacterRow.remove(characterId).payload),
+    payload: encodeCharacter(
+      CharacterRow.set({
+        id: characterId,
+        name: "Fox",
+        species: "red fox",
+        status: "draft",
+        isArchived: false,
+      }).payload,
+    ),
     effect: () => Effect.void,
   })
 
@@ -134,18 +112,16 @@ const remoteId = Schema.decodeUnknownSync(EventJournal.RemoteId)(
   new Uint8Array(16),
 )
 
-describe("directory local projection reader", () => {
+describe("active character pending-scalar reader", () => {
   it.live(
     "does not open a journal or create an identity when none is cached",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
           const f = yield* fixture(false)
-          const reader = yield* makeReader(f.platform)
+          const reader = yield* makePendingScalarReader(account, f.platform)
 
-          expect(yield* reader.read(characterId, undefined)).toEqual({
-            _tag: "NotCached",
-          })
+          expect(yield* reader.read(characterId)).toBe(false)
           expect(f.journalLayerCalls()).toBe(0)
           expect(f.storage.values.has(identityStorageKey(account.userId))).toBe(
             false,
@@ -154,77 +130,40 @@ describe("directory local projection reader", () => {
       ),
   )
 
-  it.live("composes a patch-only journal over the explicit trusted seed", () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const f = yield* fixture()
-        yield* writePatch(f.journal, { name: "Offline patch" })
-        const reader = yield* makeReader(f.platform)
-
-        const seeded = yield* reader.read(characterId, row)
-        if (seeded._tag !== "Cached") throw new Error("expected Cached")
-        expect(seeded.pendingScalar).toBe(true)
-        expect(seeded.character).toEqual(
-          Option.some({ ...row, name: "Offline patch" }),
-        )
-        // No seed (e.g. no server-authorized snapshot row) stays None.
-        const unseeded = yield* reader.read(characterId, undefined)
-        if (unseeded._tag !== "Cached") throw new Error("expected Cached")
-        expect(unseeded.character).toEqual(Option.none())
-      }),
-    ),
-  )
-
   it.live(
-    "a journal removal tombstones the explicit seed and a later patch stays None",
+    "reports scalar upload status without advancing the native checkpoint",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
           const f = yield* fixture()
-          yield* writeRemove(f.journal)
-          yield* writePatch(f.journal, { name: "Resurrected" })
-          const reader = yield* makeReader(f.platform)
-          const result = yield* reader.read(characterId, row)
-          if (result._tag !== "Cached") throw new Error("expected Cached")
-          expect(result.pendingScalar).toBe(true)
-          expect(result.character).toEqual(Option.none())
+          yield* writeCharacter(f.journal)
+          yield* writeDocument(f.journal)
+          yield* f.storage.service.set(
+            address.remoteIdKey,
+            Base64.encode(remoteId),
+          )
+          const reader = yield* makePendingScalarReader(account, f.platform)
+
+          const before = yield* f.journal.entries
+          const checkpointBefore = yield* f.journal.nextRemoteSequence(remoteId)
+          const pending = yield* reader.read(characterId)
+          const repeated = yield* reader.read(characterId)
+          const afterRead = yield* f.journal.entries
+          const checkpointAfter = yield* f.journal.nextRemoteSequence(remoteId)
+          expect(afterRead).toEqual(before)
+          expect(repeated).toBe(pending)
+          expect(checkpointAfter).toBe(checkpointBefore)
+          expect(pending).toBe(true)
+
+          yield* f.journal.withRemoteUncommited(remoteId, () =>
+            Effect.succeed(undefined),
+          )
+          expect(yield* reader.read(characterId)).toBe(false)
+
+          yield* writeDocument(f.journal)
+          expect(yield* reader.read(characterId)).toBe(false)
         }),
       ),
-  )
-
-  it.live("projects native scalar rows and ignores document events", () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const f = yield* fixture()
-        const reader = yield* makeReader(f.platform)
-        const empty = yield* reader.read(characterId, undefined)
-        expect(empty).toEqual({
-          _tag: "Cached",
-          character: Option.none(),
-          pendingScalar: false,
-        })
-        yield* writeCharacter(f.journal)
-        yield* f.journal.write({
-          event: CharacterRow.tag,
-          primaryKey: characterId,
-          payload: encodeCharacter(
-            CharacterRow.patch(characterId, { name: "Vixen" }).payload,
-          ),
-          effect: () => Effect.void,
-        })
-        yield* writeDocument(f.journal)
-
-        const result = yield* reader.read(characterId, undefined)
-        expect(result._tag).toBe("Cached")
-        if (result._tag === "Cached") {
-          expect(Option.getOrThrow(result.character)).toEqual({
-            ...row,
-            name: "Vixen",
-          })
-          expect(result.pendingScalar).toBe(true)
-        }
-      }),
-    ),
   )
 
   it.live(
@@ -233,11 +172,9 @@ describe("directory local projection reader", () => {
       Effect.scoped(
         Effect.gen(function* () {
           const f = yield* fixture(false)
-          const reader = yield* makeReader(f.platform)
+          const reader = yield* makePendingScalarReader(account, f.platform)
 
-          expect(yield* reader.read(characterId, undefined)).toEqual({
-            _tag: "NotCached",
-          })
+          expect(yield* reader.read(characterId)).toBe(false)
           expect(f.journalLayerCalls()).toBe(0)
 
           const identity = yield* EventLog.makeIdentity.pipe(
@@ -250,12 +187,7 @@ describe("directory local projection reader", () => {
           )
           yield* writeCharacter(f.journal)
 
-          const later = yield* reader.read(characterId, undefined)
-          expect(later._tag).toBe("Cached")
-          if (later._tag === "Cached") {
-            expect(Option.getOrThrow(later.character)).toEqual(row)
-            expect(later.pendingScalar).toBe(true)
-          }
+          expect(yield* reader.read(characterId)).toBe(true)
           expect(f.journalLayerCalls()).toBe(1)
           expect(f.storage.values.get(identityStorageKey(account.userId))).toBe(
             encodedIdentity,
@@ -270,8 +202,8 @@ describe("directory local projection reader", () => {
         const f = yield* fixture(false)
         yield* f.storage.service.set(identityStorageKey(account.userId), "bad")
 
-        const reader = yield* makeReader(f.platform)
-        const result = yield* Effect.exit(reader.read(characterId, undefined))
+        const reader = yield* makePendingScalarReader(account, f.platform)
+        const result = yield* Effect.exit(reader.read(characterId))
         expect(Exit.isFailure(result)).toBe(true)
         if (Exit.isFailure(result)) {
           const error = Cause.findErrorOption(result.cause)
@@ -314,8 +246,8 @@ describe("directory local projection reader", () => {
           },
         }
 
-        const reader = yield* makeReader(platform)
-        const result = yield* Effect.exit(reader.read(characterId, undefined))
+        const reader = yield* makePendingScalarReader(account, platform)
+        const result = yield* Effect.exit(reader.read(characterId))
         expect(Exit.isFailure(result)).toBe(true)
         if (Exit.isFailure(result)) {
           const error = Cause.findErrorOption(result.cause)
@@ -327,52 +259,6 @@ describe("directory local projection reader", () => {
         expect(journalLayerCalls).toBe(0)
       }),
     ),
-  )
-
-  it.live(
-    "reports scalar upload status without advancing the native checkpoint",
-    () =>
-      Effect.scoped(
-        Effect.gen(function* () {
-          const f = yield* fixture()
-          yield* writeCharacter(f.journal)
-          yield* writeDocument(f.journal)
-          yield* f.storage.service.set(
-            address.remoteIdKey,
-            Base64.encode(remoteId),
-          )
-          const reader = yield* makeReader(f.platform)
-
-          const before = yield* f.journal.entries
-          const checkpointBefore = yield* f.journal.nextRemoteSequence(remoteId)
-          const pending = yield* reader.read(characterId, undefined)
-          const repeated = yield* reader.read(characterId, undefined)
-          const afterRead = yield* f.journal.entries
-          const checkpointAfter = yield* f.journal.nextRemoteSequence(remoteId)
-          expect(afterRead).toEqual(before)
-          expect(repeated).toEqual(pending)
-          expect(checkpointAfter).toBe(checkpointBefore)
-          expect(pending._tag).toBe("Cached")
-          if (pending._tag === "Cached")
-            expect(pending.pendingScalar).toBe(true)
-
-          yield* f.journal.withRemoteUncommited(remoteId, () =>
-            Effect.succeed(undefined),
-          )
-          const acknowledged = yield* reader.read(characterId, undefined)
-          expect(acknowledged._tag).toBe("Cached")
-          if (acknowledged._tag === "Cached") {
-            expect(acknowledged.pendingScalar).toBe(false)
-          }
-
-          yield* writeDocument(f.journal)
-          const documentOnly = yield* reader.read(characterId, undefined)
-          expect(documentOnly._tag).toBe("Cached")
-          if (documentOnly._tag === "Cached") {
-            expect(documentOnly.pendingScalar).toBe(false)
-          }
-        }),
-      ),
   )
 
   it.live(
@@ -404,20 +290,21 @@ describe("directory local projection reader", () => {
             Base64.encode(otherRemoteId),
           )
 
-          const localReader = yield* makeReader(f.platform)
-          const otherReader = yield* makeLocalProjectionReader(
+          const localReader = yield* makePendingScalarReader(
+            account,
+            f.platform,
+          )
+          const otherReader = yield* makePendingScalarReader(
             otherAccount,
             f.platform,
           )
           const [local, other] = yield* Effect.all([
-            localReader.read(characterId, undefined),
-            otherReader.read(characterId, undefined),
+            localReader.read(characterId),
+            otherReader.read(characterId),
           ])
 
-          expect(local._tag).toBe("Cached")
-          if (local._tag === "Cached") expect(local.pendingScalar).toBe(true)
-          expect(other._tag).toBe("Cached")
-          if (other._tag === "Cached") expect(other.pendingScalar).toBe(false)
+          expect(local).toBe(true)
+          expect(other).toBe(false)
           expect(address.database).not.toBe(otherAddress.database)
           expect(address.remoteIdKey).not.toBe(otherAddress.remoteIdKey)
         }),
@@ -431,18 +318,12 @@ describe("directory local projection reader", () => {
         Effect.gen(function* () {
           const f = yield* fixture()
           yield* writeCharacter(f.journal)
-          const reader = yield* makeReader(f.platform)
+          const reader = yield* makePendingScalarReader(account, f.platform)
 
-          const unconfirmed = yield* reader.read(characterId, undefined)
-          expect(unconfirmed._tag).toBe("Cached")
-          if (unconfirmed._tag === "Cached") {
-            expect(unconfirmed.pendingScalar).toBe(true)
-          }
+          expect(yield* reader.read(characterId)).toBe(true)
 
           yield* f.storage.service.set(address.remoteIdKey, "not-base64!")
-          const corrupted = yield* Effect.exit(
-            reader.read(characterId, undefined),
-          )
+          const corrupted = yield* Effect.exit(reader.read(characterId))
           expect(Exit.isFailure(corrupted)).toBe(true)
           if (Exit.isFailure(corrupted)) {
             const error = Cause.findErrorOption(corrupted.cause)

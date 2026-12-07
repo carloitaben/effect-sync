@@ -439,7 +439,7 @@ test("a newer database version shows reload guidance instead of silent reload", 
 
   await page.evaluate(async (name) => {
     await new Promise<void>((resolve) => {
-      const request = indexedDB.open(name, 3)
+      const request = indexedDB.open(name, 2)
       request.onupgradeneeded = () => undefined
       request.onsuccess = () => {
         request.result.close()
@@ -467,4 +467,106 @@ test("a newer database version shows reload guidance instead of silent reload", 
     page.getByText(/Character data could not be opened/),
   ).toBeVisible()
   expect(await page.getByTestId("name").count()).toBe(0)
+})
+
+test("the fresh account schema creates and roundtrips the directory cache store", async ({
+  browser,
+  server,
+}) => {
+  const page = await openAs(browser, server, "alice")
+  await addBookmark(page)
+
+  const stored = await page.evaluate(async () => {
+    const name = (await indexedDB.databases())
+      .map((database) => database.name)
+      .find((candidate) => candidate?.includes(":account-projection"))
+    if (name === undefined) throw new Error("account projection missing")
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open(name)
+      request.onsuccess = () => resolve(request.result)
+      request.onerror = () => reject(request.error)
+    })
+    if (![...db.objectStoreNames].includes("directory-cache")) {
+      db.close()
+      throw new Error("directory-cache missing")
+    }
+    const row = {
+      key: "directory",
+      snapshot: [
+        {
+          id: "fox",
+          name: "Fox",
+          species: "red fox",
+          status: "draft",
+          isArchived: false,
+          role: "owner",
+        },
+      ],
+      snapshotKnown: true,
+      overlays: [
+        {
+          _tag: "pending",
+          id: "fox",
+          row: {
+            id: "fox",
+            name: "Vixen",
+            species: "red fox",
+            status: "draft",
+            isArchived: false,
+          },
+        },
+      ],
+      counter: 3,
+      lastAppliedSnapshotTicket: 1,
+    }
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction("directory-cache", "readwrite")
+      tx.objectStore("directory-cache").put(row)
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => reject(tx.error)
+      tx.onabort = () => reject(tx.error)
+    })
+    const read = await new Promise<Record<string, unknown>>(
+      (resolve, reject) => {
+        const request = db
+          .transaction("directory-cache", "readonly")
+          .objectStore("directory-cache")
+          .get("directory")
+        request.onsuccess = () => resolve(request.result)
+        request.onerror = () => reject(request.error)
+      },
+    )
+    db.close()
+    return read
+  })
+
+  expect(stored).toEqual({
+    key: "directory",
+    snapshot: [
+      {
+        id: "fox",
+        name: "Fox",
+        species: "red fox",
+        status: "draft",
+        isArchived: false,
+        role: "owner",
+      },
+    ],
+    snapshotKnown: true,
+    overlays: [
+      {
+        _tag: "pending",
+        id: "fox",
+        row: {
+          id: "fox",
+          name: "Vixen",
+          species: "red fox",
+          status: "draft",
+          isArchived: false,
+        },
+      },
+    ],
+    counter: 3,
+    lastAppliedSnapshotTicket: 1,
+  })
 })

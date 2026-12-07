@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect"
 import * as Schema from "effect/Schema"
 import { BookmarkProjectionTable } from "../bookmarks/BookmarkProjection.ts"
 import { CharacterProjectionTable } from "../character/CharacterProjection.ts"
+import { DirectoryCacheTable } from "../directory/Cache.ts"
 import { resolveReplicaAddress, type ReplicaScope } from "./ReplicaPlatform.ts"
 
 /**
@@ -47,30 +48,29 @@ export type ProjectionMetaRow = Schema.Schema.Type<
   typeof ProjectionMetaTable.tableSchema
 >
 
-/** Native version 1: the bookmark projection and its control tables. */
-const AccountProjectionVersion1 = IndexedDbVersion.make(
-  BookmarkProjectionTable,
-  ProjectionProgressTable,
-  ProjectionMetaTable,
-)
-
-/** Native version 2: the character/outfit journal projection, additive only. */
+/**
+ * Native version 1: every current store — bookmarks, progress, meta, the
+ * character/outfit journal projection, and the directory cache singleton. This
+ * is a fresh local demo, so there is one initial schema with no previous
+ * version to upgrade from.
+ */
 export const AccountProjectionVersion = IndexedDbVersion.make(
   BookmarkProjectionTable,
   ProjectionProgressTable,
   ProjectionMetaTable,
   CharacterProjectionTable,
+  DirectoryCacheTable,
 )
 
 /**
- * All stores and indexes are created explicitly in the initial migration; the
- * character resource is added by the only native migration. IndexedDB declares
- * nothing by itself, so every table must be mirrored here or in a later
- * additive migration. Existing bookmark rows, progress, and meta survive the
- * upgrade untouched; no object store is wiped or transformed.
+ * All stores and indexes are created explicitly in the initial migration.
+ * IndexedDB declares nothing by itself, so every table must be mirrored here.
+ * A derived database left over from an older local schema is not migrated,
+ * upgraded, or auto-cleared: a developer deletes it manually and the fresh
+ * schema recreates the stores on the next open (see `PLAN.md`).
  */
 export const AccountProjectionSchema = IndexedDbDatabase.make(
-  AccountProjectionVersion1,
+  AccountProjectionVersion,
   (api) =>
     Effect.gen(function* () {
       yield* api.createObjectStore(BookmarkProjectionTable.tableName)
@@ -78,21 +78,19 @@ export const AccountProjectionSchema = IndexedDbDatabase.make(
       yield* api.createObjectStore(ProjectionProgressTable.tableName)
       yield* api.createIndex(ProjectionProgressTable.tableName, "byNamespace")
       yield* api.createObjectStore(ProjectionMetaTable.tableName)
+      yield* api.createObjectStore(CharacterProjectionTable.tableName)
+      yield* api.createIndex(CharacterProjectionTable.tableName, "byNamespace")
+      yield* api.createObjectStore(DirectoryCacheTable.tableName)
     }),
-).add(AccountProjectionVersion, (_from, toApi) =>
-  Effect.gen(function* () {
-    yield* toApi.createObjectStore(CharacterProjectionTable.tableName)
-    yield* toApi.createIndex(CharacterProjectionTable.tableName, "byNamespace")
-  }),
 )
 
 /**
  * Physical account database for derived projections.
  *
- * Deliberately distinct from the unmerged P05/P06 `projection` database. This
- * replacement stack starts at native version 1 and never opens, upgrades,
- * downgrades, or deletes that older database. If the durable database is newer
- * than this code, the owner reports a visible reload block instead.
+ * Deliberately distinct from the unmerged P05/P06 `projection` database, which
+ * this stack never opens, upgrades, downgrades, or deletes. If the durable
+ * database is newer than this code, the owner reports a visible reload block
+ * instead of deleting or downgrading it.
  */
 export const accountProjectionDatabase = (account: ReplicaScope): string =>
   resolveReplicaAddress("account-projection", account).database

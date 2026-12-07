@@ -18,27 +18,29 @@ import {
 } from "../character/Character.ts"
 import { CharacterProjectionRuntime } from "../character/CharacterProjectionRuntime.ts"
 import type { Outfit } from "../character/Outfit.ts"
+import type { DirectoryCacheService } from "../directory/CacheService.ts"
 import { bootstrapCandidate } from "../directory/Client.ts"
 import * as DirectoryRuntime from "../directory/Runtime.ts"
 import * as BrowserReplica from "../replication/BrowserReplica.ts"
 import * as ReplicaAtom from "../replication/ReplicaAtom.ts"
 import * as CharacterReplica from "./CharacterReplica.ts"
 
-const makeGraph = <E>(
+const makeGraph = <E, CE>(
   owner: Layer.Layer<BrowserReplica.Owner, E>,
   characterId: string,
   viewOwner: () => Atom.Atom<unknown>,
+  cache: Layer.Layer<DirectoryCacheService, CE, never>,
 ) =>
   ReplicaAtom.make(
     CharacterReplica.layer(
       CharacterReplica.owner(owner, characterId),
       characterId,
-    ),
+    ).pipe(Layer.provide(cache)),
     { owner: viewOwner },
   )
 
-const makeViews = <E>(
-  graph: ReturnType<typeof makeGraph<E>>,
+const makeViews = <E, CE>(
+  graph: ReturnType<typeof makeGraph<E, CE>>,
   characterId: string,
 ) => {
   const space = storeIdFor(characterId)
@@ -102,9 +104,9 @@ const makeViews = <E>(
   }
 }
 
-const make = <E>(
+const make = <E, CE>(
   config: CharacterReplica.ReplicaConfig,
-  views: ReturnType<typeof makeViews<E>>,
+  views: ReturnType<typeof makeViews<E, CE>>,
 ) =>
   Effect.gen(function* () {
     const controls = yield* BrowserReplica.Controls
@@ -117,15 +119,18 @@ const make = <E>(
       docStatsChanges: local.docStatsChanges,
       scalarCommits: local.scalarCommits,
       scalarCommitChanges: local.scalarCommitChanges,
+      readPresence: local.readPresence,
+      readPersistedPresence: local.readPersistedPresence,
     }
   })
 
 export type CharacterRuntime = Effect.Success<ReturnType<typeof make>>
 
-export const makeAtom = <E, DE>(
+export const makeAtom = <E, DE, CE>(
   config: CharacterReplica.ReplicaConfig,
   options: {
     readonly owner: Layer.Layer<BrowserReplica.Owner, E>
+    readonly cache: Layer.Layer<DirectoryCacheService, CE, never>
     readonly directory: Atom.Atom<
       AsyncResult.AsyncResult<DirectoryRuntime.DirectoryRuntime, DE>
     >
@@ -139,6 +144,7 @@ export const makeAtom = <E, DE>(
     options.owner,
     characterId,
     (): Atom.Atom<unknown> => replica,
+    options.cache,
   )
   const views = makeViews(graph, characterId)
   const replica = graph.runtime

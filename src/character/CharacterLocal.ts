@@ -38,6 +38,17 @@ export const makeLocal = (options: {
     CharacterPresence | undefined,
     ProjectionRuntimeFailure
   >
+  /** Durable rows only; the active directory binding never re-applies a journal. */
+  readonly readPersistedPresence: Effect.Effect<
+    CharacterPresence | undefined,
+    ProjectionRuntimeFailure
+  >
+  /**
+   * Post-durable structured write: materialize, then mirror the current presence
+   * and pending flag into the account directory cache before the local command
+   * completes. A cache failure is visible but never fails the committed write.
+   */
+  readonly afterStructuredWrite: (operation: string) => Effect.Effect<void>
 }) =>
   Effect.gen(function* () {
     const seed = yield* SubscriptionRef.make<Option.Option<Character>>(
@@ -81,6 +92,9 @@ export const makeLocal = (options: {
       seed,
       seedChanges: SubscriptionRef.changes(seed),
       projectionChanges: options.changes,
+      readPresence: options.readPresence,
+      readPersistedPresence: options.readPersistedPresence,
+      afterStructuredWrite: options.afterStructuredWrite,
       scalarCommits: SubscriptionRef.get(scalarCommits),
       scalarCommitChanges: SubscriptionRef.changes(scalarCommits),
       recordScalarCommit: SubscriptionRef.update(

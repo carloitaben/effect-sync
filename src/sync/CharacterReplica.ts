@@ -22,6 +22,7 @@ import {
   CharacterProjectionRuntime,
   make as makeCharacterProjectionRuntime,
 } from "../character/CharacterProjectionRuntime.ts"
+import { DirectoryCacheService } from "../directory/CacheService.ts"
 import * as BrowserReplica from "../replication/BrowserReplica.ts"
 import * as Mutation from "../replication/Mutation.ts"
 import * as ReplicaRuntime from "../replication/Replica.ts"
@@ -70,6 +71,10 @@ const memoryLocals = (characterId: string) =>
         readPresence: state.initializationLock.withPermit(
           SubscriptionRef.get(state.presence),
         ),
+        readPersistedPresence: state.initializationLock.withPermit(
+          SubscriptionRef.get(state.presence),
+        ),
+        afterStructuredWrite: () => Effect.void,
       })
     }),
   ).pipe(Layer.provideMerge(Handlers.projectionLayer))
@@ -112,6 +117,7 @@ const persistentLocals = (characterId: string) => {
     Effect.gen(function* () {
       const writer = yield* Mutation.ClientWriter
       const projection = yield* CharacterProjectionRuntime
+      const cache = yield* DirectoryCacheService
       return yield* makeLocal({
         write: (update) =>
           writer.write(UpdateCharacterDocument, { characterId, update }),
@@ -119,12 +125,40 @@ const persistentLocals = (characterId: string) => {
         readPresence: projection.all.pipe(
           Effect.map((rows) => characterPresenceOf(rows)),
         ),
+        readPersistedPresence: projection.persisted.pipe(
+          Effect.map((rows) => characterPresenceOf(rows)),
+        ),
+        afterStructuredWrite: (operation) =>
+          operation === WriteCharacter.name
+            ? projection.afterWrite.pipe(
+                Effect.andThen(
+                  projection.persisted.pipe(
+                    Effect.flatMap((rows) =>
+                      cache.recordLocalProjection(
+                        characterId,
+                        characterPresenceOf(rows),
+                        true,
+                      ),
+                    ),
+                    // The journal is already durable. A cache failure is
+                    // published on the cache service for visible directory
+                    // guidance; it never rejects or retries the committed write.
+                    Effect.catchCause((cause) =>
+                      Effect.logWarning(
+                        "directory pending projection after write failed",
+                        cause,
+                      ).pipe(Effect.asVoid),
+                    ),
+                  ),
+                ),
+              )
+            : projection.afterWrite,
       })
     }),
   ).pipe(
     Layer.provideMerge(runtime),
     Layer.flatMap((context) => {
-      const projection = Context.get(context, CharacterProjectionRuntime)
+      const local = Context.get(context, Local)
       return Layer.merge(
         Layer.succeedContext(context),
         Mutation.clientLifecycleLayer({
@@ -133,7 +167,7 @@ const persistentLocals = (characterId: string) => {
           // document update never scans the structured journal on write.
           afterWrite: (operation) =>
             awaitsStructuredMaterialization(operation)
-              ? projection.afterWrite
+              ? local.afterStructuredWrite(operation)
               : Effect.void,
         }),
       )

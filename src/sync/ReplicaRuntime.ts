@@ -15,6 +15,11 @@ import { browser } from "react-dom"
 import type { PermissionStatus } from "../auth/PermissionStatus.ts"
 import * as BookmarksReplica from "../bookmarks/BookmarksReplica.ts"
 import * as BookmarksRuntime from "../bookmarks/BookmarksRuntime.ts"
+import { makeDirectoryCache } from "../directory/Cache.ts"
+import {
+  DirectoryCacheService,
+  makeDirectoryCacheService,
+} from "../directory/CacheService.ts"
 import * as DirectoryRuntime from "../directory/Runtime.ts"
 import { makeAccountProjection } from "../replication/AccountProjection.ts"
 import {
@@ -86,6 +91,12 @@ const makeAccountRuntime = (
       schema: AccountProjectionSchema,
       ...(indexedDb === undefined ? {} : { indexedDb }),
     })
+    // One durable directory cache repository per account runtime, sharing the
+    // account projection owner. The runtime wrapper publishes committed models
+    // and failures for the mounted directory view.
+    const directoryCache = yield* makeDirectoryCacheService(
+      makeDirectoryCache(projection, { userId: account.userId }),
+    )
     const memoMap = yield* Layer.makeMemoMap
     const protocol = Layer.buildWithMemoMap(
       accountPlatform.protocol({
@@ -101,6 +112,7 @@ const makeAccountRuntime = (
       transport,
       protocol,
       projection,
+      directoryCache,
       platform: {
         ...platform,
         resolveAddress,
@@ -168,6 +180,14 @@ export const makeReplicaAtoms = (
       ),
     ).pipe(Layer.provide(accountLayer(rawKey))),
   )
+  // The persistent character locals receive the cache capability explicitly
+  // from the account runtime graph; no ambient lookup or Owner field.
+  const directoryCacheLayer = Atom.family((rawKey: string) =>
+    Layer.effect(
+      DirectoryCacheService,
+      Effect.map(AccountRuntime, (runtime) => runtime.directoryCache),
+    ).pipe(Layer.provide(accountLayer(rawKey))),
+  )
 
   const directory = Atom.family((rawKey: string) =>
     accountRuntime(rawKey)
@@ -175,8 +195,11 @@ export const makeReplicaAtoms = (
         Effect.gen(function* () {
           const runtime = yield* AccountRuntime
           return yield* DirectoryRuntime.makeDirectoryRuntime(runtime.account, {
-            persistent: runtime.platform.persistent,
-            journal: runtime.platform.directoryJournal,
+            cache: runtime.directoryCache,
+            projection: {
+              persistent: runtime.platform.persistent,
+              journal: runtime.platform.directoryJournal,
+            },
           })
         }),
       )
@@ -215,6 +238,7 @@ export const makeReplicaAtoms = (
     const account = accountKey(config)
     return CharacterRuntime.makeAtom(config, {
       owner: browserOwner(account),
+      cache: directoryCacheLayer(account),
       directory: directory(account),
       authority: editorAuthority(rawKey),
     })
