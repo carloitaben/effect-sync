@@ -6,6 +6,7 @@ import {
 } from "@effect/platform-browser"
 import { describe, expect, it } from "@effect/vitest"
 import * as Cause from "effect/Cause"
+import * as Context from "effect/Context"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -22,6 +23,7 @@ import {
   type BookmarkProjectionRow,
 } from "../src/bookmarks/BookmarkProjection.ts"
 import { bookmarkStoreIdFor } from "../src/bookmarks/Bookmarks.ts"
+import { CharacterProjectionTable } from "../src/character/CharacterProjection.ts"
 import {
   type Handle,
   type Schema as ProjectionSchema,
@@ -147,10 +149,40 @@ const higherTable = IndexedDbTable.make({
   keyPath: "id",
 })
 
+/** Native version 1 as published by checkpoint A, including its unused reset fields. */
+const legacyMetaTable = IndexedDbTable.make({
+  name: ProjectionMetaTable.tableName,
+  schema: Schema.Struct({
+    namespace: Schema.String,
+    schemaVersion: Schema.Int,
+    revision: Schema.Int,
+    resetEpoch: Schema.Int,
+    resetPending: Schema.Boolean,
+  }),
+  keyPath: "namespace",
+})
+
+const legacyVersion = IndexedDbVersion.make(
+  BookmarkProjectionTable,
+  ProjectionProgressTable,
+  legacyMetaTable,
+)
+
+const legacySchema = IndexedDbDatabase.make(legacyVersion, (api) =>
+  Effect.gen(function* () {
+    yield* api.createObjectStore(BookmarkProjectionTable.tableName)
+    yield* api.createIndex(BookmarkProjectionTable.tableName, "byNamespace")
+    yield* api.createObjectStore(ProjectionProgressTable.tableName)
+    yield* api.createIndex(ProjectionProgressTable.tableName, "byNamespace")
+    yield* api.createObjectStore(ProjectionMetaTable.tableName)
+  }),
+)
+
 const higherVersion = IndexedDbVersion.make(
   BookmarkProjectionTable,
   ProjectionProgressTable,
   ProjectionMetaTable,
+  CharacterProjectionTable,
   higherTable,
 )
 
@@ -202,7 +234,7 @@ describe("lazy account projection owner", () => {
         const secondVersion = yield* owner.use((handle) =>
           Effect.succeed(handle.databaseVersion),
         )
-        expect(secondVersion).toBe(1)
+        expect(secondVersion).toBe(2)
         expect(tracked.opens).toHaveLength(1)
         expect(builds).toBe(1)
         expect((yield* owner.session)._tag).toBe("Open")
@@ -339,8 +371,6 @@ describe("lazy account projection owner", () => {
               namespace: alice,
               schemaVersion: 1,
               revision: 3,
-              resetEpoch: 0,
-              resetPending: false,
             })
             const aliceMeta = yield* meta.select().equals(alice)
             const bobMeta = yield* meta.select().equals(bob)
@@ -349,8 +379,6 @@ describe("lazy account projection owner", () => {
                 namespace: alice,
                 schemaVersion: 1,
                 revision: 3,
-                resetEpoch: 0,
-                resetPending: false,
               },
             ])
             expect(bobMeta).toEqual([])
@@ -358,6 +386,81 @@ describe("lazy account projection owner", () => {
         )
       }),
     ),
+  )
+
+  it.live(
+    "a v1 database upgrades additively and old reset fields decode away",
+    () =>
+      Effect.gen(function* () {
+        const database = uniqueDatabase("migrate-v2")
+        const alice = String(bookmarkStoreIdFor("alice"))
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const context = yield* Layer.build(
+              legacySchema.layer(database).pipe(Layer.provide(fakeIndexedDb)),
+            )
+            const qb = yield* legacySchema.getQueryBuilder.pipe(
+              Effect.provideService(
+                IndexedDbDatabase.IndexedDbDatabase,
+                Context.get(context, IndexedDbDatabase.IndexedDbDatabase),
+              ),
+            )
+            yield* qb
+              .from(BookmarkProjectionTable.tableName)
+              .upsert(bookmarkRow(alice, "fox"))
+            yield* qb
+              .from(ProjectionProgressTable.tableName)
+              .upsert({ namespace: alice, entryId: "entry-1" })
+            yield* qb.from(ProjectionMetaTable.tableName).upsert({
+              namespace: alice,
+              schemaVersion: 1,
+              revision: 4,
+              resetEpoch: 0,
+              resetPending: false,
+            })
+          }),
+        )
+
+        const owner = yield* makeOwner(database, fakeIndexedDb)
+        yield* owner.use((handle) =>
+          Effect.gen(function* () {
+            expect(handle.databaseVersion).toBe(2)
+            expect(
+              (yield* readRows(handle, alice)).map((row) => row.characterId),
+            ).toEqual(["fox"])
+            const progress = yield* handle.qb
+              .from(ProjectionProgressTable.tableName)
+              .select("byNamespace")
+              .equals(alice)
+            expect(progress.map((row) => row.entryId)).toEqual(["entry-1"])
+            // Removed control fields are not required to wipe the store: the
+            // surviving v1 row decodes without them.
+            const meta = yield* handle.qb
+              .from(ProjectionMetaTable.tableName)
+              .select()
+              .equals(alice)
+            expect(meta).toEqual([
+              { namespace: alice, schemaVersion: 1, revision: 4 },
+            ])
+            // The additive v2 store exists and is queryable.
+            yield* handle.qb.from(CharacterProjectionTable.tableName).upsert({
+              namespace: "character:migrated",
+              rowKey: "character",
+              payload: {
+                _tag: "character",
+                presence: { _tag: "removed" },
+              },
+            })
+            expect(
+              yield* handle.qb
+                .from(CharacterProjectionTable.tableName)
+                .select("byNamespace")
+                .equals("character:migrated"),
+            ).toHaveLength(1)
+          }),
+        )
+      }),
   )
 
   it.live("cancelling one waiter leaves the shared open alive", () =>
@@ -379,7 +482,7 @@ describe("lazy account projection owner", () => {
 
         yield* Deferred.succeed(gate, undefined)
         const handle = yield* Fiber.join(second)
-        expect(handle.databaseVersion).toBe(1)
+        expect(handle.databaseVersion).toBe(2)
         expect(tracked.opens).toHaveLength(1)
 
         const later = yield* owner.acquire
@@ -409,7 +512,7 @@ describe("lazy account projection owner", () => {
 
         yield* Deferred.succeed(gate, undefined)
         const handle = yield* owner.acquire
-        expect(handle.databaseVersion).toBe(1)
+        expect(handle.databaseVersion).toBe(2)
         expect(tracked.opens).toHaveLength(1)
       }),
     ),
@@ -645,7 +748,7 @@ describe("lazy account projection owner", () => {
         if (Option.isSome(seen) && Option.isSome(seen.value))
           expect(seen.value.value.reason).toEqual({
             _tag: "VersionChange",
-            newVersion: 2,
+            newVersion: 3,
           })
         expect(tracked.closes).toHaveLength(1)
 

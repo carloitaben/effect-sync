@@ -91,13 +91,44 @@ export const characterForBootstrap = (
 ): Character | null | undefined => {
   const overlay = state.overlays.find((row) => row.id === characterId)
   if (overlay !== undefined && usesLocalRow(overlay)) return overlay.row
+  return snapshotCharacter(state, characterId)
+}
+
+/** The server-authorized snapshot row for a character, never a local overlay. */
+export const snapshotCharacter = (
+  state: DirectoryClientState,
+  characterId: string,
+): CharacterType | undefined => {
   const row = state.snapshotRows.find(
     (candidate) => candidate.id === characterId,
   )
   if (row === undefined) return undefined
-  const { id, name, species, status, isArchived } = row
-  return { id, name, species, status, isArchived }
+  return {
+    id: row.id,
+    name: row.name,
+    species: row.species,
+    status: row.status,
+    isArchived: row.isArchived,
+  }
 }
+
+/**
+ * Trusted bootstrap candidates for a character: the current display row (local
+ * overlay precedence, possibly `null`) and the server snapshot row. The
+ * character runtime composes the journal presence over the selected seed; a
+ * patch-only null overlay may fall back to the snapshot, while a journal
+ * removal always wins in that composition.
+ */
+export const bootstrapCandidate = (
+  state: DirectoryClientState,
+  characterId: string,
+): {
+  readonly display: CharacterType | null | undefined
+  readonly snapshot: CharacterType | undefined
+} => ({
+  display: characterForBootstrap(state, characterId),
+  snapshot: snapshotCharacter(state, characterId),
+})
 
 const overlayRows = (model: Model): ReadonlyArray<DirectoryRow> => {
   const overlays = new Map(

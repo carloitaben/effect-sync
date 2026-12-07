@@ -103,6 +103,25 @@ const writeCharacter = (journal: EventJournal.EventJournal["Service"]) =>
     effect: () => Effect.void,
   })
 
+const writePatch = (
+  journal: EventJournal.EventJournal["Service"],
+  fields: Partial<Omit<Character, "id">>,
+) =>
+  journal.write({
+    event: CharacterRow.tag,
+    primaryKey: characterId,
+    payload: encodeCharacter(CharacterRow.patch(characterId, fields).payload),
+    effect: () => Effect.void,
+  })
+
+const writeRemove = (journal: EventJournal.EventJournal["Service"]) =>
+  journal.write({
+    event: CharacterRow.tag,
+    primaryKey: characterId,
+    payload: encodeCharacter(CharacterRow.remove(characterId).payload),
+    effect: () => Effect.void,
+  })
+
 const writeDocument = (journal: EventJournal.EventJournal["Service"]) =>
   journal.write({
     event: "CharacterDocumentUpdated.v1",
@@ -124,11 +143,51 @@ describe("directory local projection reader", () => {
           const f = yield* fixture(false)
           const reader = yield* makeReader(f.platform)
 
-          expect(yield* reader.read(characterId)).toEqual({ _tag: "NotCached" })
+          expect(yield* reader.read(characterId, undefined)).toEqual({
+            _tag: "NotCached",
+          })
           expect(f.journalLayerCalls()).toBe(0)
           expect(f.storage.values.has(identityStorageKey(account.userId))).toBe(
             false,
           )
+        }),
+      ),
+  )
+
+  it.live("composes a patch-only journal over the explicit trusted seed", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const f = yield* fixture()
+        yield* writePatch(f.journal, { name: "Offline patch" })
+        const reader = yield* makeReader(f.platform)
+
+        const seeded = yield* reader.read(characterId, row)
+        if (seeded._tag !== "Cached") throw new Error("expected Cached")
+        expect(seeded.pendingScalar).toBe(true)
+        expect(seeded.character).toEqual(
+          Option.some({ ...row, name: "Offline patch" }),
+        )
+        // No seed (e.g. no server-authorized snapshot row) stays None.
+        const unseeded = yield* reader.read(characterId, undefined)
+        if (unseeded._tag !== "Cached") throw new Error("expected Cached")
+        expect(unseeded.character).toEqual(Option.none())
+      }),
+    ),
+  )
+
+  it.live(
+    "a journal removal tombstones the explicit seed and a later patch stays None",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const f = yield* fixture()
+          yield* writeRemove(f.journal)
+          yield* writePatch(f.journal, { name: "Resurrected" })
+          const reader = yield* makeReader(f.platform)
+          const result = yield* reader.read(characterId, row)
+          if (result._tag !== "Cached") throw new Error("expected Cached")
+          expect(result.pendingScalar).toBe(true)
+          expect(result.character).toEqual(Option.none())
         }),
       ),
   )
@@ -138,7 +197,7 @@ describe("directory local projection reader", () => {
       Effect.gen(function* () {
         const f = yield* fixture()
         const reader = yield* makeReader(f.platform)
-        const empty = yield* reader.read(characterId)
+        const empty = yield* reader.read(characterId, undefined)
         expect(empty).toEqual({
           _tag: "Cached",
           character: Option.none(),
@@ -155,7 +214,7 @@ describe("directory local projection reader", () => {
         })
         yield* writeDocument(f.journal)
 
-        const result = yield* reader.read(characterId)
+        const result = yield* reader.read(characterId, undefined)
         expect(result._tag).toBe("Cached")
         if (result._tag === "Cached") {
           expect(Option.getOrThrow(result.character)).toEqual({
@@ -176,7 +235,9 @@ describe("directory local projection reader", () => {
           const f = yield* fixture(false)
           const reader = yield* makeReader(f.platform)
 
-          expect(yield* reader.read(characterId)).toEqual({ _tag: "NotCached" })
+          expect(yield* reader.read(characterId, undefined)).toEqual({
+            _tag: "NotCached",
+          })
           expect(f.journalLayerCalls()).toBe(0)
 
           const identity = yield* EventLog.makeIdentity.pipe(
@@ -189,7 +250,7 @@ describe("directory local projection reader", () => {
           )
           yield* writeCharacter(f.journal)
 
-          const later = yield* reader.read(characterId)
+          const later = yield* reader.read(characterId, undefined)
           expect(later._tag).toBe("Cached")
           if (later._tag === "Cached") {
             expect(Option.getOrThrow(later.character)).toEqual(row)
@@ -210,7 +271,7 @@ describe("directory local projection reader", () => {
         yield* f.storage.service.set(identityStorageKey(account.userId), "bad")
 
         const reader = yield* makeReader(f.platform)
-        const result = yield* Effect.exit(reader.read(characterId))
+        const result = yield* Effect.exit(reader.read(characterId, undefined))
         expect(Exit.isFailure(result)).toBe(true)
         if (Exit.isFailure(result)) {
           const error = Cause.findErrorOption(result.cause)
@@ -254,7 +315,7 @@ describe("directory local projection reader", () => {
         }
 
         const reader = yield* makeReader(platform)
-        const result = yield* Effect.exit(reader.read(characterId))
+        const result = yield* Effect.exit(reader.read(characterId, undefined))
         expect(Exit.isFailure(result)).toBe(true)
         if (Exit.isFailure(result)) {
           const error = Cause.findErrorOption(result.cause)
@@ -284,8 +345,8 @@ describe("directory local projection reader", () => {
 
           const before = yield* f.journal.entries
           const checkpointBefore = yield* f.journal.nextRemoteSequence(remoteId)
-          const pending = yield* reader.read(characterId)
-          const repeated = yield* reader.read(characterId)
+          const pending = yield* reader.read(characterId, undefined)
+          const repeated = yield* reader.read(characterId, undefined)
           const afterRead = yield* f.journal.entries
           const checkpointAfter = yield* f.journal.nextRemoteSequence(remoteId)
           expect(afterRead).toEqual(before)
@@ -298,14 +359,14 @@ describe("directory local projection reader", () => {
           yield* f.journal.withRemoteUncommited(remoteId, () =>
             Effect.succeed(undefined),
           )
-          const acknowledged = yield* reader.read(characterId)
+          const acknowledged = yield* reader.read(characterId, undefined)
           expect(acknowledged._tag).toBe("Cached")
           if (acknowledged._tag === "Cached") {
             expect(acknowledged.pendingScalar).toBe(false)
           }
 
           yield* writeDocument(f.journal)
-          const documentOnly = yield* reader.read(characterId)
+          const documentOnly = yield* reader.read(characterId, undefined)
           expect(documentOnly._tag).toBe("Cached")
           if (documentOnly._tag === "Cached") {
             expect(documentOnly.pendingScalar).toBe(false)
@@ -349,8 +410,8 @@ describe("directory local projection reader", () => {
             f.platform,
           )
           const [local, other] = yield* Effect.all([
-            localReader.read(characterId),
-            otherReader.read(characterId),
+            localReader.read(characterId, undefined),
+            otherReader.read(characterId, undefined),
           ])
 
           expect(local._tag).toBe("Cached")
@@ -372,14 +433,16 @@ describe("directory local projection reader", () => {
           yield* writeCharacter(f.journal)
           const reader = yield* makeReader(f.platform)
 
-          const unconfirmed = yield* reader.read(characterId)
+          const unconfirmed = yield* reader.read(characterId, undefined)
           expect(unconfirmed._tag).toBe("Cached")
           if (unconfirmed._tag === "Cached") {
             expect(unconfirmed.pendingScalar).toBe(true)
           }
 
           yield* f.storage.service.set(address.remoteIdKey, "not-base64!")
-          const corrupted = yield* Effect.exit(reader.read(characterId))
+          const corrupted = yield* Effect.exit(
+            reader.read(characterId, undefined),
+          )
           expect(Exit.isFailure(corrupted)).toBe(true)
           if (Exit.isFailure(corrupted)) {
             const error = Cause.findErrorOption(corrupted.cause)

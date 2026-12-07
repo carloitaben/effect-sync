@@ -439,7 +439,7 @@ test("a newer database version shows reload guidance instead of silent reload", 
 
   await page.evaluate(async (name) => {
     await new Promise<void>((resolve) => {
-      const request = indexedDB.open(name, 2)
+      const request = indexedDB.open(name, 3)
       request.onupgradeneeded = () => undefined
       request.onsuccess = () => {
         request.result.close()
@@ -460,6 +460,11 @@ test("a newer database version shows reload guidance instead of silent reload", 
   await expect(
     region.getByRole("button", { name: "Reload page" }),
   ).toBeVisible()
-  // No silent reload happened.
-  expect(await page.getByTestId("name").inputValue()).toBe("Fox")
+  // No silent reload happened. The character projection shares the blocked
+  // account database, so the editor offers its own reload/recovery state.
+  await expect(page.getByTestId("character-recovery")).toBeVisible()
+  await expect(
+    page.getByText(/Character data could not be opened/),
+  ).toBeVisible()
+  expect(await page.getByTestId("name").count()).toBe(0)
 })

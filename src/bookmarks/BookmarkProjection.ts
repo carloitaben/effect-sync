@@ -7,8 +7,8 @@ import { Bookmark } from "./Bookmarks.ts"
  *
  * The existing `Bookmark` Model/EventRow schema stays unchanged. This table
  * adds only the bound resource namespace and stores one row per
- * `[namespace, characterId]`, with a `byNamespace` index so reads, rebuilds,
- * and resets can stay inside one resource's rows in a shared physical table.
+ * `[namespace, characterId]`, with a `byNamespace` index so reads and rebuilds
+ * stay inside one resource's rows in a shared physical table.
  */
 export const BookmarkProjectionTable = IndexedDbTable.make({
   name: "bookmark-resource",

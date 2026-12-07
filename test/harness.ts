@@ -211,7 +211,7 @@ export const openReplica = (
       },
     })
     const context = yield* Layer.buildWithScope(
-      CharacterReplica.layer(
+      CharacterReplica.layerMemory(
         CharacterReplica.owner(account, config.characterId),
         config.characterId,
       ),

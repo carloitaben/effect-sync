@@ -1,4 +1,5 @@
 import { useAtom, useAtomValue } from "@effect/atom-react"
+import * as Cause from "effect/Cause"
 import * as Option from "effect/Option"
 import * as AsyncResult from "effect/reactivity/AsyncResult"
 import * as Schema from "effect/Schema"
@@ -14,6 +15,8 @@ import {
   OutfitRow,
 } from "../character/Character.ts"
 import { OutfitId } from "../character/Outfit.ts"
+import { SessionError } from "../replication/AccountProjection.ts"
+import { ProjectionRepairRequired } from "../replication/ProjectionMaterializer.ts"
 import type { CharacterRuntime } from "../sync/CharacterRuntime.ts"
 import {
   describeCause as describeWriteFailure,
@@ -34,11 +37,7 @@ export function CharacterEditor({
   const [writeResult, write] = useAtom(replica.writeCharacter)
   if (!AsyncResult.isSuccess(character)) {
     if (AsyncResult.isFailure(character)) {
-      return (
-        <p role="alert">
-          Could not read character: {describeWriteFailure(character.cause)}
-        </p>
-      )
+      return <CharacterRecovery replica={replica} cause={character.cause} />
     }
     return (
       <p data-testid="no-character">
@@ -136,6 +135,76 @@ export function CharacterEditor({
       <BookmarkToggle account={account} characterId={c.id} />
       <OutfitPanel replica={replica} readOnly={readOnly} />
     </form>
+  )
+}
+
+type CharacterRecoveryKind = "reload" | "rebuild" | "both"
+
+const recoveryKind = (cause: Cause.Cause<unknown>): CharacterRecoveryKind => {
+  const error = Cause.squash(cause)
+  if (error instanceof SessionError) return "reload"
+  if (error instanceof ProjectionRepairRequired) return "rebuild"
+  // A plain storage fault is not proof that the derived rows are stale.
+  return "both"
+}
+
+/**
+ * Reachable whenever the character read fails, not only after a loaded editor:
+ * reload is always safe, and rebuilding only the derived character rows never
+ * deletes journal history, pending uploads, or the in-memory Yjs document.
+ */
+function CharacterRecovery({
+  replica,
+  cause,
+}: {
+  replica: CharacterRuntime
+  cause: Cause.Cause<unknown>
+}) {
+  const kind = recoveryKind(cause)
+  const [rebuildResult, rebuild] = useAtom(replica.rebuildProjection)
+  const rebuilding = AsyncResult.isWaiting(rebuildResult)
+  const reload = (
+    <button type="button" onClick={() => window.location.reload()}>
+      Reload page
+    </button>
+  )
+  const rebuildButton = (
+    <button type="button" disabled={rebuilding} onClick={() => rebuild()}>
+      {rebuilding ? "Rebuilding character…" : "Rebuild character projection"}
+    </button>
+  )
+  return (
+    <section
+      data-testid="character-recovery"
+      aria-labelledby="character-recovery-heading"
+    >
+      <h2 id="character-recovery-heading">Character</h2>
+      <p role="alert">
+        Could not read character: {describeWriteFailure(cause)}
+      </p>
+      <p>
+        {kind === "reload"
+          ? "Character data could not be opened in this tab. Reload the page to reopen it."
+          : kind === "rebuild"
+            ? "The derived character rows are out of date with the local journal. Rebuilding only the character projection from the durable journal is safe offline; history, pending uploads, and the Yjs document are kept."
+            : "Character data could not be read from local storage. Reload the page to retry, or rebuild only the derived character rows from the durable journal (the journal is left untouched)."}
+      </p>
+      {kind === "reload" ? (
+        reload
+      ) : kind === "rebuild" ? (
+        rebuildButton
+      ) : (
+        <>
+          {reload} {rebuildButton}
+        </>
+      )}
+      {AsyncResult.isFailure(rebuildResult) && (
+        <p role="alert">
+          Could not rebuild character projection:{" "}
+          {describeWriteFailure(rebuildResult.cause)}
+        </p>
+      )}
+    </section>
   )
 }
 

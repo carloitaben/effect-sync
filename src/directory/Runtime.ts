@@ -46,8 +46,12 @@ export const makeDirectoryRuntime = (
     ) {
       const known = yield* service.knownIds
       if (!known.includes(characterId)) return
+      const state = yield* SubscriptionRef.get(service.state)
       const result = yield* reader
-        .read(characterId)
+        .read(
+          characterId,
+          DirectoryClient.snapshotCharacter(state, characterId),
+        )
         .pipe(Effect.tapError(reportFailure))
       if (result._tag === "Cached") {
         yield* service
@@ -306,8 +310,12 @@ export const bindActiveCharacter = (
       reconcileLock.withPermits(1)(
         Effect.gen(function* () {
           const commits = yield* replica.scalarCommits
+          const state = yield* SubscriptionRef.get(directory.service.state)
           const projection = yield* directory.reader
-            .read(characterId)
+            .read(
+              characterId,
+              DirectoryClient.snapshotCharacter(state, characterId),
+            )
             .pipe(Effect.tapError(directory.reportFailure))
           if (projection._tag === "NotCached") {
             if (!retryAttempted) retry = true

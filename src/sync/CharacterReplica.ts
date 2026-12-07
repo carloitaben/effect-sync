@@ -1,25 +1,33 @@
 import * as Context from "effect/Context"
+import * as Data from "effect/Data"
 import * as Effect from "effect/Effect"
-import { EventJournal, EventLogMessage } from "effect/eventlog"
+import { EventLogMessage } from "effect/eventlog"
 import * as Layer from "effect/Layer"
-import * as Option from "effect/Option"
-import * as KeyValueStore from "effect/persistence/KeyValueStore"
+import type * as KeyValueStore from "effect/persistence/KeyValueStore"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import {
-  type Character,
   CharacterCompaction,
   CharacterDefinition,
   CharacterDocumentCompaction,
   UpdateCharacterDocument,
+  WriteCharacter,
+  WriteOutfit,
 } from "../character/Character.ts"
 import { CharacterDescriptor } from "../character/CharacterDescriptor.ts"
 import * as Handlers from "../character/CharacterHandlers.ts"
+import { Local, makeLocal } from "../character/CharacterLocal.ts"
+import { characterPresenceOf } from "../character/CharacterProjection.ts"
+import {
+  CharacterProjectionRuntime,
+  make as makeCharacterProjectionRuntime,
+} from "../character/CharacterProjectionRuntime.ts"
 import * as BrowserReplica from "../replication/BrowserReplica.ts"
 import * as Mutation from "../replication/Mutation.ts"
 import * as ReplicaRuntime from "../replication/Replica.ts"
 import * as SyncStatus from "../replication/SyncStatus.ts"
-import * as Bridge from "./YjsEventLogBridge.ts"
+
+export { Local } from "../character/CharacterLocal.ts"
 
 export interface ReplicaConfig {
   readonly userId: string
@@ -49,53 +57,89 @@ export const readExistingIdentity = (
   userId: string,
 ) => ReplicaRuntime.readExistingIdentity(storage, identityStorageKey(userId))
 
-type DocumentWriter = (
-  update: Uint8Array,
-) => Effect.Effect<
-  void,
-  | BrowserReplica.UnknownOperation
-  | Mutation.ClientUnavailable
-  | Mutation.ClientMutationNotDeclared
-  | EventJournal.EventJournalError
->
-
-const makeLocal = (write: DocumentWriter) =>
-  Effect.gen(function* () {
-    const state = yield* Handlers.Projection
-    const bridge = yield* Bridge.make({ doc: state.doc, write })
-    return {
-      doc: state.doc,
-      docStats: SubscriptionRef.get(bridge.stats),
-      docStatsChanges: SubscriptionRef.changes(bridge.stats),
-      scalarCommits: SubscriptionRef.get(state.scalarCommits),
-      scalarCommitChanges: SubscriptionRef.changes(state.scalarCommits),
-      recordScalarCommit: SubscriptionRef.update(
-        state.scalarCommits,
-        (count) => count + 1,
-      ),
-      bootstrapIfUninitialized: (character: Character) =>
-        state.initializationLock.withPermit(
-          Effect.uninterruptible(
-            Effect.gen(function* () {
-              const source = yield* SubscriptionRef.get(state.initialization)
-              if (source !== "uninitialized") return false
-              yield* SubscriptionRef.set(
-                state.character,
-                Option.some(character),
-              )
-              yield* SubscriptionRef.set(state.initialization, "bootstrap")
-              return true
-            }),
-          ),
+const memoryLocals = (characterId: string) =>
+  Layer.effect(
+    Local,
+    Effect.gen(function* () {
+      const writer = yield* Mutation.ClientWriter
+      const state = yield* Handlers.Projection
+      return yield* makeLocal({
+        write: (update) =>
+          writer.write(UpdateCharacterDocument, { characterId, update }),
+        changes: Stream.empty,
+        readPresence: state.initializationLock.withPermit(
+          SubscriptionRef.get(state.presence),
         ),
-    } as const
-  })
+      })
+    }),
+  ).pipe(Layer.provideMerge(Handlers.projectionLayer))
 
-/** The live document and trusted bootstrap belong to the local replica scope. */
-export class Local extends Context.Service<
-  Local,
-  Effect.Success<ReturnType<typeof makeLocal>>
->()("CharacterReplica/Local") {}
+/** The account runtime did not supply its shared projection owner. */
+class CharacterProjectionUnavailable extends Data.TaggedError(
+  "CharacterProjectionUnavailable",
+)<{}> {
+  override readonly message =
+    "persistent characters require the account projection owner from the account runtime"
+}
+
+const persistentRuntime = (characterId: string) =>
+  Layer.effect(
+    CharacterProjectionRuntime,
+    Effect.gen(function* () {
+      const bound = yield* BrowserReplica.BoundOwner
+      const projection = bound.account.projection
+      if (projection === undefined)
+        return yield* new CharacterProjectionUnavailable()
+      return yield* makeCharacterProjectionRuntime({
+        characterId,
+        owner: projection,
+        platform: bound.account.platform,
+      })
+    }),
+  )
+
+/**
+ * Only structured character/outfit commits await projection materialization.
+ * A text-only Yjs document write never scans the structured journal on write.
+ */
+export const awaitsStructuredMaterialization = (operation: string) =>
+  operation === WriteCharacter.name || operation === WriteOutfit.name
+
+const persistentLocals = (characterId: string) => {
+  const runtime = persistentRuntime(characterId)
+  return Layer.effect(
+    Local,
+    Effect.gen(function* () {
+      const writer = yield* Mutation.ClientWriter
+      const projection = yield* CharacterProjectionRuntime
+      return yield* makeLocal({
+        write: (update) =>
+          writer.write(UpdateCharacterDocument, { characterId, update }),
+        changes: projection.changes,
+        readPresence: projection.all.pipe(
+          Effect.map((rows) => characterPresenceOf(rows)),
+        ),
+      })
+    }),
+  ).pipe(
+    Layer.provideMerge(runtime),
+    Layer.flatMap((context) => {
+      const projection = Context.get(context, CharacterProjectionRuntime)
+      return Layer.merge(
+        Layer.succeedContext(context),
+        Mutation.clientLifecycleLayer({
+          afterApply: () => Effect.void,
+          // Only structured writes await materialization; a text-only
+          // document update never scans the structured journal on write.
+          afterWrite: (operation) =>
+            awaitsStructuredMaterialization(operation)
+              ? projection.afterWrite
+              : Effect.void,
+        }),
+      )
+    }),
+  )
+}
 
 export const owner = <E, R>(
   account: Layer.Layer<BrowserReplica.Owner, E, R>,
@@ -126,6 +170,28 @@ export const owner = <E, R>(
     },
   }))
 
+/** Explicit in-memory character adapter (tests and the independent cold oracle). */
+export const layerMemory = <E, R>(
+  owner: Layer.Layer<BrowserReplica.BoundOwner, E, R>,
+  characterId: string,
+) =>
+  BrowserReplica.layer(owner, {
+    name: "character",
+    definition: CharacterDefinition,
+    locals: memoryLocals(characterId),
+    handlers: Layer.merge(
+      Handlers.memoryMutationLayer,
+      Handlers.memoryQueryLayer,
+    ),
+    changes: Handlers.memoryChanges,
+  })
+
+/**
+ * Production character vertical. Structured character/outfit state is derived
+ * from the durable journal into the account projection; the Yjs document stays
+ * in memory. The account projection owner is shared with bookmarks and other
+ * characters of the same account.
+ */
 export const layer = <E, R>(
   owner: Layer.Layer<BrowserReplica.BoundOwner, E, R>,
   characterId: string,
@@ -133,25 +199,12 @@ export const layer = <E, R>(
   BrowserReplica.layer(owner, {
     name: "character",
     definition: CharacterDefinition,
-    locals: Layer.effect(
-      Local,
-      Effect.flatMap(Mutation.ClientWriter, (writer) =>
-        makeLocal((update) =>
-          writer.write(UpdateCharacterDocument, { characterId, update }),
-        ),
-      ),
-    ).pipe(Layer.provideMerge(Handlers.projectionLayer)),
-    handlers: Layer.merge(Handlers.mutationLayer, Handlers.queryLayer),
-    changes: Effect.map(Handlers.Projection, (state) =>
-      Stream.mergeAll(
-        [
-          Stream.as(SubscriptionRef.changes(state.character), undefined),
-          Stream.as(SubscriptionRef.changes(state.initialization), undefined),
-          Stream.as(state.outfits.changes, undefined),
-        ],
-        { concurrency: "unbounded" },
-      ),
+    locals: persistentLocals(characterId),
+    handlers: Layer.merge(
+      Handlers.persistentMutationLayer,
+      Handlers.persistentQueryLayer,
     ),
+    changes: Handlers.persistentChanges,
   })
 
 const isAuthenticationFailure = (error: unknown): boolean => {

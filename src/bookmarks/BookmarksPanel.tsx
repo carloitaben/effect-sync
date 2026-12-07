@@ -4,10 +4,7 @@ import * as AsyncResult from "effect/reactivity/AsyncResult"
 import { useMemo } from "react"
 import type { DirectoryRow } from "../directory/Directory.ts"
 import { SessionError } from "../replication/AccountProjection.ts"
-import {
-  ProjectionRepairRequired,
-  ProjectionResetPending,
-} from "../replication/ProjectionMaterializer.ts"
+import { ProjectionRepairRequired } from "../replication/ProjectionMaterializer.ts"
 import { describeCause, type AccountKey } from "../sync/ReplicaRuntime.ts"
 import { BookmarkRow, type Bookmark } from "./Bookmarks.ts"
 import { useBookmarks } from "./useBookmarks.ts"
@@ -52,7 +49,6 @@ type Recovery =
   | { readonly _tag: "Rebuild"; readonly guidance: string }
   /** A read/storage fault; the rows may be damaged but are not known stale. */
   | { readonly _tag: "Storage"; readonly guidance: string }
-  | { readonly _tag: "Blocked"; readonly guidance: string }
 
 const reload = (guidance: string): Recovery => ({ _tag: "Reload", guidance })
 
@@ -85,12 +81,6 @@ const classify = (cause: Cause.Cause<unknown>): Recovery => {
         return reload("Reload the page to reopen saved references.")
     }
   }
-  if (error instanceof ProjectionResetPending)
-    return {
-      _tag: "Blocked",
-      guidance:
-        "Saved references are waiting for a reset to finish. Reload the page to continue.",
-    }
   if (error instanceof ProjectionRepairRequired)
     return {
       _tag: "Rebuild",

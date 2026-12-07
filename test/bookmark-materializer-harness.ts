@@ -193,28 +193,6 @@ export const seedSibling = (
         namespace,
         schemaVersion: 1,
         revision: 7,
-        resetEpoch: 0,
-        resetPending: false,
-      })
-    }),
-  )
-
-/** Simulate the revision/epoch side of a completed local reset. */
-export const bumpResetCompletion = (
-  database: string,
-  namespace: string,
-): Effect.Effect<void> =>
-  withSchema(database, (qb) =>
-    Effect.gen(function* () {
-      const meta = (yield* qb
-        .from(ProjectionMetaTable.tableName)
-        .select()
-        .equals(namespace))[0]
-      if (meta === undefined) return yield* Effect.die("meta missing")
-      yield* qb.from(ProjectionMetaTable.tableName).upsert({
-        ...meta,
-        revision: meta.revision + 1,
-        resetEpoch: meta.resetEpoch + 1,
       })
     }),
   )

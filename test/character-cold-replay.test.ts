@@ -100,7 +100,7 @@ const open = (platform: CharacterReplica.ReplicaPlatform, cold = true) =>
           ),
         ).pipe(Layer.provide(owner))
     const context = yield* Layer.buildWithScope(
-      CharacterReplica.layer(bound, config.characterId),
+      CharacterReplica.layerMemory(bound, config.characterId),
       scope,
     )
     return { ...Context.get(context, CharacterReplica.Local), context, scope }

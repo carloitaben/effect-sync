@@ -31,15 +31,20 @@ export const characterRowHandler = (
   })
 
 /**
- * Make a read-only scalar projector for an existing identity. It owns only
- * in-memory EventRow state; the supplied entries are never appended to a journal.
+ * Make a read-only scalar projector for an existing identity. It starts from an
+ * explicit trusted seed (the existing server-authorized directory snapshot row,
+ * or None) and replays native EventRow set/patch/remove over it. The seed is
+ * never a journal entry, a previous overlay, or a merged projection. The
+ * supplied entries are never appended to a journal.
  */
 export const makeCharacterScalarProjector = Effect.fn(
   "CharacterScalarProjection.make",
-)(function* (identity: EventLog.Identity["Service"], characterId: string) {
-  const character = yield* SubscriptionRef.make<Option.Option<Character>>(
-    Option.none(),
-  )
+)(function* (
+  identity: EventLog.Identity["Service"],
+  characterId: string,
+  seed: Option.Option<Character>,
+) {
+  const character = yield* SubscriptionRef.make<Option.Option<Character>>(seed)
   const journal = yield* EventJournal.makeMemory
   const handlers = EventLog.group(CharacterEvents, (items) =>
     items

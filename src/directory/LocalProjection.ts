@@ -63,6 +63,7 @@ export const makeLocalProjectionReader = (
 
     const read = Effect.fn("LocalProjectionReader.read")(function* (
       characterId: string,
+      seed: Character | undefined,
     ) {
       const identity = yield* readExistingIdentity(storage, options.userId)
       if (identity === undefined) return { _tag: "NotCached" } as const
@@ -75,9 +76,10 @@ export const makeLocalProjectionReader = (
           })
           const address = resolveReplicaAddress(logicalDatabase, options)
           const database = address.database
+          const journalScope = yield* Scope.Scope
           const journalContext = yield* Layer.buildWithScope(
             platform.journal(database),
-            yield* Scope.Scope,
+            journalScope,
           ).pipe(
             Effect.mapError(
               (cause) =>
@@ -117,6 +119,7 @@ export const makeLocalProjectionReader = (
           const project = yield* makeCharacterScalarProjector(
             identity,
             characterId,
+            seed === undefined ? Option.none() : Option.some(seed),
           ).pipe(
             Effect.mapError(
               (cause) =>

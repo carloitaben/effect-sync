@@ -130,7 +130,7 @@ describe("replica remote lifecycle", () => {
         const { platform } = fixture
         const opened = yield* withScope(
           Layer.build(
-            CharacterReplica.layer(
+            CharacterReplica.layerMemory(
               CharacterReplica.owner(
                 Layer.succeed(BrowserReplica.Owner, {
                   userId: "alice",

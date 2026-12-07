@@ -1,11 +1,12 @@
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
-import type * as Option from "effect/Option"
+import * as Option from "effect/Option"
 import * as AsyncResult from "effect/reactivity/AsyncResult"
 import * as Atom from "effect/reactivity/Atom"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import {
+  type Character,
   ListOutfits,
   OutfitRow,
   ReadCharacter,
@@ -15,8 +16,9 @@ import {
   WriteCharacter,
   WriteOutfit,
 } from "../character/Character.ts"
+import { CharacterProjectionRuntime } from "../character/CharacterProjectionRuntime.ts"
 import type { Outfit } from "../character/Outfit.ts"
-import { characterForBootstrap } from "../directory/Client.ts"
+import { bootstrapCandidate } from "../directory/Client.ts"
 import * as DirectoryRuntime from "../directory/Runtime.ts"
 import * as BrowserReplica from "../replication/BrowserReplica.ts"
 import * as ReplicaAtom from "../replication/ReplicaAtom.ts"
@@ -91,6 +93,12 @@ const makeViews = <E>(
       CharacterReplica.Local.use((local) => local.recordScalarCommit),
     ),
     writeOutfit: graph.mutation(space, WriteOutfit),
+    /** Local derived-row rebuild; never a journal mutation or document reset. */
+    rebuildProjection: graph.runtime.fn<void>()(() =>
+      CharacterProjectionRuntime.use((runtime) => runtime.rebuild).pipe(
+        Effect.asVoid,
+      ),
+    ),
   }
 }
 
@@ -106,6 +114,7 @@ const make = <E>(
       ...views,
       config,
       doc: local.doc,
+      docStatsChanges: local.docStatsChanges,
       scalarCommits: local.scalarCommits,
       scalarCommitChanges: local.scalarCommitChanges,
     }
@@ -143,20 +152,61 @@ export const makeAtom = <E, DE>(
           authority: get.stream(options.authority),
           directories: get.stream(options.directory),
         })
+        // Keep the trusted directory candidate, but re-drive the seed while it
+        // is still None. A refused seed (for example a corrupt projection read
+        // before an explicit rebuild) is retried only on legitimate wakes:
+        // directory candidate changes or a structured projection commit/session
+        // change. No polling, sleep, reload, or automatic rebuild. The candidate
+        // is not cleared when a later snapshot prunes the character, so a stale
+        // seed after revocation is display-only: it is never journal authority
+        // or an auth grant, and editor writes still gate on `editorAccess`.
+        const candidate = yield* SubscriptionRef.make<Option.Option<Character>>(
+          Option.none(),
+        )
+        yield* Effect.forkScoped(
+          get.stream(options.directory).pipe(
+            Stream.filter(AsyncResult.isSuccess),
+            Stream.switchMap((result) =>
+              SubscriptionRef.changes(result.value.service.state).pipe(
+                Stream.filter((state) => state.snapshotKnown),
+                Stream.mapEffect((state) => {
+                  const chosen = bootstrapCandidate(state, characterId)
+                  const seed = chosen.display ?? chosen.snapshot
+                  return seed == null
+                    ? Effect.void
+                    : SubscriptionRef.set(candidate, Option.some(seed))
+                }),
+              ),
+            ),
+            Stream.runDrain,
+          ),
+        )
         yield* Effect.forkScoped(
           Effect.gen(function* () {
-            const directory = yield* get.result(options.directory)
-            yield* SubscriptionRef.changes(directory.service.state).pipe(
-              Stream.filter((state) => state.snapshotKnown),
-              Stream.take(1),
-              Stream.runForEach((state) => {
-                const character = characterForBootstrap(state, characterId)
-                return character == null
-                  ? Effect.void
-                  : local
-                      .bootstrapIfUninitialized(character)
-                      .pipe(Effect.asVoid)
-              }),
+            // Stop after the first accepted or legitimately refused seed. Only
+            // a failed read keeps this retryable; a base/removal refusal is
+            // final and must not turn directory changes into repeated reads.
+            let needSeed = true
+            yield* Stream.merge(
+              SubscriptionRef.changes(candidate).pipe(
+                Stream.map(() => undefined),
+              ),
+              local.projectionChanges,
+            ).pipe(
+              Stream.runForEach(() =>
+                Effect.gen(function* () {
+                  if (!needSeed) return
+                  const seed = yield* SubscriptionRef.get(local.seed)
+                  if (Option.isSome(seed)) {
+                    needSeed = false
+                    return
+                  }
+                  const trusted = yield* SubscriptionRef.get(candidate)
+                  if (Option.isNone(trusted)) return
+                  const result = yield* local.bootstrap(trusted.value)
+                  if (result !== "unavailable") needSeed = false
+                }),
+              ),
             )
           }),
         )

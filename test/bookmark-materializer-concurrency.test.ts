@@ -10,7 +10,6 @@ import type { ProjectionDomain } from "../src/replication/ProjectionMaterializer
 import { makeProjectionMaterializer } from "../src/replication/ProjectionMaterializer.ts"
 import {
   bookmark,
-  bumpResetCompletion,
   inspectMeta,
   inspectProgress,
   inspectRows,
@@ -97,19 +96,17 @@ describe("bookmark materializer revision fence", () => {
           release,
         } = yield* twoInstances("stale-apply")
         const a = yield* makeProjectionMaterializer({
-          account,
           owner: ownerA,
           journal: journalA,
           storeId,
-          resource: BookmarkStore,
+          binding: { parse: BookmarkStore.parse, resourceKey: account },
           domain: BookmarkProjectionDomain,
         })
         const b = yield* makeProjectionMaterializer({
-          account,
           owner: ownerB,
           journal: journalB,
           storeId,
-          resource: BookmarkStore,
+          binding: { parse: BookmarkStore.parse, resourceKey: account },
           domain: gatedDomain(entered, release),
         })
 
@@ -147,7 +144,7 @@ describe("bookmark materializer revision fence", () => {
   )
 
   it.live(
-    "stale rebuild cannot commit after a reset-completion revision and epoch bump",
+    "stale rebuild loses the revision CAS to a newer apply and retries",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -161,19 +158,17 @@ describe("bookmark materializer revision fence", () => {
             release,
           } = yield* twoInstances("stale-rebuild")
           const a = yield* makeProjectionMaterializer({
-            account,
             owner: ownerA,
             journal: journalA,
             storeId,
-            resource: BookmarkStore,
+            binding: { parse: BookmarkStore.parse, resourceKey: account },
             domain: BookmarkProjectionDomain,
           })
           const b = yield* makeProjectionMaterializer({
-            account,
             owner: ownerB,
             journal: journalB,
             storeId,
-            resource: BookmarkStore,
+            binding: { parse: BookmarkStore.parse, resourceKey: account },
             domain: gatedDomain(entered, release),
           })
 
@@ -185,14 +180,13 @@ describe("bookmark materializer revision fence", () => {
 
           yield* writeLocal(journalA, [BookmarkRow.set(bookmark("fox", 200))])
           expect((yield* a.apply).revision).toBe(2)
-          // A completed reset preserves derived rows but advances both fence
-          // fields; B's prepared batch still expects revision 1.
-          yield* bumpResetCompletion(projectionDatabase, namespace)
+          // B's prepared rebuild still expects revision 1, so its first commit
+          // loses the CAS; the retry re-derives from the newer journal.
 
           yield* Deferred.succeed(release, undefined)
           const bResult = yield* Fiber.join(bFiber)
           expect(bResult.rebuilt).toBe(true)
-          expect(bResult.revision).toBe(4)
+          expect(bResult.revision).toBe(3)
 
           expect(
             normalized(yield* inspectRows(projectionDatabase, namespace)),
@@ -207,9 +201,7 @@ describe("bookmark materializer revision fence", () => {
           expect(
             yield* inspectMeta(projectionDatabase, namespace),
           ).toMatchObject({
-            revision: 4,
-            resetEpoch: 1,
-            resetPending: false,
+            revision: 3,
           })
         }),
       ),

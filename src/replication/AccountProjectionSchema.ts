@@ -6,6 +6,7 @@ import {
 import * as Effect from "effect/Effect"
 import * as Schema from "effect/Schema"
 import { BookmarkProjectionTable } from "../bookmarks/BookmarkProjection.ts"
+import { CharacterProjectionTable } from "../character/CharacterProjection.ts"
 import { resolveReplicaAddress, type ReplicaScope } from "./ReplicaPlatform.ts"
 
 /**
@@ -28,9 +29,9 @@ export type ProjectionProgressRow = Schema.Schema.Type<
 >
 
 /**
- * One control row per resource: derived content schema version, durable
- * revision for the apply/reset fence, and the minimal reset state. There is no
- * row digest, generation registry, binding token, or diagnostic ledger.
+ * One control row per resource: derived content schema version and the durable
+ * revision that alone fences apply/rebuild. There is no reset state, row
+ * digest, generation registry, binding token, or diagnostic ledger.
  */
 export const ProjectionMetaTable = IndexedDbTable.make({
   name: "projection-meta",
@@ -38,8 +39,6 @@ export const ProjectionMetaTable = IndexedDbTable.make({
     namespace: Schema.String,
     schemaVersion: Schema.Int,
     revision: Schema.Int,
-    resetEpoch: Schema.Int,
-    resetPending: Schema.Boolean,
   }),
   keyPath: "namespace",
 })
@@ -48,20 +47,30 @@ export type ProjectionMetaRow = Schema.Schema.Type<
   typeof ProjectionMetaTable.tableSchema
 >
 
-/** Native version 1 of the fresh replacement account database. */
-export const AccountProjectionVersion = IndexedDbVersion.make(
+/** Native version 1: the bookmark projection and its control tables. */
+const AccountProjectionVersion1 = IndexedDbVersion.make(
   BookmarkProjectionTable,
   ProjectionProgressTable,
   ProjectionMetaTable,
 )
 
+/** Native version 2: the character/outfit journal projection, additive only. */
+export const AccountProjectionVersion = IndexedDbVersion.make(
+  BookmarkProjectionTable,
+  ProjectionProgressTable,
+  ProjectionMetaTable,
+  CharacterProjectionTable,
+)
+
 /**
- * All stores and indexes are created explicitly in the initial migration.
- * IndexedDB declares nothing by itself, so every add must be mirrored here or
- * in a later additive migration.
+ * All stores and indexes are created explicitly in the initial migration; the
+ * character resource is added by the only native migration. IndexedDB declares
+ * nothing by itself, so every table must be mirrored here or in a later
+ * additive migration. Existing bookmark rows, progress, and meta survive the
+ * upgrade untouched; no object store is wiped or transformed.
  */
 export const AccountProjectionSchema = IndexedDbDatabase.make(
-  AccountProjectionVersion,
+  AccountProjectionVersion1,
   (api) =>
     Effect.gen(function* () {
       yield* api.createObjectStore(BookmarkProjectionTable.tableName)
@@ -70,6 +79,11 @@ export const AccountProjectionSchema = IndexedDbDatabase.make(
       yield* api.createIndex(ProjectionProgressTable.tableName, "byNamespace")
       yield* api.createObjectStore(ProjectionMetaTable.tableName)
     }),
+).add(AccountProjectionVersion, (_from, toApi) =>
+  Effect.gen(function* () {
+    yield* toApi.createObjectStore(CharacterProjectionTable.tableName)
+    yield* toApi.createIndex(CharacterProjectionTable.tableName, "byNamespace")
+  }),
 )
 
 /**

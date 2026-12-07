@@ -73,28 +73,19 @@ export class ProjectionRepairRequired extends Data.TaggedError(
   override readonly message = `projection ${this.reason} requires an explicit local rebuild; the durable journal remains authoritative`
 }
 
-/** A reset fence exists, so reads and derived materialization are blocked. */
-export class ProjectionResetPending extends Data.TaggedError(
-  "ProjectionResetPending",
-)<{}> {
-  override readonly message =
-    "projection reset is pending; reads, applies, and derived rebuilds are blocked until the reset completes"
-}
-
-/** A static account/resource binding was wired to the wrong native namespace. */
+/** A static resource binding was wired to the wrong native namespace. */
 export class ProjectionBindingError extends Data.TaggedError(
   "ProjectionBindingError",
 )<{
   readonly storeId: string
-  readonly account: string
+  readonly resourceKey: string
 }> {
-  override readonly message = `projection namespace ${this.storeId} is not bound to account ${this.account}`
+  override readonly message = `projection namespace ${this.storeId} is not bound to resource ${this.resourceKey}`
 }
 
 export type ProjectionFailure =
   | ProjectionError
   | ProjectionRepairRequired
-  | ProjectionResetPending
   | SessionError
 
 class CasConflict extends Data.TaggedError("ProjectionCasConflict")<{}> {}
@@ -102,7 +93,6 @@ class CasConflict extends Data.TaggedError("ProjectionCasConflict")<{}> {}
 type Health =
   | { readonly _tag: "Healthy" }
   | { readonly _tag: "Repair"; readonly reason: ProjectionRepairReason }
-  | { readonly _tag: "ResetPending" }
 
 /** One resolved row operation produced by a domain's native EventRow adapter. */
 export type ProjectionRowOp<Row> =
@@ -111,6 +101,16 @@ export type ProjectionRowOp<Row> =
       readonly _tag: "patch"
       readonly key: string
       readonly fields: Partial<Row>
+    }
+  /**
+   * Resolve a nested row state from the current durable/staged row. The
+   * reducer runs outside the write transaction, so a domain can model a
+   * presence/removal state that a partial `patch` cannot express safely.
+   */
+  | {
+      readonly _tag: "modify"
+      readonly key: string
+      readonly reduce: (current: Row | undefined) => Row | undefined
     }
   | { readonly _tag: "remove"; readonly key: string }
 
@@ -240,11 +240,6 @@ const readProgressCount = (
 ): Effect.Effect<number, IndexedDbQueryBuilder.IndexedDbQueryError> =>
   progressTableOf(qb).count("byNamespace").equals(namespace)
 
-const resetGate = (meta: ProjectionMetaRow | undefined) =>
-  meta?.resetPending === true
-    ? Effect.fail(new ProjectionResetPending())
-    : Effect.void
-
 const requireSchema = (
   meta: ProjectionMetaRow | undefined,
   schemaVersion: number,
@@ -270,21 +265,27 @@ const progressRows = (
  * progress, and the monotonic revision in one native transaction.
  */
 export const makeProjectionMaterializer = <Row>(options: {
-  readonly account: string
   readonly owner: AccountProjection<AccountVersion>
   readonly journal: EventJournal.EventJournal["Service"]
   readonly storeId: EventLogMessage.StoreId
-  readonly resource: {
+  /**
+   * The resource this materializer is bound to: the account for private
+   * account journals (bookmarks), the character ID for per-character journals.
+   * The owning account is fixed by the composition root that supplies the
+   * per-account `owner`; no ambient account token is consulted here.
+   */
+  readonly binding: {
     readonly parse: (storeId: string) => string | undefined
+    readonly resourceKey: string
   }
   readonly domain: ProjectionDomain<Row>
 }): Effect.Effect<ProjectionMaterializer<Row>, ProjectionBindingError> =>
   Effect.gen(function* () {
     const namespace = String(options.storeId)
-    if (options.resource.parse(namespace) !== options.account)
+    if (options.binding.parse(namespace) !== options.binding.resourceKey)
       return yield* new ProjectionBindingError({
         storeId: namespace,
-        account: options.account,
+        resourceKey: options.binding.resourceKey,
       })
 
     const { owner, journal, domain, storeId } = options
@@ -321,7 +322,6 @@ export const makeProjectionMaterializer = <Row>(options: {
 
     const validateApplySnapshot = (snapshot: ControlSnapshot<Row>) =>
       Effect.gen(function* () {
-        yield* resetGate(snapshot.meta)
         yield* requireSchema(snapshot.meta, domain.schemaVersion)
         if (snapshot.meta !== undefined) return
         const known = yield* Ref.get(knownRevision)
@@ -346,6 +346,16 @@ export const makeProjectionMaterializer = <Row>(options: {
     > =>
       Effect.gen(function* () {
         const staged = new Map<string, Row | undefined>()
+        const currentRow = (
+          key: string,
+        ): Effect.Effect<Row | undefined, ProjectionFailure> =>
+          Effect.gen(function* () {
+            if (staged.has(key)) return staged.get(key)
+            if (mode === "empty") return undefined
+            // Affected-row reads happen outside the write transaction,
+            // protected by the revision captured in this attempt.
+            return yield* domain.readRow(handle.qb, namespace, key)
+          })
         for (const entry of entries) {
           const ops = yield* domain.prepare({
             storeId,
@@ -363,16 +373,7 @@ export const makeProjectionMaterializer = <Row>(options: {
                 break
               }
               case "patch": {
-                let current: Row | undefined
-                if (staged.has(op.key)) {
-                  current = staged.get(op.key)
-                } else if (mode === "empty") {
-                  current = undefined
-                } else {
-                  // Affected-row reads happen outside the write transaction,
-                  // protected by the revision captured in this attempt.
-                  current = yield* domain.readRow(handle.qb, namespace, op.key)
-                }
+                const current = yield* currentRow(op.key)
                 // A patch never creates a row; a missing row stays a no-op.
                 staged.set(
                   op.key,
@@ -380,6 +381,11 @@ export const makeProjectionMaterializer = <Row>(options: {
                     ? undefined
                     : ({ ...current, ...op.fields } as Row),
                 )
+                break
+              }
+              case "modify": {
+                const current = yield* currentRow(op.key)
+                staged.set(op.key, op.reduce(current))
                 break
               }
             }
@@ -405,13 +411,10 @@ export const makeProjectionMaterializer = <Row>(options: {
         handle.qb.withTransaction({ tables, mode: "readwrite" })(
           Effect.gen(function* () {
             const meta = yield* readMeta(handle.qb, namespace)
-            yield* resetGate(meta)
             // An explicit rebuild is the repair for a content-schema mismatch.
             if (!rebuilt) yield* requireSchema(meta, domain.schemaVersion)
-            if (
-              (meta?.revision ?? 0) !== snapshot.revision ||
-              (meta?.resetEpoch ?? 0) !== (snapshot.meta?.resetEpoch ?? 0)
-            )
+            // Revision CAS alone fences apply and rebuild against a newer peer.
+            if ((meta?.revision ?? 0) !== snapshot.revision)
               return yield* new CasConflict()
 
             if (rebuilt) {
@@ -431,8 +434,6 @@ export const makeProjectionMaterializer = <Row>(options: {
               namespace,
               schemaVersion: domain.schemaVersion,
               revision: nextRevision,
-              resetEpoch: meta?.resetEpoch ?? 0,
-              resetPending: false,
             })
             return nextRevision
           }),
@@ -459,8 +460,8 @@ export const makeProjectionMaterializer = <Row>(options: {
     const applyAttempt = (handle: Handle<AccountVersion>) =>
       Effect.gen(function* () {
         const snapshot = yield* readControl(handle)
-        yield* validateApplySnapshot(snapshot)
         const entries = yield* readJournal
+        yield* validateApplySnapshot(snapshot)
         const ordered = sortJournal(entries)
         const journalIds = new Set(ordered.map((entry) => entry.idString))
         const lost = snapshot.progress.find(
@@ -506,7 +507,6 @@ export const makeProjectionMaterializer = <Row>(options: {
     const rebuildAttempt = (handle: Handle<AccountVersion>) =>
       Effect.gen(function* () {
         const snapshot = yield* readControl(handle)
-        yield* resetGate(snapshot.meta)
         const entries = yield* readJournal
         const ordered = sortJournal(entries)
         const relevant = ordered.filter(domain.isRelevant)
@@ -545,9 +545,7 @@ export const makeProjectionMaterializer = <Row>(options: {
                 _tag: "Repair",
                 reason: error.reason,
               })
-            : error instanceof ProjectionResetPending
-              ? Ref.set(health, { _tag: "ResetPending" })
-              : Effect.void,
+            : Effect.void,
         ),
       )
 
@@ -604,10 +602,7 @@ export const makeProjectionMaterializer = <Row>(options: {
                     return yield* new ProjectionRepairRequired({
                       reason: current.reason,
                     })
-                  if (current._tag === "ResetPending")
-                    return yield* new ProjectionResetPending()
                   const meta = yield* readMeta(handle.qb, namespace)
-                  yield* resetGate(meta)
                   yield* requireSchema(meta, domain.schemaVersion)
                   const known = yield* Ref.get(knownRevision)
                   if (meta === undefined && known > 0)

@@ -18,7 +18,6 @@ import {
   ProjectionBindingError,
   ProjectionError,
   ProjectionRepairRequired,
-  ProjectionResetPending,
   makeProjectionMaterializer,
 } from "../src/replication/ProjectionMaterializer.ts"
 import {
@@ -266,8 +265,6 @@ describe("bookmark projection materializer", () => {
           expect(afterMeta).toMatchObject({
             schemaVersion: 1,
             revision: 2,
-            resetEpoch: 0,
-            resetPending: false,
           })
 
           expect(
@@ -281,7 +278,6 @@ describe("bookmark projection materializer", () => {
           expect(yield* inspectMeta(projectionDatabase, sibling)).toMatchObject(
             {
               revision: 7,
-              resetEpoch: 0,
             },
           )
 
@@ -370,37 +366,6 @@ describe("bookmark projection materializer", () => {
   )
 
   it.live(
-    "a pending reset gates reads, applies, and rebuilds without touching the journal",
-    () =>
-      Effect.scoped(
-        Effect.gen(function* () {
-          const { journal, projectionDatabase, materializer } =
-            yield* setup("reset-pending")
-          yield* writeLocal(journal, [BookmarkRow.set(bookmark("fox", 100))])
-          yield* materializer.apply
-          const meta = yield* inspectMeta(projectionDatabase, namespace)
-          if (meta === undefined) throw new Error("expected meta")
-          yield* setMeta(projectionDatabase, { ...meta, resetPending: true })
-          const journalIds = sortedIds(yield* journal.entries)
-
-          expect(
-            typedFailure(yield* Effect.exit(materializer.all)),
-          ).toBeInstanceOf(ProjectionResetPending)
-          expect(
-            typedFailure(yield* Effect.exit(materializer.apply)),
-          ).toBeInstanceOf(ProjectionResetPending)
-          expect(
-            typedFailure(yield* Effect.exit(materializer.rebuild)),
-          ).toBeInstanceOf(ProjectionResetPending)
-          expect(sortedIds(yield* journal.entries)).toEqual(journalIds)
-          expect(
-            normalized(yield* inspectRows(projectionDatabase, namespace)),
-          ).toEqual([{ characterId: "fox", createdAt: 100 }])
-        }),
-      ),
-  )
-
-  it.live(
     "a journal read failure is visible and never treated as an empty journal",
     () =>
       Effect.scoped(
@@ -475,11 +440,10 @@ describe("bookmark projection materializer", () => {
               }),
           }
           const materializer = yield* makeProjectionMaterializer({
-            account,
             owner,
             journal,
             storeId,
-            resource: BookmarkStore,
+            binding: { parse: BookmarkStore.parse, resourceKey: account },
             domain: failingDomain,
           })
           yield* writeLocal(journal, [
@@ -508,11 +472,10 @@ describe("bookmark projection materializer", () => {
         const failure = typedFailure(
           yield* Effect.exit(
             makeProjectionMaterializer({
-              account,
               owner,
               journal,
               storeId: BookmarkStore.make("bob"),
-              resource: BookmarkStore,
+              binding: { parse: BookmarkStore.parse, resourceKey: account },
               domain: BookmarkProjectionDomain,
             }),
           ),

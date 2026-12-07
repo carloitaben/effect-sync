@@ -10,7 +10,11 @@ import { UserPreferenceAssignment } from "../src/preferences/Preferences.ts"
 
 const fixture = Effect.gen(function* () {
   const identity = yield* EventLog.makeIdentity
-  const project = yield* makeCharacterScalarProjector(identity, "fox")
+  const project = yield* makeCharacterScalarProjector(
+    identity,
+    "fox",
+    Option.none(),
+  )
   const encodeCharacter = Schema.encodeSync(
     SchemaBinary.toCodec(CharacterRow.payload),
   )
@@ -42,13 +46,23 @@ const fixture = Effect.gen(function* () {
     "fox",
     encodeCharacter(CharacterRow.patch("fox", { name: "Vixen" }).payload),
   )
+  const projectSeeded = (seed: typeof row) =>
+    makeCharacterScalarProjector(identity, "fox", Option.some(seed))
+  const remove = entry(
+    EventJournal.makeEntryIdUnsafe({ msecs: 3000 }),
+    "CharacterRow.v1",
+    "fox",
+    encodeCharacter(CharacterRow.remove("fox").payload),
+  )
   return {
     identity,
     project,
+    projectSeeded,
     entry,
     row,
     set,
     patch,
+    remove,
     encodeCharacter,
     encodePreference,
   }
@@ -104,15 +118,66 @@ describe("character scalar projection", () => {
   it.live("remove leaves no row; empty history returns None", () =>
     Effect.gen(function* () {
       const f = yield* fixture
-      const removed = new EventJournal.Entry({
-        id: EventJournal.makeEntryIdUnsafe({ msecs: 3000 }),
-        event: "CharacterRow.v1",
-        primaryKey: "fox",
-        payload: f.encodeCharacter(CharacterRow.remove("fox").payload),
-      })
       expect(yield* f.project([])).toEqual(Option.none())
-      expect(yield* f.project([removed, f.set])).toEqual(Option.none())
+      expect(yield* f.project([f.remove, f.set])).toEqual(Option.none())
     }).pipe(Effect.provide(EventLogEncryption.layerSubtle)),
+  )
+
+  it.live(
+    "composes a patch-only journal over the explicit trusted snapshot seed",
+    () =>
+      Effect.gen(function* () {
+        const f = yield* fixture
+        const project = yield* f.projectSeeded(f.row)
+        const result = yield* project([f.patch])
+        expect(Option.getOrThrow(result)).toEqual({
+          ...f.row,
+          name: "Vixen",
+        })
+        const empty = yield* f.projectSeeded(f.row)
+        expect(Option.getOrThrow(yield* empty([]))).toEqual(f.row)
+      }).pipe(Effect.provide(EventLogEncryption.layerSubtle)),
+  )
+
+  it.live(
+    "a journal removal tombstones the seed and later patches do not resurrect it",
+    () =>
+      Effect.gen(function* () {
+        const f = yield* fixture
+        const project = yield* f.projectSeeded(f.row)
+        const resurrect = new EventJournal.Entry({
+          id: EventJournal.makeEntryIdUnsafe({ msecs: 4000 }),
+          event: "CharacterRow.v1",
+          primaryKey: "fox",
+          payload: f.encodeCharacter(
+            CharacterRow.patch("fox", { name: "Resurrected" }).payload,
+          ),
+        })
+        expect(yield* project([f.remove])).toEqual(Option.none())
+        expect(yield* project([f.remove, resurrect])).toEqual(Option.none())
+      }).pipe(Effect.provide(EventLogEncryption.layerSubtle)),
+  )
+
+  it.live(
+    "late older same-field patches lose to newer patches over the seed",
+    () =>
+      Effect.gen(function* () {
+        const f = yield* fixture
+        const project = yield* f.projectSeeded(f.row)
+        const older = new EventJournal.Entry({
+          id: EventJournal.makeEntryIdUnsafe({ msecs: 1500 }),
+          event: "CharacterRow.v1",
+          primaryKey: "fox",
+          payload: f.encodeCharacter(
+            CharacterRow.patch("fox", { name: "Older name" }).payload,
+          ),
+        })
+        const result = yield* project([f.patch, older])
+        expect(Option.getOrThrow(result)).toEqual({
+          ...f.row,
+          name: "Vixen",
+        })
+      }).pipe(Effect.provide(EventLogEncryption.layerSubtle)),
   )
 
   it.live("ignores document and preference events before decoding them", () =>

@@ -205,7 +205,7 @@ describe("replica definition services", () => {
       })
       const openCharacter = (id: string) =>
         Layer.buildWithScope(
-          CharacterReplica.layer(CharacterReplica.owner(owner, id), id),
+          CharacterReplica.layerMemory(CharacterReplica.owner(owner, id), id),
           scope,
         )
       const foxContext = yield* openCharacter("fox")

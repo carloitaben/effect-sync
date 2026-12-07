@@ -141,10 +141,9 @@ export const makeBookmarkProjection = (options: {
   ProjectionBindingError
 > =>
   makeProjectionMaterializer({
-    account: options.account,
     owner: options.owner,
     journal: options.journal,
     storeId: BookmarkStore.make(options.account),
-    resource: BookmarkStore,
+    binding: { parse: BookmarkStore.parse, resourceKey: options.account },
     domain: BookmarkProjectionDomain,
   })
