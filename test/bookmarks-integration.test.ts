@@ -36,7 +36,7 @@ const bookmarkPayload = Schema.encodeSync(
 const openBookmarkReplica = (userId: string, platform: ReplicaPlatform) =>
   Effect.gen(function* () {
     const graph = ReplicaAtom.make(
-      BookmarksReplica.layer(
+      BookmarksReplica.layerMemory(
         Layer.succeed(BrowserReplica.Owner, { userId, platform }),
       ),
     )

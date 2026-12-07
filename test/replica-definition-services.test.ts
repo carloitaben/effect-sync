@@ -190,7 +190,7 @@ describe("replica definition services", () => {
       const alicePreferences = yield* openPreferences("alice")
       const bobPreferences = yield* openPreferences("bob")
       const bookmarks = yield* Layer.buildWithScope(
-        BookmarksReplica.layer(
+        BookmarksReplica.layerMemory(
           Layer.succeed(BrowserReplica.Owner, { userId: "alice", platform }),
         ),
         scope,

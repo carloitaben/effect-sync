@@ -16,5 +16,8 @@ export function useBookmarks(account: AccountKey) {
     [graph, spaceId],
   )
   const [writeResult, write] = useAtom(mutation)
-  return { rows, writeResult, write }
+  const [rebuildResult, rebuild] = useAtom(
+    replicaAtoms.bookmarkRebuild(account),
+  )
+  return { rows, writeResult, write, rebuildResult, rebuild }
 }

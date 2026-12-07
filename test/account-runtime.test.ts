@@ -1,5 +1,6 @@
 import { RegistryProvider, useAtomValue } from "@effect/atom-react"
-import { describe, expect, it, vi } from "@effect/vitest"
+import { IndexedDb } from "@effect/platform-browser"
+import { beforeEach, describe, expect, it, vi } from "@effect/vitest"
 import * as Cause from "effect/Cause"
 import * as Context from "effect/Context"
 import * as Deferred from "effect/Deferred"
@@ -17,6 +18,7 @@ import { RpcClient, RpcSerialization } from "effect/rpc"
 import * as Schema from "effect/Schema"
 import * as Semaphore from "effect/Semaphore"
 import * as Stream from "effect/Stream"
+import { IDBKeyRange, indexedDB } from "fake-indexeddb"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import {
@@ -62,6 +64,35 @@ import {
 const aliceFoxConfig = { userId: "alice", characterId: "fox" }
 const aliceFoxDatabase = CharacterReplica.journalDatabase(aliceFoxConfig)
 import { check, eventually } from "./harness.ts"
+
+const fakeIndexedDb = Layer.succeed(
+  IndexedDb.IndexedDb,
+  IndexedDb.make({ indexedDB, IDBKeyRange }),
+)
+
+/** Inject the native factory explicitly; never rely on `window` in Node. */
+const makeTestAtoms = (platformFor: Parameters<typeof makeReplicaAtoms>[0]) =>
+  makeReplicaAtoms(platformFor, { indexedDb: fakeIndexedDb })
+
+// The account projection database is durable in fake-indexeddb across tests in
+// this file; clear it so account/resource lifecycle assertions start cold.
+beforeEach(async () => {
+  const databases = await indexedDB.databases()
+  await Promise.all(
+    databases
+      .filter((database) => database.name?.includes(":account-projection"))
+      .map(
+        (database) =>
+          new Promise<void>((resolve) => {
+            if (database.name === undefined) return resolve()
+            const request = indexedDB.deleteDatabase(database.name)
+            request.onsuccess = () => resolve()
+            request.onerror = () => resolve()
+            request.onblocked = () => resolve()
+          }),
+      ),
+  )
+})
 
 const serverUrl = "http://localhost:1"
 const bookmarkDate = new Date("2025-01-01T00:00:00.000Z")
@@ -481,7 +512,7 @@ describe("account-keyed replica atoms", () => {
   it.live("directory runtime receives the read-only journal port", () =>
     Effect.gen(function* () {
       const platform = localPlatform()
-      const atoms = makeReplicaAtoms(() => platform)
+      const atoms = makeTestAtoms(() => platform)
       const registry = AtomRegistry.make()
       const runtimeAtom = atoms.accountRuntime(
         accountKey({ serverUrl, userId: "alice" }),
@@ -511,7 +542,7 @@ describe("account-keyed replica atoms", () => {
     () =>
       Effect.gen(function* () {
         const platform = localPlatform()
-        const atoms = makeReplicaAtoms(() => platform)
+        const atoms = makeTestAtoms(() => platform)
         const account = { serverUrl, userId: "bookmark-user" }
         const registry = AtomRegistry.make()
         const bookmarks = atoms.bookmarks(account)
@@ -623,7 +654,7 @@ describe("account-keyed replica atoms", () => {
   it.live("a durable cross-tab hint refreshes the mounted bookmark query", () =>
     Effect.gen(function* () {
       const platform = localPlatform()
-      const atoms = makeReplicaAtoms(() => platform)
+      const atoms = makeTestAtoms(() => platform)
       const account = { serverUrl, userId: "bookmark-user" }
       const graph = atoms.bookmarks(account)
       const rows = graph.query(
@@ -682,7 +713,7 @@ describe("account-keyed replica atoms", () => {
           journalWriteGate,
           journalWriteStarted,
         })
-        const atoms = makeReplicaAtoms(() => platform)
+        const atoms = makeTestAtoms(() => platform)
         const account = { serverUrl, userId: "preferences-user" }
         const registry = AtomRegistry.make()
         const peer = AtomRegistry.make()
@@ -787,7 +818,7 @@ describe("account-keyed replica atoms", () => {
       Effect.gen(function* () {
         const platform = localPlatform({ failingDirectoryCache: true })
         yield* platform.seedCharacter("alice", "fox")
-        const atoms = makeReplicaAtoms(() => platform)
+        const atoms = makeTestAtoms(() => platform)
         const registry = AtomRegistry.make()
         const account = accountKey({ serverUrl, userId: "alice" })
         const rawKey = replicaKey({
@@ -851,7 +882,7 @@ describe("account-keyed replica atoms", () => {
         })
         yield* platform.seedCharacter("alice", "fox")
         seedDirectoryCache(platform, "alice")
-        const atoms = makeReplicaAtoms(() => platform)
+        const atoms = makeTestAtoms(() => platform)
         const registry = AtomRegistry.make()
         const account = accountKey({ serverUrl, userId: "alice" })
         const rawKey = replicaKey({
@@ -963,7 +994,7 @@ describe("account-keyed replica atoms", () => {
       yield* platform.seedCharacter("alice", "fox")
       platform.sessionValues.set(aliceFoxOfflineKey, "1")
       seedDirectoryCache(platform, "alice")
-      const atoms = makeReplicaAtoms(() => platform)
+      const atoms = makeTestAtoms(() => platform)
       const registry = AtomRegistry.make({
         defaultIdleTTL: 0,
         timeoutResolution: 10,
@@ -1156,7 +1187,7 @@ describe("account-keyed replica atoms", () => {
     () =>
       Effect.gen(function* () {
         const platform = localPlatform()
-        const atoms = makeReplicaAtoms(() => platform)
+        const atoms = makeTestAtoms(() => platform)
         const key = {
           serverUrl,
           userId: "alice",
@@ -1205,7 +1236,7 @@ describe("account-keyed replica atoms", () => {
       const platform = localPlatform()
       const key = aliceFoxOfflineKey
       platform.sessionValues.set(key, "1")
-      const atoms = makeReplicaAtoms(() => platform)
+      const atoms = makeTestAtoms(() => platform)
       const registry = AtomRegistry.make()
       const atom = atoms.characterReplica(
         replicaKey({ serverUrl, userId: "alice", characterId: "fox" }),
@@ -1231,7 +1262,7 @@ describe("account-keyed replica atoms", () => {
       const platform = localPlatform()
       yield* platform.seedCharacter("alice", "fox")
       yield* platform.seedCharacter("bob", "fox")
-      const atoms = makeReplicaAtoms(() => platform)
+      const atoms = makeTestAtoms(() => platform)
       const registry = AtomRegistry.make()
       const aliceAtom = atoms.characterReplica(
         replicaKey({ serverUrl, userId: "alice", characterId: "fox" }),
@@ -1281,7 +1312,7 @@ describe("account-keyed replica atoms", () => {
           aliceFoxRemoteIdKey,
           Base64.encode(testRemoteId),
         )
-        const atoms = makeReplicaAtoms(() => ({
+        const atoms = makeTestAtoms(() => ({
           ...platform,
           recoveryHints: Stream.fromPubSub(hints),
         }))
@@ -1443,7 +1474,7 @@ describe("account-keyed replica atoms", () => {
     () =>
       Effect.gen(function* () {
         const platform = localPlatform()
-        const atoms = makeReplicaAtoms(() => platform)
+        const atoms = makeTestAtoms(() => platform)
         const registry = AtomRegistry.make()
         yield* Effect.addFinalizer(() => disposeRegistry(registry))
         const rawKey = replicaKey({ ...aliceAccount, characterId: "fox" })
@@ -1510,14 +1541,16 @@ describe("account-keyed replica atoms", () => {
         expect(same.doc).toBe(doc)
         expect(same.character).toBe(query)
         expect(same.writeCharacter).toBe(command)
-        expect(platform.journalStarts).toHaveLength(3)
+        // Bookmarks now open the replica journal plus one lazy materializer
+        // connection to the same physical journal database.
+        expect(platform.journalStarts).toHaveLength(4)
         expect(new Set(platform.journalStarts).size).toBe(3)
         yield* eventually(check(() => expect(platform.protocolStarts).toBe(1)))
         yield* disposeRegistry(registry)
         yield* waitDestroyed(doc)
         yield* eventually(
           check(() => {
-            expect(platform.journalStops).toHaveLength(3)
+            expect(platform.journalStops).toHaveLength(4)
             expect(platform.protocolStops).toBe(1)
           }),
         )
@@ -1546,7 +1579,7 @@ describe("account-keyed replica atoms", () => {
         // The persisted overlay is already available; do not reconcile it with
         // the (deliberately empty) journal while checking trusted bootstrap.
         const readStarted = yield* Deferred.make<void>()
-        const atoms = makeReplicaAtoms(() => ({
+        const atoms = makeTestAtoms(() => ({
           ...platform,
           directoryJournal: () =>
             Layer.effect(
@@ -1614,7 +1647,7 @@ describe("account-keyed replica atoms", () => {
         const platform = localPlatform()
         const offlineKey = aliceFoxOfflineKey
         platform.sessionValues.set(offlineKey, "1")
-        const atoms = makeReplicaAtoms(() => platform)
+        const atoms = makeTestAtoms(() => platform)
         const registry = AtomRegistry.make()
         const rawKey = replicaKey({
           serverUrl,
@@ -1696,7 +1729,7 @@ describe("account-keyed replica atoms", () => {
     () =>
       Effect.gen(function* () {
         const platform = localPlatform()
-        const atoms = makeReplicaAtoms(() => platform)
+        const atoms = makeTestAtoms(() => platform)
         const registry = AtomRegistry.make()
         const atom = atoms.characterReplica(
           replicaKey({ serverUrl, userId: "alice", characterId: "fox" }),
@@ -1725,7 +1758,7 @@ describe("account-keyed replica atoms", () => {
         const platform = localPlatform()
         const key = aliceFoxOfflineKey
         platform.sessionValues.set(key, "1")
-        const atoms = makeReplicaAtoms(() => platform)
+        const atoms = makeTestAtoms(() => platform)
         const registry = AtomRegistry.make()
         const atom = atoms.characterReplica(
           replicaKey({ serverUrl, userId: "alice", characterId: "fox" }),
@@ -1750,7 +1783,7 @@ describe("account-keyed replica atoms", () => {
     Effect.gen(function* () {
       const alicePlatform = localPlatform()
       const bobPlatform = localPlatform()
-      const atoms = makeReplicaAtoms((account: AccountKey) =>
+      const atoms = makeTestAtoms((account: AccountKey) =>
         account.userId === "alice" ? alicePlatform : bobPlatform,
       )
       const aliceRegistry = AtomRegistry.make()
@@ -1786,7 +1819,7 @@ describe("account-keyed replica atoms", () => {
     Effect.gen(function* () {
       const platform = localPlatform()
       seedDirectoryCache(platform, "bob")
-      const atoms = makeReplicaAtoms(() => platform)
+      const atoms = makeTestAtoms(() => platform)
       const registry = AtomRegistry.make()
       const atom = atoms.characterReplica(
         replicaKey({ serverUrl, userId: "bob", characterId: "fox" }),
@@ -1832,7 +1865,7 @@ describe("account-keyed replica atoms", () => {
             awaitingCanonicalRevision: null,
           },
         ])
-        const atoms = makeReplicaAtoms(() => platform)
+        const atoms = makeTestAtoms(() => platform)
         const registry = AtomRegistry.make()
         const atom = atoms.characterReplica(
           replicaKey({ serverUrl, userId: "bob", characterId: "fox" }),
@@ -1867,7 +1900,7 @@ describe("account-keyed replica atoms", () => {
     () =>
       Effect.gen(function* () {
         const platform = localPlatform()
-        const atoms = makeReplicaAtoms(() => platform)
+        const atoms = makeTestAtoms(() => platform)
         const registry = AtomRegistry.make({
           defaultIdleTTL: 50,
           timeoutResolution: 10,
@@ -1887,7 +1920,7 @@ describe("account-keyed replica atoms", () => {
   it.live("a failing remote does not unload the local replica", () =>
     Effect.gen(function* () {
       const platform = localPlatform({ failingIdentity: true })
-      const atoms = makeReplicaAtoms(() => platform)
+      const atoms = makeTestAtoms(() => platform)
       const registry = AtomRegistry.make()
       const atom = atoms.characterReplica(
         replicaKey({ serverUrl, userId: "alice", characterId: "fox" }),
@@ -1904,7 +1937,7 @@ describe("account-keyed replica atoms", () => {
   it.live("a failing native key-value store fails replica initialization", () =>
     Effect.gen(function* () {
       const platform = localPlatform({ failingStorage: true })
-      const atoms = makeReplicaAtoms(() => platform)
+      const atoms = makeTestAtoms(() => platform)
       const registry = AtomRegistry.make()
       const atom = atoms.characterReplica(
         replicaKey({ serverUrl, userId: "alice", characterId: "fox" }),
@@ -1927,7 +1960,7 @@ describe("account-keyed replica atoms", () => {
   it.live("preferences identity remains in persistent native storage", () =>
     Effect.gen(function* () {
       const platform = localPlatform()
-      const atoms = makeReplicaAtoms(() => platform)
+      const atoms = makeTestAtoms(() => platform)
       const graph = atoms.preferences(aliceAccount)
       const values = graph.query(
         preferenceStoreIdFor(aliceAccount.userId),

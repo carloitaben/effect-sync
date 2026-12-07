@@ -1,4 +1,5 @@
 import { useAtomSet, useAtomSuspense, useAtomValue } from "@effect/atom-react"
+import { IndexedDb } from "@effect/platform-browser"
 import * as Cause from "effect/Cause"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
@@ -13,7 +14,13 @@ import { use, useEffect, useMemo } from "react"
 import { browser } from "react-dom"
 import type { PermissionStatus } from "../auth/PermissionStatus.ts"
 import * as BookmarksReplica from "../bookmarks/BookmarksReplica.ts"
+import * as BookmarksRuntime from "../bookmarks/BookmarksRuntime.ts"
 import * as DirectoryRuntime from "../directory/Runtime.ts"
+import { makeAccountProjection } from "../replication/AccountProjection.ts"
+import {
+  AccountProjectionSchema,
+  accountProjectionDatabase,
+} from "../replication/AccountProjectionSchema.ts"
 import * as BrowserReplica from "../replication/BrowserReplica.ts"
 import * as ReplicaAtom from "../replication/ReplicaAtom.ts"
 import {
@@ -57,6 +64,7 @@ export const accountJournalDatabase = (
 const makeAccountRuntime = (
   rawKey: string,
   platformFor: (account: AccountKey) => AccountReplicaPlatform,
+  indexedDb?: Layer.Layer<IndexedDb.IndexedDb>,
 ) =>
   Effect.gen(function* () {
     const account = decodeAccountKey(rawKey)
@@ -67,6 +75,17 @@ const makeAccountRuntime = (
       "disconnected",
     )
     const scope = yield* Effect.scope
+    // One lazy owner per account runtime. Construction never opens IndexedDB;
+    // the first persistent vertical read opens it. The native factory is
+    // passed explicitly by the composition root, never auto-detected.
+    const projection = yield* makeAccountProjection({
+      database: accountProjectionDatabase({
+        serverUrl: account.serverUrl,
+        userId: account.userId,
+      }),
+      schema: AccountProjectionSchema,
+      ...(indexedDb === undefined ? {} : { indexedDb }),
+    })
     const memoMap = yield* Layer.makeMemoMap
     const protocol = Layer.buildWithMemoMap(
       accountPlatform.protocol({
@@ -81,6 +100,7 @@ const makeAccountRuntime = (
       account,
       transport,
       protocol,
+      projection,
       platform: {
         ...platform,
         resolveAddress,
@@ -124,9 +144,13 @@ const accountGraphs = <Graph extends { readonly runtime: Atom.Atom<unknown> }>(
  */
 export const makeReplicaAtoms = (
   platformFor: (account: AccountKey) => AccountReplicaPlatform,
+  options?: { readonly indexedDb?: Layer.Layer<IndexedDb.IndexedDb> },
 ) => {
   const accountLayer = Atom.family((rawKey: string) =>
-    Layer.effect(AccountRuntime, makeAccountRuntime(rawKey, platformFor)),
+    Layer.effect(
+      AccountRuntime,
+      makeAccountRuntime(rawKey, platformFor, options?.indexedDb),
+    ),
   )
   const accountRuntime = Atom.family((rawKey: string) =>
     Atom.runtime(accountLayer(rawKey)),
@@ -139,6 +163,7 @@ export const makeReplicaAtoms = (
           userId: runtime.account.userId,
           platform: runtime.platform,
           options: { _tag: "AccountTransport", transport: runtime.transport },
+          projection: runtime.projection,
         }),
       ),
     ).pipe(Layer.provide(accountLayer(rawKey))),
@@ -174,6 +199,16 @@ export const makeReplicaAtoms = (
   const bookmarkGraph = accountGraphs((rawKey) =>
     ReplicaAtom.make(bookmarksLayer(rawKey)),
   )
+  // Narrow bookmark-local maintenance action: rebuilds only the resource's
+  // derived rows/progress from the durable journal. It is not a replicated
+  // event or a generic maintenance framework.
+  const bookmarkRebuild = Atom.family((rawKey: string) =>
+    bookmarkGraph(rawKey).runtime.fn<void>()(() =>
+      BookmarksRuntime.BookmarkProjectionRuntime.use(
+        (runtime) => runtime.rebuild,
+      ).pipe(Effect.asVoid),
+    ),
+  )
 
   const characterReplica = Atom.family((rawKey: string) => {
     const config = decodeReplicaKey(rawKey)
@@ -198,6 +233,8 @@ export const makeReplicaAtoms = (
     characterReplica,
     preferences: (account: AccountKey) => preferenceGraph(accountKey(account)),
     bookmarks: (account: AccountKey) => bookmarkGraph(accountKey(account)),
+    bookmarkRebuild: (account: AccountKey) =>
+      bookmarkRebuild(accountKey(account)),
     directory,
     editorAuthority,
     editorAccess,
@@ -205,8 +242,10 @@ export const makeReplicaAtoms = (
 }
 
 /** The browser app's single atom graph. Each account registry gets its own values. */
-export const replicaAtoms = makeReplicaAtoms((account) =>
-  BrowserPlatform.make(account.serverUrl),
+export const replicaAtoms = makeReplicaAtoms(
+  (account) => BrowserPlatform.make(account.serverUrl),
+  // The browser root supplies the native factory explicitly; tests inject one.
+  { indexedDb: IndexedDb.layerWindow },
 )
 
 export const describeCause = (cause: unknown): string => {

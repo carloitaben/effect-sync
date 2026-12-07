@@ -346,13 +346,6 @@ function LoadedDirectoryBookmarks(props: DirectoryBookmarksProps) {
   if (!AsyncResult.isSuccess(rows)) {
     return (
       <>
-        {AsyncResult.isFailure(rows) ? (
-          <p role="alert">
-            Could not open bookmarks: {describeCause(rows.cause)}
-          </p>
-        ) : (
-          <p role="status">Loading bookmarks…</p>
-        )}
         <DirectoryPanel
           rows={props.rows}
           query={props.query}
@@ -362,6 +355,12 @@ function LoadedDirectoryBookmarks(props: DirectoryBookmarksProps) {
           pendingIDs={props.pendingIDs}
           viewStatus={props.status}
           onRefresh={props.refresh}
+        />
+        {/* The panel owns the failure/reload/rebuild recovery affordance. */}
+        <BookmarksPanel
+          account={props.account}
+          rows={props.rows}
+          onSelect={props.select}
         />
       </>
     )
