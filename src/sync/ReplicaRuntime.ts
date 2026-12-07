@@ -21,6 +21,7 @@ import {
   makeDirectoryCacheService,
 } from "../directory/CacheService.ts"
 import * as DirectoryRuntime from "../directory/Runtime.ts"
+import { PreferenceProjectionRuntime } from "../preferences/PreferenceRuntime.ts"
 import { makeAccountProjection } from "../replication/AccountProjection.ts"
 import {
   AccountProjectionSchema,
@@ -232,6 +233,16 @@ export const makeReplicaAtoms = (
       ).pipe(Effect.asVoid),
     ),
   )
+  // Narrow preference-local maintenance action: rebuilds only the resource's
+  // derived assignment rows/progress from the durable journal. It is not a
+  // replicated event or a generic maintenance framework.
+  const preferenceRebuild = Atom.family((rawKey: string) =>
+    preferenceGraph(rawKey).runtime.fn<void>()(() =>
+      PreferenceProjectionRuntime.use((runtime) => runtime.rebuild).pipe(
+        Effect.asVoid,
+      ),
+    ),
+  )
 
   const characterReplica = Atom.family((rawKey: string) => {
     const config = decodeReplicaKey(rawKey)
@@ -259,6 +270,8 @@ export const makeReplicaAtoms = (
     bookmarks: (account: AccountKey) => bookmarkGraph(accountKey(account)),
     bookmarkRebuild: (account: AccountKey) =>
       bookmarkRebuild(accountKey(account)),
+    preferencesRebuild: (account: AccountKey) =>
+      preferenceRebuild(accountKey(account)),
     directory,
     editorAuthority,
     editorAccess,

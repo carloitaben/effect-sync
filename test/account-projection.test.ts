@@ -722,4 +722,34 @@ describe("lazy account projection owner", () => {
       }),
     ).toBe('account:["http://localhost:3000","alice"]:account-projection')
   })
+
+  it.live(
+    "one initial native version creates every current projection store at version 1",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const database = uniqueDatabase("fresh-stores")
+          const owner = yield* makeOwner(database, fakeIndexedDb)
+          const info = yield* owner.use((handle) =>
+            handle.qb.use((db) => ({
+              version: db.version,
+              stores: [...db.objectStoreNames].sort(),
+            })),
+          )
+          expect(info.version).toBe(1)
+          expect(info.stores).toEqual([
+            "bookmark-resource",
+            "character-resource",
+            "directory-cache",
+            "preference-resource",
+            "projection-meta",
+            "projection-progress",
+          ])
+          expect(AccountProjectionVersion.tables.size).toBe(6)
+          expect(
+            AccountProjectionVersion.tables.has("preference-resource"),
+          ).toBe(true)
+        }),
+      ),
+  )
 })

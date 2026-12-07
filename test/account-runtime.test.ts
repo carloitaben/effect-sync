@@ -44,6 +44,7 @@ import {
   makeDirectoryCache,
 } from "../src/directory/Cache.ts"
 import { DirectoryCacheTable } from "../src/directory/Cache.ts"
+import { PreferenceProjectionTable } from "../src/preferences/PreferenceProjection.ts"
 import {
   preferenceStoreIdFor,
   ReadPreferences,
@@ -77,10 +78,11 @@ import {
   replicaKey,
   useReplicaState,
 } from "../src/sync/ReplicaRuntime.ts"
+import { withSchema } from "./bookmark-materializer-harness.ts"
+import { check, eventually } from "./harness.ts"
 
 const aliceFoxConfig = { userId: "alice", characterId: "fox" }
 const aliceFoxDatabase = CharacterReplica.journalDatabase(aliceFoxConfig)
-import { check, eventually } from "./harness.ts"
 
 const fakeIndexedDb = Layer.succeed(
   IndexedDb.IndexedDb,
@@ -391,6 +393,11 @@ const localPlatform = (options?: {
         return journal === undefined
           ? Effect.succeed(0)
           : Effect.map(journal.entries, (entries) => entries.length)
+      }),
+    journalEntriesFor: (database: string) =>
+      Effect.suspend(() => {
+        const journal = nativeJournals.get(database)
+        return journal === undefined ? Effect.succeed([]) : journal.entries
       }),
     acknowledgeCharacter: (userId: string, characterId: string) =>
       journalFor(
@@ -949,6 +956,85 @@ describe("account-keyed replica atoms", () => {
             expect(AsyncResult.isSuccess(next.get(write))).toBe(true)
           }),
         )
+      }),
+  )
+
+  it.live(
+    "persistent preferences commit locally, store only explicit assignments, and add no directory pending mark",
+    () =>
+      Effect.gen(function* () {
+        const platform = localPlatform()
+        const atoms = makeTestAtoms(() => platform)
+        const account = { serverUrl, userId: "preferences-persistent-user" }
+        const registry = AtomRegistry.make()
+        yield* Effect.addFinalizer(() => disposeRegistry(registry))
+        const graph = atoms.preferences(account)
+        const spaceId = preferenceStoreIdFor(account.userId)
+        const values = graph.query(spaceId, ReadPreferences)(undefined)
+        const write = graph.mutation(spaceId, WritePreference)
+        registry.mount(values)
+        expect(yield* waitReplica(registry, values)).toEqual(
+          userPreferenceDefaults,
+        )
+
+        registry.set(
+          write,
+          UserPreferenceAssignment.set({
+            setting: "showMatureContent",
+            value: true,
+          }).payload,
+        )
+        yield* AtomRegistry.getResult(registry, write, {
+          suspendOnWaiting: true,
+        })
+        const mature = { ...userPreferenceDefaults, showMatureContent: true }
+        yield* eventually(
+          check(() => expect(atomValue(registry, values)).toEqual(mature)),
+        )
+
+        const database = accountJournalDatabase(
+          account,
+          preferencesJournalDatabaseFor(account.userId),
+        )
+        const entries = yield* platform.journalEntriesFor(database)
+        expect(entries).toHaveLength(1)
+        expect(entries[0]).toMatchObject({
+          event: UserPreferenceAssignment.tag,
+          primaryKey: "showMatureContent",
+        })
+
+        // One account projection database, one explicit assignment row, and no
+        // default rows for the two untouched settings.
+        const projectionDatabase = accountProjectionDatabase(account)
+        const rows = yield* withSchema(projectionDatabase, (qb) =>
+          qb
+            .from(PreferenceProjectionTable.tableName)
+            .select("byNamespace")
+            .equals(String(spaceId)),
+        )
+        expect(rows).toEqual([
+          {
+            namespace: String(spaceId),
+            setting: "showMatureContent",
+            value: true,
+          },
+        ])
+        const databases = yield* Effect.promise(() => indexedDB.databases())
+        expect(
+          databases.filter((candidate) =>
+            candidate.name?.includes(":account-projection"),
+          ),
+        ).toHaveLength(1)
+
+        // A preference flag write never marks the active character pending.
+        const cache = yield* readDirectoryCache(account.userId)
+        expect(cache.overlays).toEqual([])
+
+        const reopened = AtomRegistry.make()
+        yield* Effect.addFinalizer(() => disposeRegistry(reopened))
+        const reopenedValues = graph.query(spaceId, ReadPreferences)(undefined)
+        reopened.mount(reopenedValues)
+        expect(yield* waitReplica(reopened, reopenedValues)).toEqual(mature)
       }),
   )
 
@@ -1810,18 +1896,18 @@ describe("account-keyed replica atoms", () => {
         expect(same.doc).toBe(doc)
         expect(same.character).toBe(query)
         expect(same.writeCharacter).toBe(command)
-        // The character replica, its projection materializer, the directory
-        // reader, and the bookmark materializer share three physical journal
-        // databases; the character projection adds one lazy start on the same
-        // character database.
-        expect(platform.journalStarts).toHaveLength(5)
+        // The character replica, its projection materializer, and the
+        // bookmark/preference replicas plus their materializers share three
+        // physical journal databases (preferences, bookmarks, character); the
+        // projection materializers add one lazy start each on those databases.
+        expect(platform.journalStarts).toHaveLength(6)
         expect(new Set(platform.journalStarts).size).toBe(3)
         yield* eventually(check(() => expect(platform.protocolStarts).toBe(1)))
         yield* disposeRegistry(registry)
         yield* waitDestroyed(doc)
         yield* eventually(
           check(() => {
-            expect(platform.journalStops).toHaveLength(5)
+            expect(platform.journalStops).toHaveLength(6)
             expect(platform.protocolStops).toBe(1)
           }),
         )

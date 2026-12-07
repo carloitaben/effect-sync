@@ -8,6 +8,7 @@ import * as Schema from "effect/Schema"
 import { BookmarkProjectionTable } from "../bookmarks/BookmarkProjection.ts"
 import { CharacterProjectionTable } from "../character/CharacterProjection.ts"
 import { DirectoryCacheTable } from "../directory/Cache.ts"
+import { PreferenceProjectionTable } from "../preferences/PreferenceProjection.ts"
 import { resolveReplicaAddress, type ReplicaScope } from "./ReplicaPlatform.ts"
 
 /**
@@ -50,9 +51,9 @@ export type ProjectionMetaRow = Schema.Schema.Type<
 
 /**
  * Native version 1: every current store — bookmarks, progress, meta, the
- * character/outfit journal projection, and the directory cache singleton. This
- * is a fresh local demo, so there is one initial schema with no previous
- * version to upgrade from.
+ * character/outfit journal projection, the directory cache singleton, and
+ * explicit preference assignments. This is a fresh local demo, so there is one
+ * initial schema with no previous version to upgrade from.
  */
 export const AccountProjectionVersion = IndexedDbVersion.make(
   BookmarkProjectionTable,
@@ -60,6 +61,7 @@ export const AccountProjectionVersion = IndexedDbVersion.make(
   ProjectionMetaTable,
   CharacterProjectionTable,
   DirectoryCacheTable,
+  PreferenceProjectionTable,
 )
 
 /**
@@ -81,6 +83,8 @@ export const AccountProjectionSchema = IndexedDbDatabase.make(
       yield* api.createObjectStore(CharacterProjectionTable.tableName)
       yield* api.createIndex(CharacterProjectionTable.tableName, "byNamespace")
       yield* api.createObjectStore(DirectoryCacheTable.tableName)
+      yield* api.createObjectStore(PreferenceProjectionTable.tableName)
+      yield* api.createIndex(PreferenceProjectionTable.tableName, "byNamespace")
     }),
 )
 

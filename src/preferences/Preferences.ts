@@ -15,7 +15,10 @@ export type UserPreferenceSetting = typeof UserPreferenceSetting.Type
 
 const PreferenceValues = Schema.Record(UserPreferenceSetting, Schema.Boolean)
 
-export const userPreferenceDefaults: typeof PreferenceValues.Type = {
+/** The full preference record a read returns: persisted assignments over defaults. */
+export type PreferenceValues = typeof PreferenceValues.Type
+
+export const userPreferenceDefaults: PreferenceValues = {
   showMatureContent: false,
   blurSensitiveImages: true,
   showUnlistedCharacters: false,

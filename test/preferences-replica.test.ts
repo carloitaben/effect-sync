@@ -113,7 +113,7 @@ const withScope = <A, E, R>(effect: Effect.Effect<A, E, R | Scope.Scope>) =>
 const openPreferences = (userId: string, platform: ReplicaPlatform) =>
   Effect.gen(function* () {
     const context = yield* Layer.build(
-      PreferencesReplica.layer(
+      PreferencesReplica.layerMemory(
         Layer.succeed(BrowserReplica.Owner, { userId, platform }),
       ),
     )

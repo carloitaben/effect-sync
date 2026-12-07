@@ -176,7 +176,7 @@ describe("replica definition services", () => {
       const scope = yield* Scope.make()
       const openPreferences = (userId: string) =>
         Layer.buildWithScope(
-          PreferencesReplica.layer(
+          PreferencesReplica.layerMemory(
             Layer.succeed(BrowserReplica.Owner, { userId, platform }),
           ),
           scope,
