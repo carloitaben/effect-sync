@@ -12,13 +12,16 @@ import * as Scope from "effect/Scope"
 import type * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import { ProjectionDatabase } from "./browser/AccountProjection.ts"
-import type { AccountProjection } from "./browser/AccountProjection.ts"
 import * as Definition from "./Definition.ts"
 import { replayNothing } from "./JournalReplay.ts"
 import * as Mutation from "./Mutation.ts"
-import type { ProjectionRuntimeShape } from "./projection/ProjectionRuntime.ts"
+import type {
+  ProjectionDefinition,
+  ProjectionService,
+} from "./projection/Projection.ts"
 import * as Query from "./Query.ts"
 import * as Replica from "./Replica.ts"
+import type { ReplicaResource } from "./ReplicaDescriptor.ts"
 import type { ReplicaPlatform } from "./ReplicaPlatform.ts"
 
 export class Owner extends Context.Service<
@@ -455,76 +458,82 @@ export function layer<
     : layerWithLocals(owner, options, options.locals)
 }
 
-/**
- * The durable half of a persistent vertical: the typed service key its
- * handlers, queries and locals observe, plus how to build that runtime from the
- * account's projection capability and the bound owner.
- *
- * `persistent` acquires `ProjectionDatabase<Version>` itself, so a missing
- * projection capability is a compile-time requirement instead of a runtime
- * branch and no vertical repeats the owner lookup.
- */
+/** The ordinary declarations a persistent feature supplies. */
 export interface PersistentOptions<
-  M extends NativeMutation,
-  Q extends Query.Any,
+  Version extends IndexedDbVersion.AnyWithProps,
+  Name extends string,
   HS,
   HE,
   HR,
-  I,
   Row,
+  R,
+> {
+  /** Replica name; also the exact identity key `${name}-eventlog-identity:${userId}`. */
+  readonly name: string
+  /** Provides the logical journal database and the store ID binding. */
+  readonly descriptor: { readonly resource: ReplicaResource }
+  /** The feature's settled projection definition. */
+  readonly projection: ProjectionDefinition<Version, Name, Row, R>
+  readonly handlers: Layer.Layer<HS, HE, HR>
+  /** Event compaction installed in the native replica, unchanged. */
+  readonly compaction: Layer.Layer<never, never, EventLog.Registry>
+}
+
+/** The specialized declarations for a persistent feature with a bound owner. */
+export interface PersistentResourceOptions<
   Version extends IndexedDbVersion.AnyWithProps,
-  RE = never,
-  R2 = never,
-  LE2 = never,
-  LR2 = never,
+  Name extends string,
+  HS,
+  HE,
+  HR,
+  Row,
+  R,
   ER = never,
   RR = never,
+  LS = never,
+  LE = never,
+  LR = never,
+  LE2 = never,
+  LR2 = never,
 > {
   readonly name: string
-  readonly definition: {
-    readonly mutations: ReadonlyArray<M>
-    readonly queries: ReadonlyArray<Q>
-  }
-  readonly runtime: {
-    readonly service: Context.Key<I, ProjectionRuntimeShape<Row>>
-    /** Build the runtime; it keeps its own typed error and requirement channels. */
-    readonly make: (options: {
-      readonly account: string
-      readonly owner: AccountProjection<Version>
-      readonly platform: ReplicaPlatform
-    }) => Effect.Effect<ProjectionRuntimeShape<Row>, RE, R2>
-  }
+  /** The feature's settled projection definition. */
+  readonly projection: ProjectionDefinition<Version, Name, Row, R>
   readonly handlers: Layer.Layer<HS, HE, HR>
   /**
-   * Override the journal-first lifecycle. The default is a no-op `afterApply`
-   * and an `afterWrite` that awaits the projection runtime's materialization.
+   * Feature-local services built before the native replica opens. They may use
+   * the projection service; `Mutation.ClientWriter` is provided to them. Pass
+   * `Layer.empty` when a feature has none.
    */
+  readonly locals: Layer.Layer<LS, LE, LR>
+  /** Override the journal-first lifecycle. */
   readonly lifecycle?: Layer.Layer<Mutation.ClientLifecycle, LE2, LR2>
-  /**
-   * Coarse invalidation stream; defaults to the projection runtime's own
-   * committed/journal/session stream.
-   */
+  /** Coarse invalidation stream; defaults to the projection's own stream. */
   readonly changes?: Effect.Effect<Stream.Stream<void>, ER, RR>
-  /** Journal entries replayed into memory. Persistent verticals default to none. */
+  /** Journal entries replayed into memory. Defaults to none. */
   readonly replay?: Replica.ReplaySelection
 }
 
 /**
- * Common composition for a persistent vertical. It builds the durable
- * projection runtime, wires the journal-first `ClientLifecycle` and coarse
- * change stream, and leaves the native replica entrypoint (`layer`) unchanged.
+ * Compose a persistent vertical from its settled projection and the bound
+ * owner's journal resource. The account owner, store binding, projection
+ * service, journal-first lifecycle, and default coarse changes stream are
+ * derived from `BoundOwner.config`, so every persistent vertical shares one
+ * construction. Specialized verticals supply their explicit locals/lifecycle
+ * escape hatches; ordinary verticals delegate here with an account binding.
  *
- * `locals` is always explicit (pass `Layer.empty` when a vertical has none);
- * the runtime service and `ClientWriter` are provided to it. The character
- * vertical uses it for its Yjs document and directory cache hook.
+ * The resulting layer requires the bound owner's own services (the generic
+ * `BrowserReplica.Owner` for account bindings), the one checked
+ * `ProjectionDatabase` capability, and the feature's own channels; the
+ * projection's decoding services (R) pass through untouched.
  *
- * The caller supplies only what is genuinely vertical-specific: its definition,
- * runtime service, handlers, and locals. `afterApply` never materializes,
- * because it runs before the journal commit; only `afterWrite` may await the
- * projection, and that failure is visible on the next read rather than
- * rejecting the committed mutation.
+ * Construction is memoized by the enclosing memo map, which keys layers by
+ * identity. A caller that reuses one `boundOwner` value for several accounts
+ * must therefore add its own freshness boundary or construct a new owner layer
+ * per resource; `persistent` wraps the ordinary account binding in
+ * `Layer.fresh` for exactly this reason.
  */
-export const persistent = <
+export const persistentResource = <
   E,
   R,
   M extends NativeMutation,
@@ -532,46 +541,56 @@ export const persistent = <
   HS,
   HE,
   HR,
-  I,
-  Row,
   Version extends IndexedDbVersion.AnyWithProps,
-  RE = never,
-  R2 = never,
+  Name extends string,
+  Row,
+  R0,
+  ER = never,
+  RR = never,
   LS = never,
   LE = never,
   LR = never,
   LE2 = never,
   LR2 = never,
-  ER = never,
-  RR = never,
 >(
-  owner: Layer.Layer<BoundOwner, E, R>,
-  options: PersistentOptions<
-    M,
-    Q,
+  boundOwner: Layer.Layer<BoundOwner, E, R>,
+  definition: {
+    readonly mutations: ReadonlyArray<M>
+    readonly queries: ReadonlyArray<Q>
+  },
+  options: PersistentResourceOptions<
+    Version,
+    Name,
     HS,
     HE,
     HR,
-    I,
     Row,
-    Version,
-    RE,
-    R2,
-    LE2,
-    LR2,
+    R0,
     ER,
-    RR
-  > & { readonly locals: Layer.Layer<LS, LE, LR> },
+    RR,
+    LS,
+    LE,
+    LR,
+    LE2,
+    LR2
+  >,
 ) => {
   const runtimeLayer = Layer.effect(
-    options.runtime.service,
+    options.projection.service,
     Effect.gen(function* () {
       const bound = yield* BoundOwner
-      const owner = yield* ProjectionDatabase<Version>()
-      return yield* options.runtime.make({
-        account: bound.account.userId,
-        owner,
+      const database = yield* ProjectionDatabase
+      return yield* options.projection.build({
+        database,
         platform: bound.account.platform,
+        journalDatabase: bound.config.resource.journalDatabase(
+          bound.config.resourceKey,
+        ),
+        storeId: bound.config.resource.make(bound.config.resourceKey),
+        binding: {
+          parse: bound.config.resource.parse,
+          resourceKey: bound.config.resourceKey,
+        },
       })
     }),
   )
@@ -580,19 +599,25 @@ export const persistent = <
     const withLocals = Layer.provideMerge(options.locals, runtimeServices)
     return Layer.flatMap(withLocals, (localsContext) => {
       const localsContextLayer = Layer.succeedContext(localsContext)
-      const lifecycle =
-        options.lifecycle ??
-        Layer.effect(
-          Mutation.ClientLifecycle,
-          Effect.succeed({
-            afterApply: () => Effect.void,
-            // The journal commit already succeeded. Awaiting materialization
-            // must never fail the mutation; storage failure surfaces on the
-            // next read and through the runtime's change stream.
-            afterWrite: () =>
-              Context.get(runtimeContext, options.runtime.service).afterWrite,
-          }),
-        )
+      const lifecycle: Layer.Layer<
+        Mutation.ClientLifecycle,
+        LE2,
+        LR2 | ProjectionService<Name, Row>
+      > =
+        options.lifecycle === undefined
+          ? Layer.effect(
+              Mutation.ClientLifecycle,
+              Effect.succeed({
+                afterApply: () => Effect.void,
+                // The journal commit already succeeded. Awaiting materialization
+                // must never fail the mutation; storage failure surfaces on the
+                // next read and through the projection's change stream.
+                afterWrite: () =>
+                  Context.get(runtimeContext, options.projection.service)
+                    .afterWrite,
+              }),
+            )
+          : options.lifecycle
       return Layer.merge(
         localsContextLayer,
         lifecycle.pipe(Layer.provide(localsContextLayer)),
@@ -602,12 +627,13 @@ export const persistent = <
   const changes: Effect.Effect<
     Stream.Stream<void>,
     ER,
-    RR | I
-  > = options.changes ??
-  Effect.map(options.runtime.service, (runtime) => runtime.changes)
-  return layer(owner, {
+    RR | ProjectionService<Name, Row>
+  > = options.changes === undefined
+    ? Effect.map(options.projection.service, (projection) => projection.changes)
+    : options.changes
+  return layer(boundOwner, {
     name: options.name,
-    definition: options.definition,
+    definition,
     handlers: options.handlers,
     locals: withRuntime,
     changes,
@@ -615,4 +641,66 @@ export const persistent = <
     // not replay them into memory. Volatile tags stay an explicit override.
     replay: options.replay ?? replayNothing,
   })
+}
+
+/**
+ * Compose an ordinary persistent vertical from settled feature declarations.
+ * The account resource, store binding, projection service, journal-first
+ * lifecycle, and default coarse changes stream are built here, so a vertical
+ * supplies only its definition/descriptor/projection/handlers/compaction.
+ *
+ * The resulting layer requires the generic `BrowserReplica.Owner` and the one
+ * checked `ProjectionDatabase` capability; the projection's decoding services
+ * (R) and handler/compaction channels pass through untouched. Specialized
+ * configuration (controlled identity/sync policy, cold document compaction,
+ * custom locals, document-only replay, structured-only `afterWrite`) uses
+ * `persistentResource` with an explicit bound owner.
+ */
+export const persistent = <
+  Version extends IndexedDbVersion.AnyWithProps,
+  M extends NativeMutation,
+  Q extends Query.Any,
+  HS,
+  HE,
+  HR,
+  Row,
+  R,
+  Name extends string = string,
+>(
+  definition: {
+    readonly mutations: ReadonlyArray<M>
+    readonly queries: ReadonlyArray<Q>
+  },
+  options: PersistentOptions<Version, Name, HS, HE, HR, Row, R>,
+) => {
+  const boundOwner = Layer.effect(
+    BoundOwner,
+    Effect.map(Owner, (account) =>
+      makeBoundOwner(account, {
+        resource: options.descriptor.resource,
+        resourceKey: account.userId,
+        identityStorageKey: `${options.name}-eventlog-identity:${account.userId}`,
+        compaction: options.compaction,
+        syncPolicy: { _tag: "AlwaysOnline" },
+      }),
+    ),
+  )
+  // An ordinary vertical is declared once per feature module, but its bound
+  // owner is read from the environment per build. A shared memo map keys
+  // layers by identity, so without a freshness boundary the first account's
+  // bound owner, projection service, and journal would be served to every
+  // later account. `Layer.fresh` builds only this vertical in a new memo map:
+  // the feature's own services rebind per build, while the provided `Owner`
+  // and `ProjectionDatabase` layers stay memoized by the caller's map, so one
+  // owner, socket, and database is still shared per account. Specialized
+  // `persistentResource` callers own their explicit bound-owner subgraph and
+  // already construct a fresh layer per resource, so they are not wrapped.
+  return Layer.fresh(
+    persistentResource(boundOwner, definition, {
+      name: options.name,
+      projection: options.projection,
+      handlers: options.handlers,
+      locals: Layer.empty,
+    }),
+  )
 }

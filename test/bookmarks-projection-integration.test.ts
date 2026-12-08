@@ -24,7 +24,7 @@ import {
   accountKey,
   makeReplicaAtoms,
 } from "../src/app/AppRuntime.ts"
-import { BookmarkProjectionVersion } from "../src/bookmarks/BookmarkProjection.ts"
+import { BookmarkProjection } from "../src/bookmarks/BookmarkProjection.ts"
 import {
   BookmarkRow,
   ReadBookmarks,
@@ -34,9 +34,9 @@ import {
 } from "../src/bookmarks/Bookmarks.ts"
 import { BookmarksDescriptor } from "../src/bookmarks/BookmarksDescriptor.ts"
 import * as BookmarksReplica from "../src/bookmarks/BookmarksReplica.ts"
-import * as BookmarksRuntime from "../src/bookmarks/BookmarksRuntime.ts"
 import {
   makeAccountProjection,
+  makeProjectionDatabase,
   ProjectionDatabase,
   type AccountProjection,
 } from "../src/replication/browser/AccountProjection.ts"
@@ -207,18 +207,15 @@ const encodeBookmark = Schema.encodeSync(
 
 const projectionLayer = (
   projection: AccountProjection<typeof AccountProjectionVersion>,
-) =>
-  Layer.succeed(
-    ProjectionDatabase<typeof BookmarkProjectionVersion>(),
-    projection,
-  )
+) => Layer.succeed(ProjectionDatabase, makeProjectionDatabase(projection))
 
 const openAtomGraph = (
   owner: BrowserReplica.Owner["Service"],
   projection: AccountProjection<typeof AccountProjectionVersion>,
 ) => {
   const graph = ReplicaAtom.make(
-    BookmarksReplica.layer(Layer.succeed(BrowserReplica.Owner, owner)).pipe(
+    BookmarksReplica.layer.pipe(
+      Layer.provide(Layer.succeed(BrowserReplica.Owner, owner)),
       Layer.provide(projectionLayer(projection)),
     ),
   )
@@ -644,14 +641,11 @@ describe("persistent bookmark vertical", () => {
       const replicaScope = yield* Scope.make()
       yield* Effect.addFinalizer(() => Scope.close(replicaScope, Exit.void))
       const context = yield* Layer.buildWithScope(
-        BookmarksReplica.layer(Layer.succeed(BrowserReplica.Owner, owner)).pipe(
+        BookmarksReplica.layer.pipe(
+          Layer.provide(Layer.succeed(BrowserReplica.Owner, owner)),
           Layer.provide(projectionLayer(projection)),
         ),
         replicaScope,
-      )
-      const runtime = Context.get(
-        context,
-        BookmarksRuntime.BookmarkProjectionRuntime,
       )
       const space = yield* Context.get(context, BrowserReplica.Service).space(
         BookmarksDescriptor.resource.make(account.userId),
@@ -667,14 +661,14 @@ describe("persistent bookmark vertical", () => {
         ).database,
       )
       const before = yield* journal.entries
-      yield* runtime.rebuild
+      yield* BookmarkProjection.rebuild.pipe(Effect.provide(context))
       const after = yield* journal.entries
       expect(after.map((entry) => entry.idString)).toEqual(
         before.map((entry) => entry.idString),
       )
       expect(after).toHaveLength(1)
       // The rebuild still derives the same row from the journal.
-      const rows = yield* runtime.all
+      const rows = yield* BookmarkProjection.all.pipe(Effect.provide(context))
       expect(rows).toMatchObject([{ characterId: "fox" }])
     }),
   )
@@ -719,9 +713,10 @@ describe("persistent bookmark vertical", () => {
           Effect.gen(function* () {
             const replicaScope = yield* Scope.make()
             const context = yield* Layer.buildWithScope(
-              BookmarksReplica.layer(
-                Layer.succeed(BrowserReplica.Owner, owner),
-              ).pipe(Layer.provide(projectionLayer(projection))),
+              BookmarksReplica.layer.pipe(
+                Layer.provide(Layer.succeed(BrowserReplica.Owner, owner)),
+                Layer.provide(projectionLayer(projection)),
+              ),
               replicaScope,
             )
             const controls = Context.get(context, BrowserReplica.Controls)

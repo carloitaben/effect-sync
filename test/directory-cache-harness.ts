@@ -16,7 +16,10 @@ import type {
   DirectoryRow,
   DirectorySnapshot,
 } from "../src/directory/Directory.ts"
-import { makeAccountProjection } from "../src/replication/browser/AccountProjection.ts"
+import {
+  makeAccountProjection,
+  makeProjectionDatabase,
+} from "../src/replication/browser/AccountProjection.ts"
 import type { AccountProjection } from "../src/replication/browser/AccountProjection.ts"
 
 export const indexedDbLayer = (factory: IDBFactory) =>
@@ -60,7 +63,7 @@ export const makeTestCache = (options?: {
       indexedDb: options?.indexedDb ?? fakeIndexedDb,
     })
     const cache = yield* makeDirectoryCacheService(
-      makeDirectoryCache(owner, { userId }),
+      makeDirectoryCache(makeProjectionDatabase(owner), { userId }),
     )
     return { userId, database, cache, owner }
   })

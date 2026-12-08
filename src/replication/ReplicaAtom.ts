@@ -9,6 +9,7 @@ import * as AsyncResult from "effect/reactivity/AsyncResult"
 import * as Atom from "effect/reactivity/Atom"
 import * as AtomRegistry from "effect/reactivity/AtomRegistry"
 import type * as Reactivity from "effect/reactivity/Reactivity"
+import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import * as BrowserReplica from "./BrowserReplica.ts"
 import type * as Mutation from "./Mutation.ts"
@@ -331,4 +332,60 @@ export const make = <E, Services = never>(
   })
 
   return { factory, runtime, query, mutation, view, bind }
+}
+
+export interface RegisterOptions<Key, E, Services> {
+  /**
+   * Canonical key codec. Structurally equal keys must encode to the same
+   * string, because the encoded value is the family key that keeps one graph
+   * per account/resource.
+   */
+  readonly key: Schema.Codec<Key, string, never, never>
+  readonly layer: (key: Key) => ReplicaAtomLayer<E, Services>
+  readonly spaceId: (key: Key) => SpaceId
+  readonly factory?: Atom.RuntimeFactory
+  readonly idleTTL?: Duration.Input
+  readonly owner?: () => Atom.Atom<unknown>
+}
+
+/**
+ * Registers one definition-bound store graph per canonical key. A second lookup
+ * with a structurally equal key returns the same bound graph, runtime, and
+ * query atoms while the runtime is reachable, so separate selectors cannot
+ * build a second runtime for the same account/resource.
+ *
+ * The caller supplies only the key codec, the native layer, and the store id;
+ * the returned `at(key)` is the definition-scoped surface for that key.
+ */
+export const register = <
+  const Definition extends {
+    readonly queries: ReadonlyArray<Query.Any>
+    readonly mutations: ReadonlyArray<Mutation.Any>
+  },
+  Key,
+  E,
+  Services = never,
+>(
+  definition: Definition,
+  options: RegisterOptions<Key, E, Services>,
+): {
+  readonly at: (
+    key: Key,
+  ) => BoundGraph<
+    Definition["queries"][number],
+    Definition["mutations"][number],
+    E,
+    Services
+  >
+} => {
+  const encodeKey = Schema.encodeSync(options.key)
+  const decodeKey = Schema.decodeSync(options.key)
+  const bound = family((rawKey: string) => {
+    const key = decodeKey(rawKey)
+    return make(options.layer(key), options).bind(
+      options.spaceId(key),
+      definition,
+    )
+  })
+  return { at: (key: Key) => bound(encodeKey(key)) }
 }

@@ -3,10 +3,16 @@ import {
   IndexedDbTable,
   type IndexedDbVersion,
 } from "@effect/platform-browser"
+import * as Context from "effect/Context"
+import * as Data from "effect/Data"
 import * as Effect from "effect/Effect"
 import { EventRow } from "effect/eventlog"
 import type { EventJournal, EventLogMessage } from "effect/eventlog"
 import type * as Schema from "effect/Schema"
+import type * as Scope from "effect/Scope"
+import * as Stream from "effect/Stream"
+import type { ProjectionDatabaseService } from "../browser/AccountProjection.ts"
+import type { ReplicaPlatform } from "../ReplicaPlatform.ts"
 import {
   ProjectionConfigError,
   eventRowResolver,
@@ -16,21 +22,38 @@ import {
 } from "./EventRowProjection.ts"
 import {
   ProjectionError,
+  makeProjectionMaterializer,
+  type MaterializationResult,
   type ProjectionDomain,
   type ProjectionRowOp,
 } from "./ProjectionMaterializer.ts"
 import {
+  makeProjectionRuntime,
+  type ProjectionRuntimeFailure,
+  type ProjectionRuntimeShape,
+} from "./ProjectionRuntime.ts"
+import {
   ProjectionControlTables,
+  ProjectionControls,
+  ProjectionMetaTable,
+  ProjectionProgressTable,
+  type ProjectionControlNames,
   type ProjectionControlTable,
 } from "./ProjectionSchema.ts"
 
 export { ProjectionConfigError } from "./EventRowProjection.ts"
+/** Compose a feature's native version from its own table and the controls. */
+export { projectionVersion as version } from "./ProjectionSchema.ts"
+export { ProjectionError } from "./ProjectionMaterializer.ts"
 export type {
   EventRowDecodingServices,
   ProjectionConfigReason,
   ProjectionRow,
 } from "./EventRowProjection.ts"
-export type { ProjectionDomain } from "./ProjectionMaterializer.ts"
+export type {
+  ProjectionDomain,
+  ProjectionRowOp,
+} from "./ProjectionMaterializer.ts"
 
 type TablesOf<Version extends IndexedDbVersion.AnyWithProps> =
   IndexedDbVersion.Tables<Version>
@@ -245,6 +268,228 @@ type StorageView<Name extends string, Row> = IndexedDbTable.IndexedDbTable<
 >
 
 /**
+ * The definition identity a provided projection service must match. `Name` is
+ * the native table literal, so two projections can never share a service key
+ * while differing only by row type resolution.
+ */
+export interface ProjectionContract<Name extends string = string> {
+  readonly table: Name
+  readonly schemaVersion: number
+}
+
+/**
+ * A provided projection service did not come from this exact definition. Two
+ * declarations can only share the projection service key (the table name) when
+ * they also share this contract; a same-name differently-typed provider is
+ * rejected rather than silently served.
+ */
+export class ProjectionProviderMismatch extends Data.TaggedError(
+  "ProjectionProviderMismatch",
+)<{
+  readonly table: string
+}> {
+  override readonly message = `projection ${this.table} was provided by a different projection definition`
+}
+
+/**
+ * The typed service a feature owns once a persistent replica provides it. The
+ * service key is the native table literal `Name`, not just the row type, so a
+ * provider for another table cannot statically close this declaration.
+ */
+export interface ProjectionService<
+  Name extends string,
+  Row,
+> extends ProjectionRuntimeShape<Row> {
+  readonly contract: ProjectionContract<Name>
+}
+
+/** What a persistent replica supplies to build one feature's projection. */
+export interface ProjectionBuildOptions {
+  readonly database: ProjectionDatabaseService
+  readonly platform: ReplicaPlatform
+  readonly journalDatabase: string
+  readonly storeId: EventLogMessage.StoreId
+  readonly binding: {
+    readonly parse: (storeId: string) => string | undefined
+    readonly resourceKey: string
+  }
+}
+
+/**
+ * A settled projection declaration. It keeps the low-level native domain it
+ * validated (row, key, version, storage) and owns the ordinary consumption
+ * surface: a typed service, apply-first `all`, `persisted`, coarse `changes`,
+ * and explicit `rebuild`. Ordinary handlers use this surface; they never import
+ * the materializer or runtime.
+ */
+export interface ProjectionDefinition<
+  Version extends IndexedDbVersion.AnyWithProps,
+  Name extends string,
+  Row,
+  R = never,
+> extends ProjectionDomain<Version, Row, R> {
+  /**
+   * The provider key. Provisioning only; feature code reads the validated
+   * `get` or the ordinary accessors instead of taking the raw runtime.
+   *
+   * @internal
+   */
+  readonly service: Context.Service<
+    ProjectionService<Name, Row>,
+    ProjectionService<Name, Row>
+  >
+  /** The validated runtime for this exact definition. */
+  readonly get: Effect.Effect<
+    ProjectionService<Name, Row>,
+    ProjectionProviderMismatch,
+    ProjectionService<Name, Row>
+  >
+  readonly all: Effect.Effect<
+    ReadonlyArray<Row>,
+    ProjectionRuntimeFailure | ProjectionProviderMismatch,
+    ProjectionService<Name, Row>
+  >
+  readonly persisted: Effect.Effect<
+    ReadonlyArray<Row>,
+    ProjectionRuntimeFailure | ProjectionProviderMismatch,
+    ProjectionService<Name, Row>
+  >
+  readonly changes: Stream.Stream<
+    void,
+    ProjectionProviderMismatch,
+    ProjectionService<Name, Row>
+  >
+  readonly rebuild: Effect.Effect<
+    MaterializationResult,
+    ProjectionRuntimeFailure | ProjectionProviderMismatch,
+    ProjectionService<Name, Row>
+  >
+  /** Build the feature service for one persistent replica. */
+  readonly build: (
+    options: ProjectionBuildOptions,
+  ) => Effect.Effect<
+    ProjectionService<Name, Row>,
+    ProjectionRuntimeFailure,
+    Scope.Scope | R
+  >
+}
+
+/** The control-table names of a version that actually declares them. */
+const controlsOf = <Version extends IndexedDbVersion.AnyWithProps>(
+  version: Version,
+): ProjectionControlNames<Version> => {
+  if (
+    version.tables.get(ProjectionMetaTable.tableName) !== ProjectionMetaTable ||
+    version.tables.get(ProjectionProgressTable.tableName) !==
+      ProjectionProgressTable
+  )
+    throw new ProjectionConfigError({
+      table: "projection-meta",
+      reason: "not-in-version",
+    })
+  return ProjectionControls
+}
+
+/**
+ * A control name the version does declare must be the exact shared instance.
+ * Presence is still required only when a materializer is built, so a raw domain
+ * declaration can be validated without controls while every `Projection.version`
+ * version is complete.
+ */
+const validateControlInstances = (
+  version: IndexedDbVersion.AnyWithProps,
+): void => {
+  const meta = version.tables.get(ProjectionMetaTable.tableName)
+  const progress = version.tables.get(ProjectionProgressTable.tableName)
+  if (
+    (meta !== undefined && meta !== ProjectionMetaTable) ||
+    (progress !== undefined && progress !== ProjectionProgressTable)
+  )
+    throw new ProjectionConfigError({
+      table: "projection-meta",
+      reason: "not-in-version",
+    })
+}
+
+/**
+ * Wrap a validated native domain into the settled feature declaration. The
+ * service key is the native table name, so it is specific to this projection's
+ * table and row; the captured contract instance rejects any foreign provider
+ * that happens to share that key.
+ */
+const makeProjectionDefinition = <
+  Version extends IndexedDbVersion.AnyWithProps,
+  Name extends string,
+  Row,
+  R,
+>(options: {
+  readonly version: Version
+  readonly table: Name
+  readonly schemaVersion: number
+  readonly domain: ProjectionDomain<Version, Row, R>
+}): ProjectionDefinition<Version, Name, Row, R> => {
+  const { version, table, schemaVersion, domain } = options
+  // A same-named lookalike is rejected at declaration time; presence itself is
+  // only required where a materializer actually needs the control tables.
+  validateControlInstances(version)
+  const contract: ProjectionContract<Name> = Object.freeze({
+    table,
+    schemaVersion,
+  })
+  const service = Context.Service<ProjectionService<Name, Row>>(
+    `Replication/Projection/${table}`,
+  )
+  const resolve = <A, E>(
+    f: (provided: ProjectionService<Name, Row>) => Effect.Effect<A, E, never>,
+  ): Effect.Effect<
+    A,
+    E | ProjectionProviderMismatch,
+    ProjectionService<Name, Row>
+  > =>
+    Effect.flatMap(
+      service,
+      (provided): Effect.Effect<A, E | ProjectionProviderMismatch> =>
+        provided.contract === contract
+          ? f(provided)
+          : Effect.fail(new ProjectionProviderMismatch({ table })),
+    )
+
+  return {
+    ...domain,
+    service,
+    get: resolve(Effect.succeed),
+    all: resolve((provided) => provided.all),
+    persisted: resolve((provided) => provided.persisted),
+    rebuild: resolve((provided) => provided.rebuild),
+    changes: Stream.unwrap(
+      resolve((provided) => Effect.succeed(provided.changes)),
+    ),
+    build: (buildOptions) =>
+      Effect.map(
+        makeProjectionRuntime({
+          label: table,
+          owner: {
+            sessionChanges: buildOptions.database.sessionChanges,
+            acquire: buildOptions.database.acquire,
+          },
+          platform: buildOptions.platform,
+          journalDatabase: buildOptions.journalDatabase,
+          makeMaterializer: (journal) =>
+            makeProjectionMaterializer({
+              owner: { use: buildOptions.database.use(version) },
+              journal,
+              storeId: buildOptions.storeId,
+              binding: buildOptions.binding,
+              controls: controlsOf(version),
+              domain,
+            }),
+        }),
+        (runtime) => ({ ...runtime, contract }),
+      ),
+  }
+}
+
+/**
  * The namespaced storage half shared by ordinary and specialized projections.
  * It only uses the native `IndexedDbQueryBuilder` against the exact table the
  * version declares; there is no new database abstraction and no invented row
@@ -353,16 +598,21 @@ export const make = <
     ProjectionError,
     R
   >
-}): ProjectionDomain<Version, RowOf<Table>, R> => {
+}): ProjectionDefinition<Version, Table["tableName"], RowOf<Table>, R> => {
   validateTable(options.version, options.table)
-  return {
-    schemaVersion: options.schemaVersion,
+  return makeProjectionDefinition({
+    version: options.version,
     table: options.table.tableName,
-    isRelevant: options.isRelevant,
-    keyOf: options.keyOf,
-    prepare: options.prepare,
-    ...makeStorage<Version, Table, RowOf<Table>>(options.table, (key) => key),
-  }
+    schemaVersion: options.schemaVersion,
+    domain: {
+      schemaVersion: options.schemaVersion,
+      table: options.table.tableName,
+      isRelevant: options.isRelevant,
+      keyOf: options.keyOf,
+      prepare: options.prepare,
+      ...makeStorage<Version, Table, RowOf<Table>>(options.table, (key) => key),
+    },
+  })
 }
 
 /**
@@ -386,8 +636,9 @@ export const eventRow = <
     readonly table: Table & RowAgreement<RowOf<Table>, ProjectionRow<Fields>>
     readonly schemaVersion: number
   },
-): ProjectionDomain<
+): ProjectionDefinition<
   Version,
+  Table["tableName"],
   ProjectionRow<Fields>,
   EventRowDecodingServices<Fields, Key, KeySchema>
 > => {
@@ -398,15 +649,20 @@ export const eventRow = <
     Object.keys(row.schema.fields),
     resolver.keyField,
   )
-  return {
-    schemaVersion: options.schemaVersion,
+  return makeProjectionDefinition({
+    version: options.version,
     table: options.table.tableName,
-    isRelevant: resolver.isRelevant,
-    keyOf: resolver.keyOf,
-    prepare: resolver.prepare,
-    ...makeStorage<Version, Table, ProjectionRow<Fields>>(
-      options.table,
-      resolver.parseKey,
-    ),
-  }
+    schemaVersion: options.schemaVersion,
+    domain: {
+      schemaVersion: options.schemaVersion,
+      table: options.table.tableName,
+      isRelevant: resolver.isRelevant,
+      keyOf: resolver.keyOf,
+      prepare: resolver.prepare,
+      ...makeStorage<Version, Table, ProjectionRow<Fields>>(
+        options.table,
+        resolver.parseKey,
+      ),
+    },
+  })
 }

@@ -15,7 +15,7 @@ import {
   storeIdFor,
 } from "../src/character/Character.ts"
 import { conflictsFor } from "../src/replication/JournalReplay.ts"
-import { journalOnlyHandler } from "../src/replication/projection/MemoryProjection.ts"
+import { journalOnlyHandler } from "../src/replication/Mutation.ts"
 
 export const characterRowHandler = (
   character: SubscriptionRef.SubscriptionRef<Option.Option<Character>>,

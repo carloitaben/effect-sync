@@ -21,11 +21,10 @@ import {
 import { CharacterDescriptor } from "./CharacterDescriptor.ts"
 import * as Handlers from "./CharacterHandlers.ts"
 import { Local, makeLocal } from "./CharacterLocal.ts"
-import { characterPresenceOf } from "./CharacterProjection.ts"
 import {
-  CharacterProjectionRuntime,
-  make as makeCharacterProjectionRuntime,
-} from "./CharacterProjectionRuntime.ts"
+  CharacterProjection,
+  characterPresenceOf,
+} from "./CharacterProjection.ts"
 
 export { Local } from "./CharacterLocal.ts"
 
@@ -90,7 +89,7 @@ const persistentLocals = (characterId: string) =>
     Local,
     Effect.gen(function* () {
       const writer = yield* Mutation.ClientWriter
-      const projection = yield* CharacterProjectionRuntime
+      const projection = yield* CharacterProjection.get
       const cache = yield* DirectoryCacheService
       return yield* makeLocal({
         write: (update) =>
@@ -200,18 +199,9 @@ export const layer = <E, R>(
   owner: Layer.Layer<BrowserReplica.BoundOwner, E, R>,
   characterId: string,
 ) =>
-  BrowserReplica.persistent(owner, {
+  BrowserReplica.persistentResource(owner, CharacterDefinition, {
     name: "character",
-    definition: CharacterDefinition,
-    runtime: {
-      service: CharacterProjectionRuntime,
-      make: ({ owner, platform }) =>
-        makeCharacterProjectionRuntime({
-          characterId,
-          owner,
-          platform,
-        }),
-    },
+    projection: CharacterProjection,
     handlers: Layer.merge(
       Handlers.persistentMutationLayer,
       Handlers.persistentQueryLayer,

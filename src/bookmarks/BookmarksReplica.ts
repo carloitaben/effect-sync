@@ -4,15 +4,9 @@ import * as Stream from "effect/Stream"
 import * as BrowserReplica from "../replication/BrowserReplica.ts"
 import { replayAll } from "../replication/JournalReplay.ts"
 import * as BookmarkHandlers from "./BookmarkHandlers.ts"
+import { BookmarkProjection } from "./BookmarkProjection.ts"
 import { BookmarkCompaction, BookmarksDefinition } from "./Bookmarks.ts"
 import { BookmarksDescriptor } from "./BookmarksDescriptor.ts"
-import * as BookmarksRuntime from "./BookmarksRuntime.ts"
-
-const resource = {
-  name: "bookmarks",
-  resource: BookmarksDescriptor.resource,
-  compaction: BookmarkCompaction,
-}
 
 /**
  * Explicit in-memory adapter. It runs the native EventRow handlers against
@@ -22,36 +16,35 @@ const resource = {
 export const layerMemory = <E, R>(
   layerOwner: Layer.Layer<BrowserReplica.Owner, E, R>,
 ) =>
-  BrowserReplica.layer(BrowserReplica.accountResource(layerOwner, resource), {
-    name: resource.name,
-    definition: BookmarksDefinition,
-    handlers: BookmarkHandlers.layer.pipe(
-      Layer.provideMerge(BookmarkHandlers.projectionLayer),
-    ),
-    changes: Effect.map(BookmarkHandlers.Projection, (projection) =>
-      projection.changes.pipe(Stream.map(() => undefined)),
-    ),
-    replay: replayAll,
-  })
-
-/**
- * Persistent bookmark replica. The native handlers are journal-only and the
- * durable projection is materialized post-commit and on every read. The
- * account projection owner and physical database come from the account runtime.
- */
-export const layer = <E, R>(
-  layerOwner: Layer.Layer<BrowserReplica.Owner, E, R>,
-) =>
-  BrowserReplica.persistent(
-    BrowserReplica.accountResource(layerOwner, resource),
+  BrowserReplica.layer(
+    BrowserReplica.accountResource(layerOwner, {
+      name: "bookmarks",
+      resource: BookmarksDescriptor.resource,
+      compaction: BookmarkCompaction,
+    }),
     {
-      name: resource.name,
+      name: "bookmarks",
       definition: BookmarksDefinition,
-      runtime: {
-        service: BookmarksRuntime.BookmarkProjectionRuntime,
-        make: BookmarksRuntime.make,
-      },
-      handlers: BookmarkHandlers.persistentLayer,
-      locals: Layer.empty,
+      handlers: BookmarkHandlers.layerMemory.pipe(
+        Layer.provideMerge(BookmarkHandlers.projectionLayer),
+      ),
+      changes: Effect.map(BookmarkHandlers.Projection, (projection) =>
+        projection.changes.pipe(Stream.map(() => undefined)),
+      ),
+      replay: replayAll,
     },
   )
+
+/**
+ * Persistent bookmark vertical. The native handlers are journal-only and the
+ * durable projection is materialized post-commit and on every read. The
+ * account owner and checked projection database are supplied once by the
+ * account composition root and shared with every other vertical.
+ */
+export const layer = BrowserReplica.persistent(BookmarksDefinition, {
+  name: "bookmarks",
+  descriptor: BookmarksDescriptor,
+  projection: BookmarkProjection,
+  handlers: BookmarkHandlers.layer,
+  compaction: BookmarkCompaction,
+})

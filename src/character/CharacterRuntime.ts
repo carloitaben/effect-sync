@@ -8,7 +8,7 @@ import * as SubscriptionRef from "effect/SubscriptionRef"
 import type { DirectoryCacheService } from "../directory/CacheService.ts"
 import { bootstrapCandidate } from "../directory/Client.ts"
 import * as DirectoryRuntime from "../directory/Runtime.ts"
-import type { AccountProjection } from "../replication/browser/AccountProjection.ts"
+import { ProjectionDatabase } from "../replication/browser/AccountProjection.ts"
 import * as BrowserReplica from "../replication/BrowserReplica.ts"
 import * as ReplicaAtom from "../replication/ReplicaAtom.ts"
 import {
@@ -23,8 +23,7 @@ import {
   WriteCharacter,
   WriteOutfit,
 } from "./Character.ts"
-import { CharacterProjectionVersion } from "./CharacterProjection.ts"
-import { CharacterProjectionRuntime } from "./CharacterProjectionRuntime.ts"
+import { CharacterProjection } from "./CharacterProjection.ts"
 import * as CharacterReplica from "./CharacterReplica.ts"
 import type { Outfit } from "./Outfit.ts"
 
@@ -33,17 +32,13 @@ const makeGraph = <E, CE>(
   characterId: string,
   viewOwner: () => Atom.Atom<unknown>,
   cache: Layer.Layer<DirectoryCacheService, CE, never>,
-  projection: Layer.Layer<
-    AccountProjection<typeof CharacterProjectionVersion>,
-    never,
-    never
-  >,
+  capability: Layer.Layer<ProjectionDatabase, never, never>,
 ) =>
   ReplicaAtom.make(
     CharacterReplica.layer(
       CharacterReplica.owner(owner, characterId),
       characterId,
-    ).pipe(Layer.provide(cache), Layer.provide(projection)),
+    ).pipe(Layer.provide(cache), Layer.provide(capability)),
     { owner: viewOwner },
   )
 
@@ -100,9 +95,7 @@ const makeViews = <E, CE>(
     writeOutfit: bound.mutation(WriteOutfit),
     /** Local derived-row rebuild; never a journal mutation or document reset. */
     rebuildProjection: graph.runtime.fn<void>()(() =>
-      CharacterProjectionRuntime.use((runtime) => runtime.rebuild).pipe(
-        Effect.asVoid,
-      ),
+      CharacterProjection.rebuild.pipe(Effect.asVoid),
     ),
   }
 }
@@ -134,11 +127,7 @@ export const makeAtom = <E, DE, CE>(
   options: {
     readonly owner: Layer.Layer<BrowserReplica.Owner, E>
     readonly cache: Layer.Layer<DirectoryCacheService, CE, never>
-    readonly projection: Layer.Layer<
-      AccountProjection<typeof CharacterProjectionVersion>,
-      never,
-      never
-    >
+    readonly capability: Layer.Layer<ProjectionDatabase, never, never>
     readonly directory: Atom.Atom<
       AsyncResult.AsyncResult<DirectoryRuntime.DirectoryRuntime, DE>
     >
@@ -153,7 +142,7 @@ export const makeAtom = <E, DE, CE>(
     characterId,
     (): Atom.Atom<unknown> => replica,
     options.cache,
-    options.projection,
+    options.capability,
   )
   const views = makeViews(graph, characterId)
   const replica = graph.runtime

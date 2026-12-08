@@ -1,6 +1,6 @@
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
-import { EventGroup, EventLog } from "effect/eventlog"
+import { EventGroup, EventLog, EventRow } from "effect/eventlog"
 import type { EventJournal, EventLogMessage } from "effect/eventlog"
 import * as Layer from "effect/Layer"
 import * as Schema from "effect/Schema"
@@ -10,6 +10,26 @@ import {
   type Contract,
   type Handler,
 } from "./OperationHandler.ts"
+
+/**
+ * Native EventRow handler for journal-only mutations. EventRow still decodes
+ * and resolves set/patch/remove; accepted operations intentionally write no
+ * projection row and the durable journal stays the only authority.
+ */
+export const journalOnlyHandler = <
+  Tag extends string,
+  Fields extends Schema.Struct.Fields,
+  Key extends keyof Fields & string,
+  Error extends Schema.Top,
+  KeySchema extends Schema.Constraint,
+>(
+  row: EventRow.EventRow<Tag, Fields, Key, Error, KeySchema>,
+) =>
+  EventRow.handler(row, {
+    set: () => Effect.void,
+    patch: () => Effect.void,
+    remove: () => Effect.void,
+  })
 
 export interface Any {
   readonly name: string

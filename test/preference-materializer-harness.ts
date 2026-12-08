@@ -3,12 +3,29 @@ import * as SchemaBinary from "effect/encoding/SchemaBinary"
 import { EventJournal, EventLogMessage, EventRow } from "effect/eventlog"
 import * as Ref from "effect/Ref"
 import * as Schema from "effect/Schema"
-import { PreferenceProjectionTable } from "../src/preferences/PreferenceProjection.ts"
+import type { AppProjectionVersion } from "../src/app/AppDatabase.ts"
 import {
+  PreferenceProjection,
+  PreferenceProjectionTable,
+  PreferenceProjectionVersion,
+  type PreferenceProjectionRow,
+} from "../src/preferences/PreferenceProjection.ts"
+import {
+  PreferenceStore,
   UserPreferenceAssignment,
   type UserPreferenceSetting,
 } from "../src/preferences/Preferences.ts"
+import {
+  makeProjectionDatabase,
+  type AccountProjection,
+} from "../src/replication/browser/AccountProjection.ts"
 import { conflictsFor } from "../src/replication/JournalReplay.ts"
+import {
+  makeProjectionMaterializer,
+  type ProjectionBindingError,
+  type ProjectionMaterializer,
+} from "../src/replication/projection/ProjectionMaterializer.ts"
+import { ProjectionControls } from "../src/replication/projection/ProjectionSchema.ts"
 import { withSchema } from "./bookmark-materializer-harness.ts"
 
 export {
@@ -19,6 +36,33 @@ export {
   makeOwner,
   uniqueDatabase,
 } from "./bookmark-materializer-harness.ts"
+
+/**
+ * Test-only low-level adapter. Production no longer owns a preference
+ * materializer factory: the ordinary persistent replica builds it from the
+ * settled `PreferenceProjection` declaration.
+ */
+export const preferenceMaterializer = (options: {
+  readonly account: string
+  readonly owner: AccountProjection<typeof AppProjectionVersion>
+  readonly journal: EventJournal.EventJournal["Service"]
+}): Effect.Effect<
+  ProjectionMaterializer<PreferenceProjectionRow>,
+  ProjectionBindingError
+> =>
+  makeProjectionMaterializer({
+    owner: {
+      use: (f) =>
+        makeProjectionDatabase(options.owner).use(PreferenceProjectionVersion)(
+          f,
+        ),
+    },
+    journal: options.journal,
+    storeId: PreferenceStore.make(options.account),
+    binding: { parse: PreferenceStore.parse, resourceKey: options.account },
+    controls: ProjectionControls,
+    domain: PreferenceProjection,
+  })
 
 export type Assignment = {
   readonly setting: UserPreferenceSetting
@@ -128,7 +172,7 @@ export const writeRawPreferenceRow = (
  * Independent in-memory cold replay with the native EventRow handler over a
  * plain keyed Map. It is an oracle for the materializer, not a shared prepare
  * implementation: the folding is written separately from
- * `PreferenceProjectionDomain`.
+ * `PreferenceProjection`.
  */
 export const coldReplay = (
   journal: EventJournal.EventJournal["Service"],

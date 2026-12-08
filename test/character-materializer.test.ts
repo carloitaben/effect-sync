@@ -12,10 +12,7 @@ import {
   storeIdFor,
 } from "../src/character/Character.ts"
 import {
-  CharacterProjectionDomain,
-  makeCharacterProjection,
-} from "../src/character/CharacterMaterializer.ts"
-import {
+  CharacterProjection,
   CharacterProjectionVersion,
   characterPresenceOf,
   outfitsOf,
@@ -35,6 +32,8 @@ import {
   type CharacterOracle,
   type OraclePresence,
   character,
+  characterAccess,
+  characterMaterializer,
   coldReplay,
   importRemote,
   inspectCharacterRows,
@@ -88,7 +87,7 @@ const setup = (label: string) =>
     const journalDatabase = uniqueDatabase(`${label}-journal`)
     const owner = yield* makeOwner(projectionDatabase)
     const journal = yield* makeJournal(journalDatabase)
-    const materializer = yield* makeCharacterProjection({
+    const materializer = yield* characterMaterializer({
       owner,
       journal,
       characterId,
@@ -119,7 +118,7 @@ const gatedDomain = (
 > => {
   let first = true
   return {
-    ...CharacterProjectionDomain,
+    ...CharacterProjection,
     prepare: (options) =>
       Effect.gen(function* () {
         if (first) {
@@ -127,7 +126,7 @@ const gatedDomain = (
           yield* Deferred.succeed(entered, undefined)
           yield* Deferred.await(release)
         }
-        return yield* CharacterProjectionDomain.prepare(options)
+        return yield* CharacterProjection.prepare(options)
       }),
   }
 }
@@ -509,12 +508,12 @@ describe("character projection materializer", () => {
         const owner = yield* makeOwner(projectionDatabase)
         const foxJournal = yield* makeJournal(uniqueDatabase("fox-journal"))
         const wolfJournal = yield* makeJournal(uniqueDatabase("wolf-journal"))
-        const fox = yield* makeCharacterProjection({
+        const fox = yield* characterMaterializer({
           owner,
           journal: foxJournal,
           characterId: "fox",
         })
-        const wolf = yield* makeCharacterProjection({
+        const wolf = yield* characterMaterializer({
           owner,
           journal: wolfJournal,
           characterId: "wolf",
@@ -582,7 +581,7 @@ describe("character projection materializer", () => {
         const otherDatabase = uniqueDatabase("other-account")
         const otherOwner = yield* makeOwner(otherDatabase)
         const otherJournal = yield* makeJournal(uniqueDatabase("other-journal"))
-        const other = yield* makeCharacterProjection({
+        const other = yield* characterMaterializer({
           owner: otherOwner,
           journal: otherJournal,
           characterId: "fox",
@@ -626,7 +625,7 @@ describe("character projection materializer", () => {
         const { journal, owner } = yield* setup("binding")
         const exit = yield* Effect.exit(
           makeProjectionMaterializer({
-            owner,
+            owner: characterAccess(owner),
             journal,
             storeId: storeIdFor("wolf"),
             binding: {
@@ -634,7 +633,7 @@ describe("character projection materializer", () => {
               resourceKey: characterId,
             },
             controls: ProjectionControls,
-            domain: CharacterProjectionDomain,
+            domain: CharacterProjection,
           }),
         )
         expect(Exit.isFailure(exit)).toBe(true)
@@ -664,16 +663,13 @@ describe("character projection materializer", () => {
         )
         const entered = yield* Deferred.make<void>()
         const release = yield* Deferred.make<void>()
-        const a = yield* makeProjectionMaterializer({
+        const a = yield* characterMaterializer({
           owner: ownerA,
           journal: journalA,
-          storeId,
-          binding: { parse: characterIdFromStoreId, resourceKey: characterId },
-          controls: ProjectionControls,
-          domain: CharacterProjectionDomain,
+          characterId,
         })
         const b = yield* makeProjectionMaterializer({
-          owner: ownerB,
+          owner: characterAccess(ownerB),
           journal: journalB,
           storeId,
           binding: { parse: characterIdFromStoreId, resourceKey: characterId },
@@ -729,19 +725,13 @@ describe("character projection materializer", () => {
           )
           const entered = yield* Deferred.make<void>()
           const release = yield* Deferred.make<void>()
-          const a = yield* makeProjectionMaterializer({
+          const a = yield* characterMaterializer({
             owner: ownerA,
             journal: journalA,
-            storeId,
-            binding: {
-              parse: characterIdFromStoreId,
-              resourceKey: characterId,
-            },
-            controls: ProjectionControls,
-            domain: CharacterProjectionDomain,
+            characterId,
           })
           const b = yield* makeProjectionMaterializer({
-            owner: ownerB,
+            owner: characterAccess(ownerB),
             journal: journalB,
             storeId,
             binding: {

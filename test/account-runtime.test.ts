@@ -38,10 +38,12 @@ import {
   replicaKey,
 } from "../src/app/AppRuntime.ts"
 import { useReplicaState } from "../src/app/CharacterHooks.ts"
+import { BookmarkProjectionTable } from "../src/bookmarks/BookmarkProjection.ts"
 import {
   BookmarkRow,
   ReadBookmarks,
   WriteBookmark,
+  bookmarkStoreIdFor,
   bookmarksJournalDatabaseFor,
   type Bookmark,
 } from "../src/bookmarks/Bookmarks.ts"
@@ -70,8 +72,12 @@ import {
   userPreferenceDefaults,
 } from "../src/preferences/Preferences.ts"
 import type { AccountProjection } from "../src/replication/browser/AccountProjection.ts"
-import { makeAccountProjection } from "../src/replication/browser/AccountProjection.ts"
+import {
+  makeAccountProjection,
+  makeProjectionDatabase,
+} from "../src/replication/browser/AccountProjection.ts"
 import { makeJournalHintPoster } from "../src/replication/browser/JournalHints.ts"
+import * as BrowserReplica from "../src/replication/BrowserReplica.ts"
 import { ProjectionMetaTable } from "../src/replication/projection/ProjectionSchema.ts"
 import {
   replicaAddressForDatabase,
@@ -566,7 +572,9 @@ const seedDirectoryCache = (
           schema: AppProjectionSchema,
           indexedDb: fakeIndexedDb,
         })
-      const cache = makeDirectoryCache(owner, { userId })
+      const cache = makeDirectoryCache(makeProjectionDatabase(owner), {
+        userId,
+      })
       const request = yield* cache.beginSnapshot
       yield* cache.commitSnapshot(request, {
         _tag: "Snapshot",
@@ -596,7 +604,9 @@ const readDirectoryCache = (
           schema: AppProjectionSchema,
           indexedDb: fakeIndexedDb,
         })
-      return yield* makeDirectoryCache(owner, { userId }).load
+      return yield* makeDirectoryCache(makeProjectionDatabase(owner), {
+        userId,
+      }).load
     }),
   )
 
@@ -794,6 +804,291 @@ describe("account-keyed replica atoms", () => {
         )
         unmountReopened()
         yield* disposeRegistry(reopened)
+      }),
+  )
+
+  it.live(
+    "one registry binds each account's bookmarks and preferences to that account",
+    () =>
+      Effect.gen(function* () {
+        const platform = localPlatform()
+        const atoms = makeTestAtoms(() => platform)
+        const registry = AtomRegistry.make()
+        yield* Effect.addFinalizer(() => disposeRegistry(registry))
+        const alice = { serverUrl, userId: "registry-alice" }
+        const bob = { serverUrl, userId: "registry-bob" }
+        const aliceBookmarks = atoms.bookmarks(alice)
+        const bobBookmarks = atoms.bookmarks(bob)
+        const alicePreferences = atoms.preferences(alice)
+        const bobPreferences = atoms.preferences(bob)
+        const aliceBookmarkRows = aliceBookmarks.query(ReadBookmarks)(undefined)
+        const bobBookmarkRows = bobBookmarks.query(ReadBookmarks)(undefined)
+        const alicePreferenceRows =
+          alicePreferences.query(ReadPreferences)(undefined)
+        const bobPreferenceRows =
+          bobPreferences.query(ReadPreferences)(undefined)
+        const mounted: ReadonlyArray<Atom.Atom<unknown>> = [
+          aliceBookmarkRows,
+          bobBookmarkRows,
+          alicePreferenceRows,
+          bobPreferenceRows,
+          aliceBookmarks.runtime,
+          bobBookmarks.runtime,
+          alicePreferences.runtime,
+          bobPreferences.runtime,
+        ]
+        const unmounts = mounted.map((atom) => registry.mount(atom))
+        const settled = { suspendOnWaiting: true } as const
+        const aliceBookmarkContext = yield* AtomRegistry.getResult(
+          registry,
+          aliceBookmarks.runtime,
+          settled,
+        )
+        const bobBookmarkContext = yield* AtomRegistry.getResult(
+          registry,
+          bobBookmarks.runtime,
+          settled,
+        )
+        const alicePreferenceContext = yield* AtomRegistry.getResult(
+          registry,
+          alicePreferences.runtime,
+          settled,
+        )
+        const bobPreferenceContext = yield* AtomRegistry.getResult(
+          registry,
+          bobPreferences.runtime,
+          settled,
+        )
+
+        // The bound store id comes from the account-bound native resource; a
+        // memoized layer would serve the first account's store to the second.
+        const storeIdOf = (context: Context.Context<never>) =>
+          String(Context.getUnsafe(context, BrowserReplica.Controls).storeId)
+        expect(storeIdOf(aliceBookmarkContext)).toBe(
+          String(bookmarkStoreIdFor(alice.userId)),
+        )
+        expect(storeIdOf(bobBookmarkContext)).toBe(
+          String(bookmarkStoreIdFor(bob.userId)),
+        )
+        expect(storeIdOf(alicePreferenceContext)).toBe(
+          String(preferenceStoreIdFor(alice.userId)),
+        )
+        expect(storeIdOf(bobPreferenceContext)).toBe(
+          String(preferenceStoreIdFor(bob.userId)),
+        )
+
+        const bookmark = { characterId: "fox", createdAt: bookmarkDate }
+        const aliceBookmarkWrite = aliceBookmarks.mutation(WriteBookmark)
+        registry.set(aliceBookmarkWrite, BookmarkRow.set(bookmark).payload)
+        yield* AtomRegistry.getResult(registry, aliceBookmarkWrite, {
+          suspendOnWaiting: true,
+        })
+        yield* eventually(
+          check(() =>
+            expect(atomValue(registry, aliceBookmarkRows).get("fox")).toEqual(
+              bookmark,
+            ),
+          ),
+        )
+        expect(atomValue(registry, bobBookmarkRows).size).toBe(0)
+
+        const alicePreferenceWrite = alicePreferences.mutation(WritePreference)
+        registry.set(
+          alicePreferenceWrite,
+          UserPreferenceAssignment.set({
+            setting: "showMatureContent",
+            value: true,
+          }).payload,
+        )
+        yield* AtomRegistry.getResult(registry, alicePreferenceWrite, {
+          suspendOnWaiting: true,
+        })
+        const mature = { ...userPreferenceDefaults, showMatureContent: true }
+        yield* eventually(
+          check(() =>
+            expect(atomValue(registry, alicePreferenceRows)).toEqual(mature),
+          ),
+        )
+        expect(atomValue(registry, bobPreferenceRows)).toEqual(
+          userPreferenceDefaults,
+        )
+
+        const aliceBookmarkJournal = accountJournalDatabase(
+          alice,
+          bookmarksJournalDatabaseFor(alice.userId),
+        )
+        const bobBookmarkJournal = accountJournalDatabase(
+          bob,
+          bookmarksJournalDatabaseFor(bob.userId),
+        )
+        const alicePreferenceJournal = accountJournalDatabase(
+          alice,
+          preferencesJournalDatabaseFor(alice.userId),
+        )
+        const bobPreferenceJournal = accountJournalDatabase(
+          bob,
+          preferencesJournalDatabaseFor(bob.userId),
+        )
+        const aliceBookmarkEntries =
+          yield* platform.journalEntriesFor(aliceBookmarkJournal)
+        const bobBookmarkEntries =
+          yield* platform.journalEntriesFor(bobBookmarkJournal)
+        const alicePreferenceEntries = yield* platform.journalEntriesFor(
+          alicePreferenceJournal,
+        )
+        const bobPreferenceEntries =
+          yield* platform.journalEntriesFor(bobPreferenceJournal)
+        expect(aliceBookmarkEntries).toEqual([
+          expect.objectContaining({
+            event: BookmarkRow.tag,
+            primaryKey: "fox",
+          }),
+        ])
+        expect(bobBookmarkEntries).toEqual([])
+        expect(alicePreferenceEntries).toEqual([
+          expect.objectContaining({
+            event: UserPreferenceAssignment.tag,
+            primaryKey: "showMatureContent",
+          }),
+        ])
+        expect(bobPreferenceEntries).toEqual([])
+
+        // Each write materializes only under its account's projection database
+        // and store namespace.
+        const bookmarkRowsIn = (account: AccountKey, userId: string) =>
+          withSchema(accountProjectionDatabase(account), (qb) =>
+            qb
+              .from(BookmarkProjectionTable.tableName)
+              .select("byNamespace")
+              .equals(String(bookmarkStoreIdFor(userId))),
+          )
+        const preferenceRowsIn = (account: AccountKey, userId: string) =>
+          withSchema(accountProjectionDatabase(account), (qb) =>
+            qb
+              .from(PreferenceProjectionTable.tableName)
+              .select("byNamespace")
+              .equals(String(preferenceStoreIdFor(userId))),
+          )
+        const aliceBookmarkProjection = yield* bookmarkRowsIn(
+          alice,
+          alice.userId,
+        )
+        const bobBookmarkProjection = yield* bookmarkRowsIn(bob, bob.userId)
+        const alicePreferenceProjection = yield* preferenceRowsIn(
+          alice,
+          alice.userId,
+        )
+        const bobPreferenceProjection = yield* preferenceRowsIn(bob, bob.userId)
+        expect(aliceBookmarkProjection.map((row) => row.characterId)).toEqual([
+          "fox",
+        ])
+        expect(bobBookmarkProjection).toEqual([])
+        expect(alicePreferenceProjection).toEqual([
+          {
+            namespace: String(preferenceStoreIdFor(alice.userId)),
+            setting: "showMatureContent",
+            value: true,
+          },
+        ])
+        expect(bobPreferenceProjection).toEqual([])
+
+        // A write in the second account never reaches the first account's
+        // journal, store, or projection namespace.
+        const bobBookmark = { characterId: "wolf", createdAt: bookmarkDate }
+        const bobBookmarkWrite = bobBookmarks.mutation(WriteBookmark)
+        registry.set(bobBookmarkWrite, BookmarkRow.set(bobBookmark).payload)
+        yield* AtomRegistry.getResult(registry, bobBookmarkWrite, {
+          suspendOnWaiting: true,
+        })
+        yield* eventually(
+          check(() =>
+            expect(atomValue(registry, bobBookmarkRows).get("wolf")).toEqual(
+              bobBookmark,
+            ),
+          ),
+        )
+        expect(
+          Array.from(atomValue(registry, aliceBookmarkRows).keys()),
+        ).toEqual(["fox"])
+        const bobPreferenceWrite = bobPreferences.mutation(WritePreference)
+        registry.set(
+          bobPreferenceWrite,
+          UserPreferenceAssignment.set({
+            setting: "blurSensitiveImages",
+            value: false,
+          }).payload,
+        )
+        yield* AtomRegistry.getResult(registry, bobPreferenceWrite, {
+          suspendOnWaiting: true,
+        })
+        yield* eventually(
+          check(() =>
+            expect(atomValue(registry, bobPreferenceRows)).toEqual({
+              ...userPreferenceDefaults,
+              blurSensitiveImages: false,
+            }),
+          ),
+        )
+        expect(atomValue(registry, alicePreferenceRows)).toEqual(mature)
+        const aliceBookmarkEntriesAfterBob =
+          yield* platform.journalEntriesFor(aliceBookmarkJournal)
+        const bobBookmarkEntriesAfterBob =
+          yield* platform.journalEntriesFor(bobBookmarkJournal)
+        const alicePreferenceEntriesAfterBob =
+          yield* platform.journalEntriesFor(alicePreferenceJournal)
+        const bobPreferenceEntriesAfterBob =
+          yield* platform.journalEntriesFor(bobPreferenceJournal)
+        expect(aliceBookmarkEntriesAfterBob).toHaveLength(1)
+        expect(bobBookmarkEntriesAfterBob).toEqual([
+          expect.objectContaining({ primaryKey: "wolf" }),
+        ])
+        expect(alicePreferenceEntriesAfterBob).toHaveLength(1)
+        expect(bobPreferenceEntriesAfterBob).toEqual([
+          expect.objectContaining({ primaryKey: "blurSensitiveImages" }),
+        ])
+        const aliceBookmarkProjectionAfterBob = yield* bookmarkRowsIn(
+          alice,
+          alice.userId,
+        )
+        const bobBookmarkProjectionAfterBob = yield* bookmarkRowsIn(
+          bob,
+          bob.userId,
+        )
+        const alicePreferenceProjectionAfterBob = yield* preferenceRowsIn(
+          alice,
+          alice.userId,
+        )
+        const bobPreferenceProjectionAfterBob = yield* preferenceRowsIn(
+          bob,
+          bob.userId,
+        )
+        expect(
+          aliceBookmarkProjectionAfterBob.map((row) => row.characterId),
+        ).toEqual(["fox"])
+        expect(
+          bobBookmarkProjectionAfterBob.map((row) => row.characterId),
+        ).toEqual(["wolf"])
+        expect(
+          alicePreferenceProjectionAfterBob.map((row) => row.setting),
+        ).toEqual(["showMatureContent"])
+        expect(
+          bobPreferenceProjectionAfterBob.map((row) => row.setting),
+        ).toEqual(["blurSensitiveImages"])
+
+        // One account owner/socket per account, one remote per vertical.
+        yield* eventually(
+          check(() => {
+            expect(platform.protocolStarts).toBe(2)
+            expect(platform.remoteStarts).toBe(4)
+          }),
+        )
+        for (const unmount of unmounts) unmount()
+        yield* eventually(
+          check(() => {
+            expect(platform.protocolStops).toBe(2)
+            expect(platform.remoteStops).toBe(4)
+          }),
+        )
       }),
   )
 
@@ -2636,7 +2931,7 @@ describe("account-keyed replica atoms", () => {
   )
 
   it.live(
-    "bookmarks and two characters share one lazy account projection open",
+    "bookmarks, preferences, and two characters share one lazy account projection open",
     () =>
       Effect.gen(function* () {
         const opens: Array<string> = []
@@ -2672,19 +2967,24 @@ describe("account-keyed replica atoms", () => {
         const bookmarks = atoms.bookmarks(aliceAccount).query(ReadBookmarks)(
           undefined,
         )
+        const preferences = atoms
+          .preferences(aliceAccount)
+          .query(ReadPreferences)(undefined)
         const account = accountKey(aliceAccount)
         const directory = atoms.directory(account)
         registry.mount(atoms.accountRuntime(account))
         registry.mount(fox)
         registry.mount(wolf)
         registry.mount(bookmarks)
+        registry.mount(preferences)
         registry.mount(directory)
         yield* waitReplica(registry, fox)
         yield* waitReplica(registry, wolf)
         yield* eventually(
-          check(() =>
-            expect(AsyncResult.isSuccess(registry.get(bookmarks))).toBe(true),
-          ),
+          check(() => {
+            expect(AsyncResult.isSuccess(registry.get(bookmarks))).toBe(true)
+            expect(AsyncResult.isSuccess(registry.get(preferences))).toBe(true)
+          }),
         )
         yield* eventually(
           check(() =>

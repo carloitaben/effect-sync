@@ -3,9 +3,12 @@ import * as Effect from "effect/Effect"
 import { EventRow } from "effect/eventlog"
 import * as Layer from "effect/Layer"
 import * as SubscriptionRef from "effect/SubscriptionRef"
+import * as Mutation from "../replication/Mutation.ts"
 import * as RowProjection from "../replication/projection/MemoryProjection.ts"
-import { preferenceValuesOf } from "./PreferenceProjection.ts"
-import { PreferenceProjectionRuntime } from "./PreferenceRuntime.ts"
+import {
+  preferenceValuesOf,
+  PreferenceProjection,
+} from "./PreferenceProjection.ts"
 import {
   ReadPreferences,
   UserPreferenceAssignment,
@@ -48,7 +51,7 @@ const writePreference = WritePreference.toLayer(
 )
 
 /** Explicit in-memory adapter: an optional adapter, not a storage fallback. */
-export const layer = Layer.merge(writePreference, readPreferences)
+export const layerMemory = Layer.merge(writePreference, readPreferences)
 
 /**
  * Persistent handlers. The native EventRow handler stays journal-only: it
@@ -57,15 +60,15 @@ export const layer = Layer.merge(writePreference, readPreferences)
  * never inside the journal transaction. `ReadPreferences` still returns the full
  * boolean record: explicit assignments merged over the current defaults.
  */
-export const persistentLayer = Layer.merge(
+export const layer = Layer.merge(
   WritePreference.toLayer(
-    RowProjection.journalOnlyHandler(UserPreferenceAssignment),
+    Mutation.journalOnlyHandler(UserPreferenceAssignment),
   ),
   ReadPreferences.toLayer(
     Effect.map(
-      PreferenceProjectionRuntime,
-      (runtime) => () =>
-        runtime.all.pipe(
+      PreferenceProjection.get,
+      (projection) => () =>
+        projection.all.pipe(
           // `ReadPreferences` has no error channel; a projection storage failure
           // is a defect carrying the explicit ProjectionError so the Atom is a
           // visible failure rather than stale/empty healthy defaults.

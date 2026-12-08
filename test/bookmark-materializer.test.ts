@@ -5,10 +5,7 @@ import { EventJournal, type EventLogMessage } from "effect/eventlog"
 import * as Exit from "effect/Exit"
 import { accountProjectionDatabase } from "../src/app/AppDatabase.ts"
 import {
-  BookmarkProjectionDomain,
-  makeBookmarkProjection,
-} from "../src/bookmarks/BookmarkMaterializer.ts"
-import {
+  BookmarkProjection,
   BookmarkProjectionTable,
   type BookmarkProjectionRow,
 } from "../src/bookmarks/BookmarkProjection.ts"
@@ -23,6 +20,7 @@ import {
 import { ProjectionControls } from "../src/replication/projection/ProjectionSchema.ts"
 import {
   bookmark,
+  bookmarkMaterializer,
   coldReplay,
   deleteMeta,
   importRemote,
@@ -82,7 +80,7 @@ const setup = (label: string) =>
     const journalDatabase = uniqueDatabase(`${label}-journal`)
     const owner = yield* makeOwner(projectionDatabase)
     const journal = yield* makeJournal(journalDatabase)
-    const materializer = yield* makeBookmarkProjection({
+    const materializer = yield* bookmarkMaterializer({
       account,
       owner,
       journal,
@@ -194,7 +192,7 @@ describe("bookmark projection materializer", () => {
 
         const reopenedOwner = yield* makeOwner(projectionDatabase)
         const reopenedJournal = yield* makeJournal(journalDatabase)
-        const reopened = yield* makeBookmarkProjection({
+        const reopened = yield* bookmarkMaterializer({
           account,
           owner: reopenedOwner,
           journal: reopenedJournal,
@@ -374,7 +372,7 @@ describe("bookmark projection materializer", () => {
           const { journal, projectionDatabase, owner } =
             yield* setup("journal-failure")
           yield* writeLocal(journal, [BookmarkRow.set(bookmark("fox", 100))])
-          const healthy = yield* makeBookmarkProjection({
+          const healthy = yield* bookmarkMaterializer({
             account,
             owner,
             journal,
@@ -390,7 +388,7 @@ describe("bookmark projection materializer", () => {
               }),
             ),
           }
-          const materializer = yield* makeBookmarkProjection({
+          const materializer = yield* bookmarkMaterializer({
             account,
             owner,
             journal: failingJournal,
@@ -422,16 +420,16 @@ describe("bookmark projection materializer", () => {
           const { journal, projectionDatabase, owner } =
             yield* setup("rollback")
           const failingDomain = {
-            ...BookmarkProjectionDomain,
+            ...BookmarkProjection,
             writeRows: (
-              qb: Parameters<typeof BookmarkProjectionDomain.writeRows>[0],
+              qb: Parameters<typeof BookmarkProjection.writeRows>[0],
               space: string,
-              changes: Parameters<typeof BookmarkProjectionDomain.writeRows>[2],
+              changes: Parameters<typeof BookmarkProjection.writeRows>[2],
             ) =>
               Effect.gen(function* () {
                 const first = changes[0]
                 if (first !== undefined)
-                  yield* BookmarkProjectionDomain.writeRows(qb, space, [first])
+                  yield* BookmarkProjection.writeRows(qb, space, [first])
                 return yield* Effect.fail(
                   new ProjectionError({
                     operation: "apply",
@@ -479,7 +477,7 @@ describe("bookmark projection materializer", () => {
               storeId: BookmarkStore.make("bob"),
               binding: { parse: BookmarkStore.parse, resourceKey: account },
               controls: ProjectionControls,
-              domain: BookmarkProjectionDomain,
+              domain: BookmarkProjection,
             }),
           ),
         )

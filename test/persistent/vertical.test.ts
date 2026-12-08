@@ -1,109 +1,41 @@
 import { describe, expect, it } from "@effect/vitest"
-import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as SchemaBinary from "effect/encoding/SchemaBinary"
 import {
   EventJournal,
-  EventLogRemote,
   EventLogServerUnencrypted as Native,
 } from "effect/eventlog"
 import * as Exit from "effect/Exit"
 import * as Layer from "effect/Layer"
-import * as KeyValueStore from "effect/persistence/KeyValueStore"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
-import {
-  ProjectionDatabase,
-  makeAccountProjection,
-  SessionError,
-} from "../../src/replication/browser/AccountProjection.ts"
-import type { AccountProjection } from "../../src/replication/browser/AccountProjection.ts"
-import * as BrowserReplica from "../../src/replication/BrowserReplica.ts"
+import { SessionError } from "../../src/replication/browser/AccountProjection.ts"
+import type { ProjectionDatabaseService } from "../../src/replication/browser/AccountProjection.ts"
 import * as Definition from "../../src/replication/Definition.ts"
 import { replayOnly } from "../../src/replication/JournalReplay.ts"
-import {
-  replicaAddressForDatabase,
-  type ReplicaPlatform,
-} from "../../src/replication/ReplicaPlatform.ts"
 import { makeResourcePolicy } from "../../src/replication/server/ResourcePolicy.ts"
 import * as ServerStore from "../../src/replication/server/ServerStore.ts"
 import {
-  NoteDescriptor,
   NoteDefinition,
+  NoteDescriptor,
   NoteCompaction,
-  NoteProjectionRuntime,
-  NoteProjectionSchema,
-  NoteProjectionTable,
-  NoteProjectionVersion,
-  NoteReplica,
+  NoteProjection,
   NoteRow,
   NoteServerHandlers,
   NoteStore,
   ReadNotes,
   WriteNote,
-  fakeIndexedDb,
-  uniqueDatabase,
+  notePayload,
 } from "./fixture.ts"
-
-const userId = "alice"
-
-const platformFor = (
-  journal: EventJournal.EventJournal["Service"],
-): ReplicaPlatform => ({
-  resolveAddress: replicaAddressForDatabase,
-  journal: () => Layer.succeed(EventJournal.EventJournal, journal),
-  remote: () => Layer.effect(EventLogRemote.EventLogRemote, Effect.never),
-  registerIdentity: () => Effect.void,
-  withIdentityLock: (_id, effect) => effect,
-  persistent: KeyValueStore.layerMemory,
-  session: KeyValueStore.layerMemory,
-  recoveryHints: Stream.empty,
-})
-
-const openOwner = (database: string) =>
-  Effect.gen(function* () {
-    const scope = yield* Scope.make()
-    const owner = yield* Scope.provide(
-      makeAccountProjection({
-        database,
-        schema: NoteProjectionSchema,
-        indexedDb: fakeIndexedDb,
-      }),
-      scope,
-    )
-    return { owner, scope }
-  })
-
-const openReplica = (
-  journal: EventJournal.EventJournal["Service"],
-  owner: AccountProjection<typeof NoteProjectionVersion>,
-) =>
-  Effect.gen(function* () {
-    const scope = yield* Scope.make()
-    const context = yield* Layer.buildWithScope(
-      NoteReplica.layer(
-        Layer.succeed(BrowserReplica.Owner, {
-          userId,
-          platform: platformFor(journal),
-        }),
-      ).pipe(
-        Layer.provide(
-          Layer.succeed(
-            ProjectionDatabase<typeof NoteProjectionVersion>(),
-            owner,
-          ),
-        ),
-      ),
-      scope,
-    )
-    const service = Context.get(context, BrowserReplica.Service)
-    const space = yield* service.space(NoteStore.make(userId))
-    return { context, space, scope }
-  })
-
-const notePayload = (id: string, text: string) =>
-  NoteRow.set({ id, text }).payload
+import {
+  account,
+  clearRows,
+  inspectRows,
+  openOwner,
+  openReplica,
+  uniqueDatabase,
+} from "./harness.ts"
 
 const note = (id: string, text: string) =>
   Schema.encodeSync(SchemaBinary.toCodec(NoteRow.payload))(
@@ -116,34 +48,6 @@ const noteEntry = (id: string, text: string) => ({
   payload: note(id, text),
 })
 
-const inspectRows = (database: string) =>
-  Effect.gen(function* () {
-    const qb = yield* NoteProjectionSchema.getQueryBuilder
-    return yield* qb
-      .from(NoteProjectionTable.tableName)
-      .select("byNamespace")
-      .equals(NoteStore.make(userId))
-  }).pipe(
-    Effect.provide(
-      NoteProjectionSchema.layer(database).pipe(Layer.provide(fakeIndexedDb)),
-    ),
-    Effect.orDie,
-  )
-
-const clearRows = (database: string) =>
-  Effect.gen(function* () {
-    const qb = yield* NoteProjectionSchema.getQueryBuilder
-    yield* qb
-      .from(NoteProjectionTable.tableName)
-      .delete("byNamespace")
-      .equals(NoteStore.make(userId))
-  }).pipe(
-    Effect.provide(
-      NoteProjectionSchema.layer(database).pipe(Layer.provide(fakeIndexedDb)),
-    ),
-    Effect.orDie,
-  )
-
 describe("persistent vertical composition", () => {
   it.effect(
     "writes through the journal, materializes after commit, and reads rows",
@@ -151,8 +55,12 @@ describe("persistent vertical composition", () => {
       Effect.gen(function* () {
         const database = uniqueDatabase("end-to-end")
         const journal = yield* EventJournal.makeMemory
-        const { owner, scope: ownerScope } = yield* openOwner(database)
-        const { space, scope } = yield* openReplica(journal, owner)
+        const { database: capability, scope: ownerScope } =
+          yield* openOwner(database)
+        const { context, space, scope } = yield* openReplica(
+          journal,
+          capability,
+        )
 
         yield* space.mutate(WriteNote, notePayload("note-1", "hello"))
         expect(yield* journal.entries).toHaveLength(1)
@@ -160,6 +68,11 @@ describe("persistent vertical composition", () => {
         const rows = yield* space.query(ReadNotes, undefined)
         expect(rows.get("note-1")).toEqual({ id: "note-1", text: "hello" })
         expect(yield* inspectRows(database)).toHaveLength(1)
+        // The feature's persisted surface reads durable rows without applying.
+        const persisted = yield* NoteProjection.persisted.pipe(
+          Effect.provide(context),
+        )
+        expect(persisted.map((row) => row.id)).toEqual(["note-1"])
 
         yield* Scope.close(scope, Exit.void)
         yield* Scope.close(ownerScope, Exit.void)
@@ -173,22 +86,20 @@ describe("persistent vertical composition", () => {
         const database = uniqueDatabase("durable")
         const journal = yield* EventJournal.makeMemory
         const firstOwner = yield* openOwner(database)
-        const first = yield* openReplica(journal, firstOwner.owner)
+        const first = yield* openReplica(journal, firstOwner.database)
         yield* first.space.mutate(WriteNote, notePayload("kept", "durable"))
         yield* Scope.close(first.scope, Exit.void)
         yield* Scope.close(firstOwner.scope, Exit.void)
 
         const reopened = yield* openOwner(database)
-        const second = yield* openReplica(journal, reopened.owner)
+        const second = yield* openReplica(journal, reopened.database)
         const persisted = yield* second.space.query(ReadNotes, undefined)
         expect(persisted.get("kept")).toEqual({ id: "kept", text: "durable" })
 
         // The journal remains authority: losing derived rows is recovered by the
         // explicit local rebuild, which never deletes the durable entry.
         yield* clearRows(database)
-        yield* NoteProjectionRuntime.use((runtime) => runtime.rebuild).pipe(
-          Effect.provide(second.context),
-        )
+        yield* NoteProjection.rebuild.pipe(Effect.provide(second.context))
         const rebuilt = yield* second.space.query(ReadNotes, undefined)
         expect(rebuilt.get("kept")).toEqual({ id: "kept", text: "durable" })
         expect(yield* journal.entries).toHaveLength(1)
@@ -204,23 +115,25 @@ describe("persistent vertical composition", () => {
       Effect.gen(function* () {
         const database = uniqueDatabase("storage-failure")
         const journal = yield* EventJournal.makeMemory
-        const { owner, scope: ownerScope } = yield* openOwner(database)
+        const { database: capability, scope: ownerScope } =
+          yield* openOwner(database)
         const unavailable = new SessionError({
           session: { _tag: "Failed", cause: new Error("storage offline") },
         })
-        const failing: typeof owner = {
-          ...owner,
+        const failing: ProjectionDatabaseService = {
+          ...capability,
           acquire: Effect.fail(unavailable),
-          use: () => Effect.fail(unavailable),
+          use: () => () => Effect.fail(unavailable),
         }
         const { context, space, scope } = yield* openReplica(journal, failing)
 
         yield* space.mutate(WriteNote, notePayload("offline", "still durable"))
         expect(yield* journal.entries).toHaveLength(1)
 
-        const failedRead = yield* NoteProjectionRuntime.use(
-          (runtime) => runtime.all,
-        ).pipe(Effect.provide(context), Effect.exit)
+        const failedRead = yield* NoteProjection.all.pipe(
+          Effect.provide(context),
+          Effect.exit,
+        )
         expect(failedRead._tag).toBe("Failure")
 
         yield* Scope.close(scope, Exit.void)
@@ -240,8 +153,9 @@ describe("persistent vertical composition", () => {
           entries: [noteEntry("seed", "seeded")],
           effect: () => Effect.void,
         })
-        const { owner, scope: ownerScope } = yield* openOwner(database)
-        const { space, scope } = yield* openReplica(journal, owner)
+        const { database: capability, scope: ownerScope } =
+          yield* openOwner(database)
+        const { space, scope } = yield* openReplica(journal, capability)
         const seen = yield* Effect.sync(() => ({ count: 0 }))
         yield* Effect.forkScoped(
           space.changes.pipe(
@@ -281,12 +195,13 @@ describe("persistent vertical composition", () => {
           {
             notes: {
               exists: () => Effect.succeed(true),
-              authorizeRead: (_publicKey, id) => Effect.succeed(id === userId),
-              authorizeWrite: (_publicKey, id) => Effect.succeed(id === userId),
+              authorizeRead: (_publicKey, id) => Effect.succeed(id === account),
+              authorizeWrite: (_publicKey, id) =>
+                Effect.succeed(id === account),
             },
           },
         )
-        const storeId = NoteStore.make(userId)
+        const storeId = NoteStore.make(account)
         expect(yield* policy.exists(storeId)).toBe(true)
         expect(yield* policy.exists("unknown:alice")).toBe(false)
         expect(yield* policy.authorizeRead("public-key", storeId)).toBe(true)

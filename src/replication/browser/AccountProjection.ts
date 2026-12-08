@@ -2,6 +2,7 @@ import {
   IndexedDb,
   IndexedDbDatabase,
   type IndexedDbQueryBuilder,
+  type IndexedDbTable,
   type IndexedDbVersion,
 } from "@effect/platform-browser"
 import * as Cause from "effect/Cause"
@@ -90,20 +91,127 @@ export interface AccountProjection<
   ) => Effect.Effect<A, E | SessionError, R>
 }
 
+/** The actual database does not declare a requested table exactly. */
+export type ProjectionDatabaseMismatchReason = "missing-table" | "table-schema"
+
 /**
- * Explicit typed capability for the account-scoped projection database.
- * Composition provides it once from the opened owner; each persistent vertical
- * consumes it under its own narrow native version, so no vertical imports the
- * application schema and no missing capability degrades to a runtime branch.
- * Every instantiation shares one runtime key, which is what makes a single
- * provided owner usable by resources typed with different table sets.
+ * The acquired database cannot serve the requested native version: a table is
+ * absent, or it has the same name but a different schema instance. The request
+ * is rejected before any typed query or transaction runs, so an incompatible
+ * derived database never produces rows, progress, or writes.
  */
-export const ProjectionDatabase = <
+export class ProjectionDatabaseMismatch extends Data.TaggedError(
+  "ProjectionDatabaseMismatch",
+)<{
+  readonly table: string
+  readonly reason: ProjectionDatabaseMismatchReason
+}> {
+  override readonly message =
+    this.reason === "missing-table"
+      ? `projection database is missing table ${this.table}`
+      : `projection database declares a different schema for table ${this.table}`
+}
+
+/**
+ * The checked access a projection definition asks of the account database: the
+ * requested native version's exact tables are compared with what the database
+ * actually declares before the typed query builder is handed out.
+ */
+export interface ProjectionAccess<
   Version extends IndexedDbVersion.AnyWithProps,
->() =>
-  Context.Service<AccountProjection<Version>, AccountProjection<Version>>()(
-    "AccountProjection/Database",
-  )
+> {
+  readonly use: <A, E, R>(
+    f: (handle: Handle<Version>) => Effect.Effect<A, E, R>,
+  ) => Effect.Effect<A, E | SessionError | ProjectionDatabaseMismatch, R>
+}
+
+/**
+ * Honest, non-version-parameterized account database capability. Composition
+ * provides one from the shared owner; every projection calls `use` with its own
+ * native version and receives that version's query builder only after the
+ * actual database declares the exact same table objects.
+ */
+export interface ProjectionDatabaseService {
+  readonly session: Effect.Effect<Session>
+  readonly sessionChanges: Stream.Stream<Session>
+  /** Warm the lazy database; no table is requested or checked here. */
+  readonly acquire: Effect.Effect<void, SessionError>
+  readonly use: <Version extends IndexedDbVersion.AnyWithProps>(
+    version: Version,
+  ) => <A, E, R>(
+    f: (handle: Handle<Version>) => Effect.Effect<A, E, R>,
+  ) => Effect.Effect<A, E | SessionError | ProjectionDatabaseMismatch, R>
+}
+
+/**
+ * The single account-scoped projection database capability. `Context` holds one
+ * provider per key, so composing two capability layers follows its standard
+ * last-provision-wins rule. The winner is not trusted: every `use` rechecks the
+ * actual tables, so an incompatible last winner fails visibly instead of
+ * masquerading as a healthy owner.
+ */
+export class ProjectionDatabase extends Context.Service<
+  ProjectionDatabase,
+  ProjectionDatabaseService
+>()("AccountProjection/Database") {}
+
+/**
+ * Validate the requested native version against the tables the acquired
+ * database actually declares. Same-name tables must be the exact objects
+ * (schema instances), not lookalikes.
+ */
+const tableMismatch = (
+  actual: ReadonlyMap<string, IndexedDbTable.AnyWithProps>,
+  requested: IndexedDbVersion.AnyWithProps,
+): ProjectionDatabaseMismatch | undefined => {
+  for (const [name, table] of requested.tables) {
+    const declared = actual.get(name)
+    if (declared === undefined)
+      return new ProjectionDatabaseMismatch({
+        table: name,
+        reason: "missing-table",
+      })
+    if (declared !== table)
+      return new ProjectionDatabaseMismatch({
+        table: name,
+        reason: "table-schema",
+      })
+  }
+  return undefined
+}
+
+/**
+ * Adapt one opened owner into the checked capability. Construction opens
+ * nothing and inspects no tables; validation happens on each `use`, against the
+ * handle's real table declarations. The explicit typed owner remains available
+ * to low-level materializer helpers and infrastructure tests.
+ */
+export const makeProjectionDatabase = <
+  Version extends IndexedDbVersion.AnyWithProps,
+>(
+  owner: AccountProjection<Version>,
+): ProjectionDatabaseService => ({
+  session: owner.session,
+  sessionChanges: owner.sessionChanges,
+  acquire: Effect.asVoid(owner.acquire),
+  use:
+    <Requested extends IndexedDbVersion.AnyWithProps>(version: Requested) =>
+    <A, E, R>(
+      f: (handle: Handle<Requested>) => Effect.Effect<A, E, R>,
+    ): Effect.Effect<A, E | SessionError | ProjectionDatabaseMismatch, R> =>
+      owner.use(
+        (handle): Effect.Effect<A, E | ProjectionDatabaseMismatch, R> => {
+          const mismatch = tableMismatch(handle.qb.tables, version)
+          if (mismatch !== undefined) return Effect.fail(mismatch)
+          // Every requested table was proven to be the exact object the
+          // acquired database declares, so this only narrows which names the
+          // typed query view exposes; runtime behavior is the same builder.
+          const qb =
+            handle.qb as unknown as IndexedDbQueryBuilder.IndexedDbQueryBuilder<Requested>
+          return f({ qb, databaseVersion: handle.databaseVersion })
+        },
+      ),
+})
 
 type OpenGuard = {
   readonly tracked: Set<IDBOpenDBRequest>

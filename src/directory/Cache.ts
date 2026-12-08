@@ -11,8 +11,8 @@ import {
   resolveCharacter,
 } from "../character/CharacterProjection.ts"
 import type {
-  AccountProjection,
   Handle,
+  ProjectionDatabaseService,
 } from "../replication/browser/AccountProjection.ts"
 import { projectionVersion } from "../replication/projection/ProjectionSchema.ts"
 import { DirectoryRow, type DirectorySnapshot } from "./Directory.ts"
@@ -285,7 +285,7 @@ const transitionOverlay = (
 }
 
 /**
- * Durable directory cache for one account projection owner.
+ * Durable directory cache over the checked account projection database.
  *
  * Every write runs in one native readwrite transaction that re-reads the
  * current durable model, applies the domain transition, and upserts the whole
@@ -294,15 +294,15 @@ const transitionOverlay = (
  * KV store, Yjs document, or network request is opened here.
  */
 export const makeDirectoryCache = (
-  owner: AccountProjection<CacheVersion>,
+  database: ProjectionDatabaseService,
   options: { readonly userId: string },
 ): DirectoryCache => ({
-  load: owner
-    .use((handle) => readModel(handle.qb))
+  load: database
+    .use(DirectoryCacheVersion)((handle) => readModel(handle.qb))
     .pipe(Effect.mapError(toCacheError)),
 
-  beginSnapshot: owner
-    .use((handle) =>
+  beginSnapshot: database
+    .use(DirectoryCacheVersion)((handle) =>
       writeTransaction(
         handle,
         Effect.gen(function* () {
@@ -322,8 +322,8 @@ export const makeDirectoryCache = (
 
   commitSnapshot: (request, snapshot) =>
     snapshot.userId === options.userId
-      ? owner
-          .use((handle) =>
+      ? database
+          .use(DirectoryCacheVersion)((handle) =>
             writeTransaction(
               handle,
               Effect.gen(function* () {
@@ -355,8 +355,8 @@ export const makeDirectoryCache = (
       : Effect.fail({ _tag: "AccountMismatch" } as const),
 
   recordLocalProjection: (characterId, presence, pendingScalar) =>
-    owner
-      .use((handle) =>
+    database
+      .use(DirectoryCacheVersion)((handle) =>
         writeTransaction(
           handle,
           Effect.gen(function* () {

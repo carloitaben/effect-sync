@@ -1,4 +1,4 @@
-import { IndexedDb } from "@effect/platform-browser"
+import { IndexedDb, IndexedDbDatabase } from "@effect/platform-browser"
 import { describe, expect, it } from "@effect/vitest"
 import * as Cause from "effect/Cause"
 import * as Effect from "effect/Effect"
@@ -22,7 +22,15 @@ import type {
   DirectoryRow,
   DirectorySnapshot,
 } from "../src/directory/Directory.ts"
-import { makeAccountProjection } from "../src/replication/browser/AccountProjection.ts"
+import {
+  makeAccountProjection,
+  makeProjectionDatabase,
+} from "../src/replication/browser/AccountProjection.ts"
+import {
+  ProjectionControlVersion,
+  ProjectionMetaTable,
+  ProjectionProgressTable,
+} from "../src/replication/projection/ProjectionSchema.ts"
 
 let counter = 0
 const uniqueLabel = (label: string) =>
@@ -100,7 +108,7 @@ const cacheFor = (
   indexedDb: Layer.Layer<IndexedDb.IndexedDb> = fakeIndexedDb,
 ) =>
   Effect.map(makeOwner(database, indexedDb), (owner) =>
-    makeDirectoryCache(owner, { userId }),
+    makeDirectoryCache(makeProjectionDatabase(owner), { userId }),
   )
 
 const fox: DirectoryRow = {
@@ -143,7 +151,9 @@ describe("directory cache repository", () => {
         yield* Effect.scoped(
           Effect.gen(function* () {
             const owner = yield* makeOwner(database)
-            const cache = makeDirectoryCache(owner, { userId: "alice" })
+            const cache = makeDirectoryCache(makeProjectionDatabase(owner), {
+              userId: "alice",
+            })
             const fresh = yield* cache.load
             expect(fresh).toEqual(emptyDirectoryCache)
             expect(directoryCacheView(fresh)).toEqual({
@@ -302,7 +312,9 @@ describe("directory cache repository", () => {
       Effect.gen(function* () {
         const database = databaseFor(uniqueLabel("payload"))
         const owner = yield* makeOwner(database)
-        const cache = makeDirectoryCache(owner, { userId: "alice" })
+        const cache = makeDirectoryCache(makeProjectionDatabase(owner), {
+          userId: "alice",
+        })
         const request = yield* cache.beginSnapshot
         yield* cache.commitSnapshot(request, snapshot("alice", fox))
         yield* owner.use((handle) =>
@@ -764,7 +776,9 @@ describe("directory cache repository", () => {
         Effect.gen(function* () {
           const database = databaseFor(uniqueLabel("decode"))
           const owner = yield* makeOwner(database)
-          const cache = makeDirectoryCache(owner, { userId: "alice" })
+          const cache = makeDirectoryCache(makeProjectionDatabase(owner), {
+            userId: "alice",
+          })
           yield* owner.acquire
 
           yield* owner.use(() =>
@@ -866,4 +880,43 @@ describe("directory cache repository", () => {
     expect(emptyDirectoryCache.snapshotKnown).toBe(false)
     expect(emptyDirectoryCache.counter).toBe(0)
   })
+})
+
+describe("checked directory cache access", () => {
+  it.effect(
+    "reports a database without the cache table as a visible CacheUnavailable",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const ControlOnlySchema = IndexedDbDatabase.make(
+            ProjectionControlVersion,
+            (api) =>
+              Effect.gen(function* () {
+                yield* api.createObjectStore(ProjectionMetaTable.tableName)
+                yield* api.createObjectStore(ProjectionProgressTable.tableName)
+                yield* api.createIndex(
+                  ProjectionProgressTable.tableName,
+                  "byNamespace",
+                )
+              }),
+          )
+          const owner = yield* makeAccountProjection({
+            database: uniqueLabel("missing-cache"),
+            schema: ControlOnlySchema,
+            indexedDb: fakeIndexedDb,
+          })
+          const cache = makeDirectoryCache(makeProjectionDatabase(owner), {
+            userId: "alice",
+          })
+          const error = yield* cache.load.pipe(Effect.flip)
+          expect(error._tag).toBe("CacheUnavailable")
+          if (error._tag === "CacheUnavailable")
+            expect(error.cause).toMatchObject({
+              _tag: "ProjectionDatabaseMismatch",
+              table: DirectoryCacheTable.tableName,
+              reason: "missing-table",
+            })
+        }),
+      ),
+  )
 })

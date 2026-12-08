@@ -1,7 +1,8 @@
 import { IndexedDbTable } from "@effect/platform-browser"
 import * as Schema from "effect/Schema"
-import { projectionVersion } from "../replication/projection/ProjectionSchema.ts"
+import * as Projection from "../replication/projection/Projection.ts"
 import {
+  UserPreferenceAssignment,
   UserPreferenceSetting,
   userPreferenceDefaults,
   type PreferenceValues,
@@ -36,8 +37,22 @@ export type PreferenceProjectionRow = Schema.Schema.Type<
  * shared projection control tables. The application composes the physical
  * database from these tables; the domain never imports that composition.
  */
-export const PreferenceProjectionVersion = projectionVersion(
+export const PreferenceProjectionVersion = Projection.version(
   PreferenceProjectionTable,
+)
+
+/**
+ * The settled preference projection: explicit `UserPreferenceAssignment.v1`
+ * rows with native set/patch/remove semantics and the apply-first consumption
+ * surface. Defaults are never rows; handlers merge them on read.
+ */
+export const PreferenceProjection = Projection.eventRow(
+  UserPreferenceAssignment,
+  {
+    version: PreferenceProjectionVersion,
+    table: PreferenceProjectionTable,
+    schemaVersion: 1,
+  },
 )
 
 /**

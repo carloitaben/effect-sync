@@ -11,8 +11,9 @@ import * as Ref from "effect/Ref"
 import * as Semaphore from "effect/Semaphore"
 import * as Stream from "effect/Stream"
 import type {
-  AccountProjection,
   Handle,
+  ProjectionAccess,
+  ProjectionDatabaseMismatch,
   SessionError,
 } from "../browser/AccountProjection.ts"
 import { conflictsFor } from "../JournalReplay.ts"
@@ -23,7 +24,6 @@ import {
   ProjectionProgressTable,
   type ProjectionMetaRow,
   type ProjectionProgressRow,
-  type ProjectionVersion,
 } from "./ProjectionSchema.ts"
 
 /**
@@ -86,6 +86,7 @@ export class ProjectionBindingError extends Data.TaggedError(
 export type ProjectionFailure =
   | ProjectionError
   | ProjectionRepairRequired
+  | ProjectionDatabaseMismatch
   | SessionError
 
 class CasConflict extends Data.TaggedError("ProjectionCasConflict")<{}> {}
@@ -210,9 +211,9 @@ const projectionError = (
  */
 type ControlQueryBuilder = ProjectionQueryBuilder<ProjectionControlVersion>
 
-const controlQueryBuilder = <Table extends IndexedDbTable.AnyWithProps>(
-  qb: ProjectionQueryBuilder<ProjectionVersion<Table>>,
-): ControlQueryBuilder => qb
+const controlQueryBuilder = <Version extends IndexedDbVersion.AnyWithProps>(
+  qb: ProjectionQueryBuilder<Version>,
+): ControlQueryBuilder => qb as unknown as ControlQueryBuilder
 
 const metaTableOf = (qb: ControlQueryBuilder) =>
   qb.from(ProjectionMetaTable.tableName)
@@ -281,10 +282,15 @@ const progressRows = (
  */
 export const makeProjectionMaterializer = <
   Row,
-  Table extends IndexedDbTable.AnyWithProps,
+  Version extends IndexedDbVersion.AnyWithProps,
   R = never,
 >(options: {
-  readonly owner: AccountProjection<ProjectionVersion<Table>>
+  /**
+   * The explicit typed owner seam. Ordinary composition supplies the checked
+   * capability's `use` (which validates the real tables first); specialized
+   * and infrastructure tests may pass an `AccountProjection` directly.
+   */
+  readonly owner: ProjectionAccess<Version>
   readonly journal: EventJournal.EventJournal["Service"]
   readonly storeId: EventLogMessage.StoreId
   /**
@@ -298,11 +304,10 @@ export const makeProjectionMaterializer = <
     readonly resourceKey: string
   }
   /** The shared control-table names of the caller's native version. */
-  readonly controls: ProjectionControlNames<ProjectionVersion<Table>>
-  readonly domain: ProjectionDomain<ProjectionVersion<Table>, Row, R>
+  readonly controls: ProjectionControlNames<Version>
+  readonly domain: ProjectionDomain<Version, Row, R>
 }): Effect.Effect<ProjectionMaterializer<Row>, ProjectionBindingError, R> =>
   Effect.gen(function* () {
-    type Version = ProjectionVersion<Table>
     // Capture the domain's environment once: `prepare` is the only hook that
     // may need services, and every later apply/rebuild call is environment-free.
     const domainContext = yield* Effect.context<R>()

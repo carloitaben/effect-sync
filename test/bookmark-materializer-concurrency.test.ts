@@ -3,17 +3,16 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import { type EventLogMessage } from "effect/eventlog"
 import * as Fiber from "effect/Fiber"
-import { BookmarkProjectionDomain } from "../src/bookmarks/BookmarkMaterializer.ts"
 import {
+  BookmarkProjection,
   BookmarkProjectionVersion,
   type BookmarkProjectionRow,
 } from "../src/bookmarks/BookmarkProjection.ts"
 import { BookmarkRow, BookmarkStore } from "../src/bookmarks/Bookmarks.ts"
 import type { ProjectionDomain } from "../src/replication/projection/ProjectionMaterializer.ts"
-import { makeProjectionMaterializer } from "../src/replication/projection/ProjectionMaterializer.ts"
-import { ProjectionControls } from "../src/replication/projection/ProjectionSchema.ts"
 import {
   bookmark,
+  bookmarkMaterializer,
   inspectMeta,
   inspectProgress,
   inspectRows,
@@ -51,7 +50,7 @@ const gatedDomain = (
 > => {
   let first = true
   return {
-    ...BookmarkProjectionDomain,
+    ...BookmarkProjection,
     prepare: (options) =>
       Effect.gen(function* () {
         if (first) {
@@ -59,7 +58,7 @@ const gatedDomain = (
           yield* Deferred.succeed(entered, undefined)
           yield* Deferred.await(release)
         }
-        return yield* BookmarkProjectionDomain.prepare(options)
+        return yield* BookmarkProjection.prepare(options)
       }),
   }
 }
@@ -102,20 +101,15 @@ describe("bookmark materializer revision fence", () => {
           entered,
           release,
         } = yield* twoInstances("stale-apply")
-        const a = yield* makeProjectionMaterializer({
+        const a = yield* bookmarkMaterializer({
+          account,
           owner: ownerA,
           journal: journalA,
-          storeId,
-          binding: { parse: BookmarkStore.parse, resourceKey: account },
-          controls: ProjectionControls,
-          domain: BookmarkProjectionDomain,
         })
-        const b = yield* makeProjectionMaterializer({
+        const b = yield* bookmarkMaterializer({
+          account,
           owner: ownerB,
           journal: journalB,
-          storeId,
-          binding: { parse: BookmarkStore.parse, resourceKey: account },
-          controls: ProjectionControls,
           domain: gatedDomain(entered, release),
         })
 
@@ -166,20 +160,15 @@ describe("bookmark materializer revision fence", () => {
             entered,
             release,
           } = yield* twoInstances("stale-rebuild")
-          const a = yield* makeProjectionMaterializer({
+          const a = yield* bookmarkMaterializer({
+            account,
             owner: ownerA,
             journal: journalA,
-            storeId,
-            binding: { parse: BookmarkStore.parse, resourceKey: account },
-            controls: ProjectionControls,
-            domain: BookmarkProjectionDomain,
           })
-          const b = yield* makeProjectionMaterializer({
+          const b = yield* bookmarkMaterializer({
+            account,
             owner: ownerB,
             journal: journalB,
-            storeId,
-            binding: { parse: BookmarkStore.parse, resourceKey: account },
-            controls: ProjectionControls,
             domain: gatedDomain(entered, release),
           })
 

@@ -3,15 +3,18 @@ import * as Effect from "effect/Effect"
 import { EventRow } from "effect/eventlog"
 import * as Layer from "effect/Layer"
 import * as SubscriptionRef from "effect/SubscriptionRef"
+import * as Mutation from "../replication/Mutation.ts"
 import * as RowProjection from "../replication/projection/MemoryProjection.ts"
-import type { BookmarkProjectionRow } from "./BookmarkProjection.ts"
+import {
+  BookmarkProjection,
+  type BookmarkProjectionRow,
+} from "./BookmarkProjection.ts"
 import {
   BookmarkRow,
   ReadBookmarks,
   WriteBookmark,
   type Bookmark,
 } from "./Bookmarks.ts"
-import { BookmarkProjectionRuntime } from "./BookmarksRuntime.ts"
 
 const makeProjection = RowProjection.makeMapProjection(
   (bookmark: Bookmark) => bookmark.characterId,
@@ -38,7 +41,7 @@ const writeBookmark = WriteBookmark.toLayer(
 )
 
 /** Explicit in-memory adapter: independent cold oracle, not a storage fallback. */
-export const layer = Layer.merge(writeBookmark, readBookmarks)
+export const layerMemory = Layer.merge(writeBookmark, readBookmarks)
 
 const toBookmarks = (
   rows: ReadonlyArray<BookmarkProjectionRow>,
@@ -56,13 +59,13 @@ const toBookmarks = (
  * materializer only runs after the journal commit (afterWrite) or on a read,
  * never inside the journal transaction.
  */
-export const persistentLayer = Layer.merge(
-  WriteBookmark.toLayer(RowProjection.journalOnlyHandler(BookmarkRow)),
+export const layer = Layer.merge(
+  WriteBookmark.toLayer(Mutation.journalOnlyHandler(BookmarkRow)),
   ReadBookmarks.toLayer(
     Effect.map(
-      BookmarkProjectionRuntime,
-      (runtime) => () =>
-        runtime.all.pipe(
+      BookmarkProjection.get,
+      (projection) => () =>
+        projection.all.pipe(
           // `ReadBookmarks` has no error channel; a projection storage failure
           // is a defect carrying the explicit ProjectionError so the Atom is a
           // visible failure rather than stale/empty healthy rows.

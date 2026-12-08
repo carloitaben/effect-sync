@@ -1,12 +1,10 @@
 import { describe, expect, expectTypeOf, it } from "@effect/vitest"
 import * as Context from "effect/Context"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
-import * as SchemaBinary from "effect/encoding/SchemaBinary"
-import { Event, EventJournal, EventLogRemote } from "effect/eventlog"
+import { Event, EventJournal } from "effect/eventlog"
 import * as Exit from "effect/Exit"
 import * as Layer from "effect/Layer"
-import * as KeyValueStore from "effect/persistence/KeyValueStore"
-import * as PubSub from "effect/PubSub"
 import { AtomRegistry } from "effect/reactivity"
 import * as AsyncResult from "effect/reactivity/AsyncResult"
 import type * as Atom from "effect/reactivity/Atom"
@@ -14,263 +12,48 @@ import * as Ref from "effect/Ref"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
-import type { AccountProjection } from "../src/replication/browser/AccountProjection.ts"
-import {
-  makeAccountProjection,
-  ProjectionDatabase,
-} from "../src/replication/browser/AccountProjection.ts"
+import * as SubscriptionRef from "effect/SubscriptionRef"
+import { ProjectionDatabase } from "../src/replication/browser/AccountProjection.ts"
 import * as BrowserReplica from "../src/replication/BrowserReplica.ts"
 import * as Definition from "../src/replication/Definition.ts"
 import { replayOnly } from "../src/replication/JournalReplay.ts"
 import * as Mutation from "../src/replication/Mutation.ts"
-import type { MaterializationResult } from "../src/replication/projection/ProjectionMaterializer.ts"
-import type { ProjectionRuntimeFailure } from "../src/replication/projection/ProjectionRuntime.ts"
-import * as Query from "../src/replication/Query.ts"
-import * as Replica from "../src/replication/Replica.ts"
 import * as ReplicaAtom from "../src/replication/ReplicaAtom.ts"
-import { prefixedStore } from "../src/replication/ReplicaDescriptor.ts"
 import {
-  replicaAddressForDatabase,
-  type ReplicaPlatform,
-} from "../src/replication/ReplicaPlatform.ts"
-import {
-  fakeIndexedDb,
+  NoteCompaction,
   NoteDefinition,
-  NoteProjectionSchema,
-  NoteProjectionVersion,
+  NoteDescriptor,
+  NoteHandlers,
+  NoteProjection,
+  NoteProjectionTable,
   NoteReplica,
   NoteRow,
   NoteStore,
   ReadNotes,
-  uniqueDatabase,
   WriteNote,
+  notePayload,
 } from "./persistent/fixture.ts"
-
-class ProbeError extends Schema.TaggedError<
-  ProbeError,
-  { readonly brand: unique symbol }
->()("PersistentProbeError", {}) {}
-
-const ChangedEvent = Event.make({
-  tag: "PersistentChanged.v1",
-  primaryKey: () => "one",
-  payload: Schema.String,
-  success: Schema.String,
-  error: ProbeError,
-})
-const Changed = Mutation.make(ChangedEvent.tag, {
-  version: 1,
-  event: ChangedEvent,
-})
-const ReadSnapshot = Query.make("ReadSnapshot", {
-  success: Schema.Array(Schema.String),
-})
-const TestDefinition = Definition.make({
-  version: 1,
-  models: [],
-  mutations: [Changed],
-  queries: [ReadSnapshot],
-})
-
-const TestStore = prefixedStore("persistent-constructor")
-const compaction = Layer.empty
-
-/** Typed projection capability required by the test runtime layer. */
-class Capability extends Context.Service<Capability, string>()(
-  "PersistentConstructorTest/Capability",
-) {}
-
-class RuntimeUnavailable extends Schema.TaggedError<
-  RuntimeUnavailable,
-  { readonly brand: unique symbol }
->()("PersistentRuntimeUnavailable", {}) {}
-
-/** A custom lifecycle's own root-supplied capability. */
-class LifecyclePermission extends Context.Service<
-  LifecyclePermission,
-  boolean
->()("PersistentConstructorTest/LifecyclePermission") {}
-
-/** A custom lifecycle's own build failure. */
-class LifecycleUnavailable extends Schema.TaggedError<
-  LifecycleUnavailable,
-  { readonly brand: unique symbol }
->()("PersistentLifecycleUnavailable", {}) {}
-
-/**
- * The domain's typed runtime service tag; `BrowserReplica.persistent` owns
- * providing it to handlers, queries and locals.
- */
-class NoteRuntime extends Context.Service<
-  NoteRuntime,
-  {
-    readonly rebuild: Effect.Effect<
-      MaterializationResult,
-      ProjectionRuntimeFailure
-    >
-    readonly all: Effect.Effect<ReadonlyArray<string>, ProjectionRuntimeFailure>
-    readonly persisted: Effect.Effect<
-      ReadonlyArray<string>,
-      ProjectionRuntimeFailure
-    >
-    readonly changes: Stream.Stream<void>
-    readonly afterWrite: Effect.Effect<void>
-  }
->()("PersistentConstructorTest/NoteRuntime") {}
-
-const result: MaterializationResult = {
-  revision: 1,
-  appliedEntries: 0,
-  changedRows: 0,
-  rebuilt: false,
-}
-
-const runtimeShape = (options?: {
-  readonly rows?: ReadonlyArray<string>
-  readonly changes?: Stream.Stream<void>
-  readonly afterWrite?: Effect.Effect<void>
-}): NoteRuntime["Service"] => ({
-  rebuild: Effect.succeed({ ...result, rebuilt: true }),
-  all: Effect.succeed(options?.rows ?? []),
-  persisted: Effect.succeed(options?.rows ?? []),
-  changes: options?.changes ?? Stream.empty,
-  afterWrite: options?.afterWrite ?? Effect.void,
-})
-
-const projectionOwner: AccountProjection<typeof NoteProjectionVersion> = {
-  name: "constructor-test-projection",
-  session: Effect.succeed({ _tag: "Open", databaseVersion: 1 }),
-  sessionChanges: Stream.empty,
-  acquire: Effect.die("unused constructor test projection"),
-  use: () => Effect.die("unused constructor test projection"),
-}
-
-const projectionLayer = Layer.succeed(
-  ProjectionDatabase<typeof NoteProjectionVersion>(),
-  projectionOwner,
-)
-
-const runtimeFor = (shape: NoteRuntime["Service"]) => ({
-  service: NoteRuntime,
-  make: ({
-    owner,
-  }: {
-    readonly account: string
-    readonly owner: AccountProjection<typeof NoteProjectionVersion>
-    readonly platform: ReplicaPlatform
-  }) => {
-    void owner
-    return Effect.succeed(shape)
-  },
-})
-
-/**
- * Runtime layer typed like a real projection vertical: it requires an explicit
- * capability and can fail with a typed runtime error. No optional owner field.
- */
-const capabilityMake =
-  (shape: NoteRuntime["Service"]) =>
-  ({
-    owner,
-  }: {
-    readonly account: string
-    readonly owner: AccountProjection<typeof NoteProjectionVersion>
-    readonly platform: ReplicaPlatform
-  }) =>
-    Effect.gen(function* () {
-      void owner
-      const capability = yield* Capability
-      if (capability === "") return yield* new RuntimeUnavailable()
-      return shape
-    })
+import {
+  NoteProjectionSchema,
+  account,
+  normalizedError,
+  openOwner,
+  openReplica,
+  platformFor,
+  uniqueDatabase,
+  withSchema,
+} from "./persistent/harness.ts"
 
 const ownerOf = (
   journal: EventJournal.EventJournal["Service"],
 ): BrowserReplica.Owner["Service"] => ({
-  userId: "alice",
-  platform: {
-    resolveAddress: replicaAddressForDatabase,
-    journal: () => Layer.succeed(EventJournal.EventJournal, journal),
-    remote: () => Layer.effect(EventLogRemote.EventLogRemote, Effect.never),
-    registerIdentity: () => Effect.void,
-    withIdentityLock: (_id, effect) => effect,
-    persistent: KeyValueStore.layerMemory,
-    session: KeyValueStore.layerMemory,
-    recoveryHints: Stream.empty,
-  } satisfies ReplicaPlatform,
+  userId: account,
+  platform: platformFor(journal),
 })
-
-const ownerLayer = (journal: EventJournal.EventJournal["Service"]) =>
-  BrowserReplica.bindOwner(
-    Layer.succeed(BrowserReplica.Owner, ownerOf(journal)),
-    (userId) => ({
-      resource: TestStore,
-      resourceKey: userId,
-      identityStorageKey: `${TestStore.journalDatabase(userId)}-identity`,
-      compaction,
-      syncPolicy: { _tag: "AlwaysOnline" },
-    }),
-  )
-
-const persistentLayer = (
-  journal: EventJournal.EventJournal["Service"],
-  options: {
-    readonly shape: NoteRuntime["Service"]
-    readonly replay?: Replica.ReplaySelection
-    readonly lifecycle?: Layer.Layer<Mutation.ClientLifecycle>
-    readonly onApply?: (payload: string) => void
-  },
-) =>
-  BrowserReplica.persistent(ownerLayer(journal), {
-    name: "persistent-constructor",
-    definition: TestDefinition,
-    runtime: {
-      service: NoteRuntime,
-      make: runtimeFor(options.shape).make,
-    },
-    handlers: Layer.merge(
-      Changed.toLayer(({ payload }) =>
-        Effect.sync(() => {
-          options.onApply?.(payload)
-          return payload
-        }),
-      ),
-      ReadSnapshot.toLayer(
-        Effect.map(
-          NoteRuntime,
-          (runtime) => () => runtime.all.pipe(Effect.orDie),
-        ),
-      ),
-    ),
-    locals: Layer.empty,
-    ...(options.lifecycle === undefined
-      ? {}
-      : { lifecycle: options.lifecycle }),
-    ...(options.replay === undefined ? {} : { replay: options.replay }),
-  })
-
-const encode = Schema.encodeSync(SchemaBinary.toCodec(Changed.payloadSchema))
-
-const seed = (journal: EventJournal.EventJournal["Service"], payload: string) =>
-  journal.writeMany({
-    entries: [
-      {
-        event: Changed.name,
-        primaryKey: "one",
-        payload: encode(payload),
-      },
-    ],
-    effect: () => Effect.void,
-  })
 
 const withJournal = <A, E, R>(
   f: (journal: EventJournal.EventJournal["Service"]) => Effect.Effect<A, E, R>,
 ) => Effect.flatMap(EventJournal.makeMemory, f)
-
-const spaceOf = (context: Context.Context<any>) =>
-  Context.get(context, BrowserReplica.Service).space(
-    Context.get(context, BrowserReplica.Controls).storeId,
-  )
 
 const settled = { suspendOnWaiting: true } as const
 
@@ -294,320 +77,42 @@ const awaitValue = <A, E>(
     return Effect.sync(cancel)
   })
 
-describe("BrowserReplica.persistent composition", () => {
+describe("BrowserReplica.persistent ordinary composition", () => {
+  it("requires the generic owner and checked database, and provides its own service", () => {
+    type Services = Layer.Services<typeof NoteReplica>
+    expectTypeOf<
+      Extract<Services, BrowserReplica.Owner>
+    >().toEqualTypeOf<BrowserReplica.Owner>()
+    expectTypeOf<
+      Extract<Services, ProjectionDatabase>
+    >().toEqualTypeOf<ProjectionDatabase>()
+    expectTypeOf<
+      Extract<Services, BrowserReplica.BoundOwner>
+    >().toEqualTypeOf<never>()
+    // The feature's typed service is internal to the constructor; ordinary
+    // callers never provide or require it.
+    type NoteService = Context.Service.Identifier<typeof NoteProjection.service>
+    expectTypeOf<Extract<Services, NoteService>>().toEqualTypeOf<never>()
+  })
+
   it.effect(
-    "awaits projection materialization only after the journal commit",
+    "writes journal-first and reads the durable projection without a custom runtime",
     () =>
       withJournal((journal) =>
         Effect.gen(function* () {
-          const trace: Array<string> = []
-          let committedAtMaterialization = -1
-          const layer = persistentLayer(journal, {
-            shape: runtimeShape({
-              rows: ["projected"],
-              afterWrite: Effect.gen(function* () {
-                committedAtMaterialization = (yield* journal.entries.pipe(
-                  Effect.orDie,
-                )).length
-                trace.push("materialize")
-              }),
-            }),
-            onApply: () => trace.push("apply"),
-          })
-          const scope = yield* Scope.make()
-          const context = yield* Layer.buildWithScope(
-            layer.pipe(Layer.provide(projectionLayer)),
-            scope,
+          const owner = yield* openOwner(uniqueDatabase("ordinary"))
+          const { space, scope } = yield* openReplica(journal, owner.database)
+          yield* space.mutate(
+            WriteNote,
+            NoteRow.set({ id: "note-1", text: "hello" }).payload,
           )
-          const space = yield* spaceOf(context)
-          const value = yield* space.mutate(Changed, "written")
-          expect(value).toBe("written")
-          // Journal-first: the durable entry exists before materialization and
-          // `afterApply` never materializes.
-          expect(trace).toEqual(["apply", "materialize"])
-          expect(committedAtMaterialization).toBe(1)
           expect(yield* journal.entries).toHaveLength(1)
-          const rows = yield* space.query(ReadSnapshot, undefined)
-          expect(rows).toEqual(["projected"])
+          const rows = yield* space.query(ReadNotes, undefined)
+          expect(rows.get("note-1")).toEqual({ id: "note-1", text: "hello" })
           yield* Scope.close(scope, Exit.void)
+          yield* Scope.close(owner.scope, Exit.void)
         }),
       ),
-  )
-
-  it.effect("does not run write materialization for a rejected mutation", () =>
-    withJournal((journal) =>
-      Effect.gen(function* () {
-        let materialized = 0
-        const layer = BrowserReplica.persistent(ownerLayer(journal), {
-          name: "persistent-rejected",
-          definition: TestDefinition,
-          runtime: {
-            service: NoteRuntime,
-            make: runtimeFor(
-              runtimeShape({
-                afterWrite: Effect.sync(() => {
-                  materialized += 1
-                }),
-              }),
-            ).make,
-          },
-          handlers: Layer.merge(
-            Changed.toLayer(() => Effect.fail(new ProbeError())),
-            ReadSnapshot.toLayer(() => Effect.succeed([])),
-          ),
-          locals: Layer.empty,
-        })
-        const scope = yield* Scope.make()
-        const context = yield* Layer.buildWithScope(
-          layer.pipe(Layer.provide(projectionLayer)),
-          scope,
-        )
-        const space = yield* spaceOf(context)
-        const rejected = yield* space.mutate(Changed, "no").pipe(Effect.exit)
-        expect(rejected._tag).toBe("Failure")
-        expect(materialized).toBe(0)
-        expect(yield* journal.entries).toEqual([])
-        yield* Scope.close(scope, Exit.void)
-      }),
-    ),
-  )
-
-  it.effect("lets a vertical override the journal-first lifecycle", () =>
-    withJournal((journal) =>
-      Effect.gen(function* () {
-        const trace: Array<string> = []
-        let defaultCalls = 0
-        const layer = persistentLayer(journal, {
-          shape: runtimeShape({
-            afterWrite: Effect.sync(() => {
-              defaultCalls += 1
-            }),
-          }),
-          lifecycle: Layer.succeed(Mutation.ClientLifecycle, {
-            afterApply: (operation) =>
-              Effect.sync(() => trace.push(`apply:${operation}`)),
-            afterWrite: (operation) =>
-              Effect.gen(function* () {
-                const entries = yield* journal.entries.pipe(Effect.orDie)
-                trace.push(`write:${operation}:${entries.length}`)
-              }),
-          }),
-        })
-        const scope = yield* Scope.make()
-        const context = yield* Layer.buildWithScope(
-          layer.pipe(Layer.provide(projectionLayer)),
-          scope,
-        )
-        const space = yield* spaceOf(context)
-        yield* space.mutate(Changed, "custom")
-        expect(trace).toEqual([
-          "apply:PersistentChanged.v1",
-          "write:PersistentChanged.v1:1",
-        ])
-        expect(defaultCalls).toBe(0)
-        yield* Scope.close(scope, Exit.void)
-      }),
-    ),
-  )
-
-  it.effect("provides the runtime service to extra locals", () =>
-    withJournal((journal) =>
-      Effect.gen(function* () {
-        class Probe extends Context.Service<
-          Probe,
-          { readonly rows: Effect.Effect<ReadonlyArray<string>> }
-        >()("PersistentConstructorTest/Probe") {}
-        const layer = BrowserReplica.persistent(ownerLayer(journal), {
-          name: "persistent-locals",
-          definition: TestDefinition,
-          runtime: {
-            service: NoteRuntime,
-            make: runtimeFor(runtimeShape({ rows: ["from-runtime"] })).make,
-          },
-          locals: Layer.effect(
-            Probe,
-            Effect.map(NoteRuntime, (runtime) => ({
-              rows: runtime.all.pipe(Effect.orDie),
-            })),
-          ),
-          handlers: Layer.merge(
-            Changed.toLayer(({ payload }) => Effect.succeed(payload)),
-            ReadSnapshot.toLayer(
-              Effect.map(
-                NoteRuntime,
-                (runtime) => () => runtime.all.pipe(Effect.orDie),
-              ),
-            ),
-          ),
-        })
-        const context = yield* Layer.build(
-          layer.pipe(Layer.provide(projectionLayer)),
-        )
-        const probe = Context.get(context, Probe)
-        expect(yield* probe.rows).toEqual(["from-runtime"])
-      }),
-    ),
-  )
-
-  it.effect("defaults changes to the projection runtime stream", () =>
-    withJournal((journal) =>
-      Effect.gen(function* () {
-        const published = yield* PubSub.unbounded<void>()
-        const layer = persistentLayer(journal, {
-          shape: runtimeShape({
-            changes: Stream.concat(
-              Stream.make(undefined),
-              Stream.fromPubSub(published),
-            ),
-          }),
-        })
-        const context = yield* Layer.build(
-          layer.pipe(Layer.provide(projectionLayer)),
-        )
-        const space = yield* spaceOf(context)
-        const seen = yield* Ref.make(0)
-        yield* Effect.forkScoped(
-          space.changes.pipe(
-            Stream.take(2),
-            Stream.runForEach(() => Ref.update(seen, (count) => count + 1)),
-          ),
-        )
-        yield* Effect.yieldNow
-        yield* PubSub.publish(published, undefined)
-        yield* Effect.yieldNow
-        expect(yield* Ref.get(seen)).toBe(2)
-      }),
-    ),
-  )
-
-  it.effect(
-    "replays nothing by default and only selected tags on request",
-    () =>
-      withJournal((journal) =>
-        Effect.gen(function* () {
-          yield* seed(journal, "durable")
-          const counts = { default: 0, selected: 0 }
-          const build = (
-            key: "default" | "selected",
-            replay?: Replica.ReplaySelection,
-          ) =>
-            Effect.gen(function* () {
-              // The default path omits `replay` entirely so the constructor's
-              // own default decides; passing `replayNothing` explicitly would
-              // not prove the default.
-              const layer = persistentLayer(journal, {
-                shape: runtimeShape({ rows: ["projected"] }),
-                ...(replay === undefined ? {} : { replay }),
-                onApply: () => {
-                  counts[key] += 1
-                },
-              })
-              const context = yield* Layer.build(
-                layer.pipe(Layer.provide(projectionLayer)),
-              )
-              const space = yield* spaceOf(context)
-              const rows = yield* space.query(ReadSnapshot, undefined)
-              expect(rows).toEqual(["projected"])
-            })
-          yield* build("default")
-          yield* build("selected", replayOnly([Changed.name]))
-          expect(counts).toEqual({ default: 0, selected: 1 })
-          expect(yield* journal.entries).toHaveLength(1)
-        }),
-      ),
-  )
-
-  it.effect(
-    "keeps the runtime capability and typed error in the Layer channel",
-    () =>
-      Effect.gen(function* () {
-        const journal = yield* EventJournal.makeMemory
-        const layer = BrowserReplica.persistent(ownerLayer(journal), {
-          name: "persistent-types",
-          definition: TestDefinition,
-          runtime: {
-            service: NoteRuntime,
-            make: capabilityMake(runtimeShape()),
-          },
-          handlers: Layer.merge(
-            Changed.toLayer(({ payload }) => Effect.succeed(payload)),
-            ReadSnapshot.toLayer(() => Effect.succeed([])),
-          ),
-          locals: Layer.empty,
-        })
-        type Services = Layer.Services<typeof layer>
-        expectTypeOf<
-          Extract<Services, Capability>
-        >().toEqualTypeOf<Capability>()
-        expectTypeOf<Extract<Services, NoteRuntime>>().toEqualTypeOf<never>()
-        expectTypeOf<
-          Extract<Layer.Error<typeof layer>, RuntimeUnavailable>
-        >().toEqualTypeOf<RuntimeUnavailable>()
-        const missingHandler = BrowserReplica.persistent(ownerLayer(journal), {
-          name: "persistent-missing-handler",
-          definition: TestDefinition,
-          runtime: {
-            service: NoteRuntime,
-            make: runtimeFor(runtimeShape()).make,
-          },
-          handlers: Changed.toLayer(({ payload }) => Effect.succeed(payload)),
-          locals: Layer.empty,
-        })
-        // Omitting a declared query's handler keeps that handler identifier an
-        // outstanding requirement instead of hiding it.
-        type SnapshotHandler = Context.Service.Identifier<
-          (typeof ReadSnapshot)["handler"]
-        >
-        expectTypeOf<
-          Extract<Layer.Services<typeof missingHandler>, SnapshotHandler>
-        >().toEqualTypeOf<SnapshotHandler>()
-      }),
-  )
-
-  it.effect(
-    "propagates a custom lifecycle's requirement and typed error through the constructor",
-    () =>
-      Effect.gen(function* () {
-        const journal = yield* EventJournal.makeMemory
-        const lifecycle = Layer.effect(
-          Mutation.ClientLifecycle,
-          Effect.gen(function* () {
-            const permitted = yield* LifecyclePermission
-            if (!permitted) return yield* new LifecycleUnavailable()
-            return {
-              afterApply: () => Effect.void,
-              afterWrite: () => Effect.void,
-            }
-          }),
-        )
-        const layer = BrowserReplica.persistent(ownerLayer(journal), {
-          name: "persistent-lifecycle-types",
-          definition: TestDefinition,
-          runtime: {
-            service: NoteRuntime,
-            make: runtimeFor(runtimeShape()).make,
-          },
-          handlers: Layer.merge(
-            Changed.toLayer(({ payload }) => Effect.succeed(payload)),
-            ReadSnapshot.toLayer(() => Effect.succeed([])),
-          ),
-          locals: Layer.empty,
-          lifecycle,
-        })
-        type Services = Layer.Services<typeof layer>
-        expectTypeOf<
-          Extract<Services, LifecyclePermission>
-        >().toEqualTypeOf<LifecyclePermission>()
-        expectTypeOf<
-          Extract<Layer.Error<typeof layer>, LifecycleUnavailable>
-        >().toEqualTypeOf<LifecycleUnavailable>()
-        // Supplying the projection leaves only the lifecycle's own requirement
-        // outstanding.
-        const withProjection = layer.pipe(Layer.provide(projectionLayer))
-        expectTypeOf<
-          Extract<Layer.Services<typeof withProjection>, LifecyclePermission>
-        >().toEqualTypeOf<LifecyclePermission>()
-      }),
   )
 
   it.effect(
@@ -615,43 +120,24 @@ describe("BrowserReplica.persistent composition", () => {
     () =>
       withJournal((journal) =>
         Effect.gen(function* () {
-          const ownerScope = yield* Scope.make()
-          const owner = yield* Scope.provide(
-            makeAccountProjection({
-              database: uniqueDatabase("atom"),
-              schema: NoteProjectionSchema,
-              indexedDb: fakeIndexedDb,
-            }),
-            ownerScope,
-          )
-          const layer = NoteReplica.layer(
-            Layer.succeed(BrowserReplica.Owner, ownerOf(journal)),
-          ).pipe(
+          const owner = yield* openOwner(uniqueDatabase("atom"))
+          const layer = NoteReplica.pipe(
             Layer.provide(
-              Layer.succeed(
-                ProjectionDatabase<typeof NoteProjectionVersion>(),
-                owner,
-              ),
+              Layer.succeed(BrowserReplica.Owner, ownerOf(journal)),
             ),
+            Layer.provide(Layer.succeed(ProjectionDatabase, owner.database)),
           )
-          const graphs = ReplicaAtom.family((_account: string) =>
-            ReplicaAtom.make(layer),
-          )
-          const graph = graphs("alice")
-          // The family retains the graph while its runtime is reachable.
-          expect(graphs("alice")).toBe(graph)
-
-          const bounds = ReplicaAtom.family((account: string) =>
-            graph.bind(NoteStore.make(account), NoteDefinition),
-          )
-          const bound = bounds("alice")
-          expect(bounds("alice")).toBe(bound)
+          const notes = ReplicaAtom.register(NoteDefinition, {
+            key: Schema.String,
+            spaceId: (storeAccount) => NoteStore.make(storeAccount),
+            layer: () => layer,
+          })
+          const bound = notes.at(account)
+          // Registration retains the graph and bound surface per canonical key.
+          expect(notes.at(account)).toBe(bound)
           const query = bound.query(ReadNotes)(undefined)
           // Binding composes the same definition-scoped query family.
           expect(bound.query(ReadNotes)(undefined)).toBe(query)
-          expect(
-            graph.query(NoteStore.make("alice"), ReadNotes)(undefined),
-          ).toBe(query)
 
           const registry = yield* Effect.acquireRelease(
             Effect.sync(() => AtomRegistry.make()),
@@ -685,7 +171,557 @@ describe("BrowserReplica.persistent composition", () => {
           expect(yield* journal.entries).toHaveLength(1)
 
           unmount()
-          yield* Scope.close(ownerScope, Exit.void)
+          yield* Scope.close(owner.scope, Exit.void)
+        }),
+      ),
+  )
+})
+
+const noteRowsIn = (database: string, userId: string) =>
+  withSchema(database, NoteProjectionSchema, (qb) =>
+    qb
+      .from(NoteProjectionTable.tableName)
+      .select("byNamespace")
+      .equals(NoteStore.make(userId)),
+  )
+
+/**
+ * One memo map is shared by every runtime in one atom registry. An ordinary
+ * vertical is a module constant, so its layer identity is the same for every
+ * account; only the owner/capability layers differ per account.
+ */
+describe("BrowserReplica.persistent one memo map across accounts", () => {
+  it.effect(
+    "rebinds the ordinary layer per account while keeping each account's owner and capability shared",
+    () =>
+      Effect.gen(function* () {
+        const aliceDatabase = uniqueDatabase("fresh-alice")
+        const bobDatabase = uniqueDatabase("fresh-bob")
+        const aliceOwner = yield* openOwner(aliceDatabase)
+        const bobOwner = yield* openOwner(bobDatabase)
+        const aliceJournal = yield* EventJournal.makeMemory
+        const bobJournal = yield* EventJournal.makeMemory
+        const counts = {
+          owner: { alice: 0, bob: 0 },
+          capability: { alice: 0, bob: 0 },
+        }
+        const journals = { alice: aliceJournal, bob: bobJournal }
+        const capabilities = { alice: aliceOwner, bob: bobOwner }
+        // Mirrors the composition root: the per-account dependency layers are
+        // stable for one account and only the resource key differs.
+        const dependencies = new Map<
+          string,
+          Layer.Layer<BrowserReplica.Owner | ProjectionDatabase>
+        >()
+        const dependenciesFor = (userId: "alice" | "bob") => {
+          const existing = dependencies.get(userId)
+          if (existing !== undefined) return existing
+          const created = Layer.mergeAll(
+            Layer.effect(
+              BrowserReplica.Owner,
+              Effect.sync(() => {
+                counts.owner[userId] += 1
+                return {
+                  userId,
+                  platform: platformFor(journals[userId]),
+                }
+              }),
+            ),
+            Layer.effect(
+              ProjectionDatabase,
+              Effect.sync(() => {
+                counts.capability[userId] += 1
+                return capabilities[userId].database
+              }),
+            ),
+          )
+          dependencies.set(userId, created)
+          return created
+        }
+
+        const scope = yield* Scope.make()
+        const memoMap = yield* Layer.makeMemoMap
+        const build = (userId: "alice" | "bob") =>
+          Layer.buildWithMemoMap(
+            NoteReplica.pipe(Layer.provide(dependenciesFor(userId))),
+            memoMap,
+            scope,
+          )
+
+        const aliceFirst = yield* build("alice")
+        // A second activation for the same account reuses the same external
+        // owner and capability; only the vertical's own services rebuild.
+        const aliceSecond = yield* build("alice")
+        expect(counts).toEqual({
+          owner: { alice: 1, bob: 0 },
+          capability: { alice: 1, bob: 0 },
+        })
+        expect(
+          String(Context.get(aliceFirst, BrowserReplica.Controls).storeId),
+        ).toBe(String(NoteStore.make("alice")))
+        expect(
+          String(Context.get(aliceSecond, BrowserReplica.Controls).storeId),
+        ).toBe(String(NoteStore.make("alice")))
+
+        // The same module constant, provided with another account's
+        // dependencies, binds that account instead of reusing the first.
+        const bob = yield* build("bob")
+        expect(String(Context.get(bob, BrowserReplica.Controls).storeId)).toBe(
+          String(NoteStore.make("bob")),
+        )
+        expect(counts).toEqual({
+          owner: { alice: 1, bob: 1 },
+          capability: { alice: 1, bob: 1 },
+        })
+
+        const aliceSpace = yield* Context.get(
+          aliceFirst,
+          BrowserReplica.Service,
+        ).space(NoteStore.make("alice"))
+        const bobSpace = yield* Context.get(bob, BrowserReplica.Service).space(
+          NoteStore.make("bob"),
+        )
+
+        yield* aliceSpace.mutate(WriteNote, notePayload("alice-note", "alice"))
+        const aliceEntries = yield* aliceJournal.entries
+        const bobEntries = yield* bobJournal.entries
+        const bobRowsAfterAlice = yield* bobSpace.query(ReadNotes, undefined)
+        expect(aliceEntries).toHaveLength(1)
+        expect(bobEntries).toHaveLength(0)
+        expect(bobRowsAfterAlice.size).toBe(0)
+
+        yield* bobSpace.mutate(WriteNote, notePayload("bob-note", "bob"))
+        const aliceEntriesAfterBob = yield* aliceJournal.entries
+        const bobEntriesAfterBob = yield* bobJournal.entries
+        const aliceRowsAfterBob = yield* aliceSpace.query(ReadNotes, undefined)
+        const bobRowsAfterBob = yield* bobSpace.query(ReadNotes, undefined)
+        expect(aliceEntriesAfterBob).toHaveLength(1)
+        expect(bobEntriesAfterBob).toHaveLength(1)
+        expect(aliceRowsAfterBob.get("bob-note")).toBeUndefined()
+        expect(bobRowsAfterBob.get("bob-note")).toEqual({
+          id: "bob-note",
+          text: "bob",
+        })
+        // Each write materializes only into its own account's projection.
+        const aliceProjectionRows = yield* noteRowsIn(aliceDatabase, "alice")
+        const bobProjectionRows = yield* noteRowsIn(bobDatabase, "bob")
+        const aliceRowsInBobDatabase = yield* noteRowsIn(bobDatabase, "alice")
+        expect(aliceProjectionRows.map((row) => row.id)).toEqual(["alice-note"])
+        expect(bobProjectionRows).toEqual([
+          { namespace: NoteStore.make("bob"), id: "bob-note", text: "bob" },
+        ])
+        expect(aliceRowsInBobDatabase).toEqual([])
+
+        yield* Scope.close(scope, Exit.void)
+        yield* Scope.close(aliceOwner.scope, Exit.void)
+        yield* Scope.close(bobOwner.scope, Exit.void)
+      }),
+  )
+})
+
+class Probe extends Context.Service<
+  Probe,
+  SubscriptionRef.SubscriptionRef<ReadonlyArray<string>>
+>()("BrowserReplicaPersistentTest/Probe") {}
+
+describe("BrowserReplica.persistentResource specialized composition", () => {
+  const specialized = (
+    ownerLayer: Layer.Layer<BrowserReplica.BoundOwner, never, never>,
+  ) =>
+    BrowserReplica.persistentResource(ownerLayer, NoteDefinition, {
+      name: "persistent-notes-specialized",
+      projection: NoteProjection,
+      handlers: NoteHandlers,
+      locals: Layer.empty,
+    })
+
+  const boundAccount = (
+    ownerLayer: Layer.Layer<BrowserReplica.Owner, never, never>,
+  ) =>
+    BrowserReplica.accountResource(ownerLayer, {
+      name: "persistent-notes-specialized",
+      resource: NoteDescriptor.resource,
+      compaction: NoteCompaction,
+    })
+
+  it("shares the persistent constructor's one account capability and lifecycle", () => {
+    const layer = specialized(
+      boundAccount(
+        Layer.effect(
+          BrowserReplica.Owner,
+          Effect.succeed(ownerOf(Effect.runSync(EventJournal.makeMemory))),
+        ),
+      ),
+    )
+    expectTypeOf<
+      Extract<Layer.Services<typeof layer>, ProjectionDatabase>
+    >().toEqualTypeOf<ProjectionDatabase>()
+    type NoteService = Context.Service.Identifier<typeof NoteProjection.service>
+    expectTypeOf<
+      Extract<Layer.Services<typeof layer>, NoteService>
+    >().toEqualTypeOf<never>()
+  })
+
+  it.effect(
+    "default lifecycle materializes after the journal commit and serves rows",
+    () =>
+      withJournal((journal) =>
+        Effect.gen(function* () {
+          const owner = yield* openOwner(uniqueDatabase("specialized-default"))
+          const layer = specialized(
+            boundAccount(Layer.succeed(BrowserReplica.Owner, ownerOf(journal))),
+          )
+          const context = yield* Layer.build(
+            layer.pipe(
+              Layer.provide(Layer.succeed(ProjectionDatabase, owner.database)),
+            ),
+          )
+          const space = yield* Context.get(
+            context,
+            BrowserReplica.Service,
+          ).space(NoteStore.make(account))
+          yield* space.mutate(
+            WriteNote,
+            NoteRow.set({ id: "note-1", text: "hello" }).payload,
+          )
+          // The default afterWrite is the projection's materialization, so the
+          // durable rows are already readable without another apply.
+          const persisted = yield* NoteProjection.persisted.pipe(
+            Effect.provide(context),
+          )
+          expect(persisted.map((row) => row.id)).toEqual(["note-1"])
+          yield* Scope.close(owner.scope, Exit.void)
+        }),
+      ),
+  )
+
+  it.effect(
+    "builds explicit locals and lets a custom lifecycle observe them",
+    () =>
+      withJournal((journal) =>
+        Effect.gen(function* () {
+          const owner = yield* openOwner(uniqueDatabase("specialized-locals"))
+          const locals = Layer.effect(
+            Probe,
+            SubscriptionRef.make<ReadonlyArray<string>>([]),
+          )
+          const lifecycle = Layer.effect(
+            Mutation.ClientLifecycle,
+            Effect.map(Probe, (probe) => ({
+              afterApply: (operation) =>
+                SubscriptionRef.update(probe, (all) => [
+                  ...all,
+                  `apply:${operation}`,
+                ]),
+              afterWrite: (operation) =>
+                SubscriptionRef.update(probe, (all) => [
+                  ...all,
+                  `write:${operation}`,
+                ]),
+            })),
+          )
+          const layer = BrowserReplica.persistentResource(
+            boundAccount(Layer.succeed(BrowserReplica.Owner, ownerOf(journal))),
+            NoteDefinition,
+            {
+              name: "persistent-notes-specialized",
+              projection: NoteProjection,
+              handlers: NoteHandlers,
+              locals,
+              lifecycle,
+            },
+          )
+          const context = yield* Layer.build(
+            layer.pipe(
+              Layer.provide(Layer.succeed(ProjectionDatabase, owner.database)),
+            ),
+          )
+          const probe = Context.get(context, Probe)
+          const space = yield* Context.get(
+            context,
+            BrowserReplica.Service,
+          ).space(NoteStore.make(account))
+          yield* space.mutate(
+            WriteNote,
+            NoteRow.set({ id: "note-1", text: "hello" }).payload,
+          )
+          expect(yield* SubscriptionRef.get(probe)).toEqual([
+            `apply:${WriteNote.name}`,
+            `write:${WriteNote.name}`,
+          ])
+          yield* Scope.close(owner.scope, Exit.void)
+        }),
+      ),
+  )
+
+  it("closes a locals projection dependency and surfaces a lifecycle's typed channel", () => {
+    class LocalProjection extends Context.Service<LocalProjection, string>()(
+      "BrowserReplicaPersistentTest/LocalProjection",
+    ) {}
+    class LifecycleGate extends Context.Service<LifecycleGate, boolean>()(
+      "BrowserReplicaPersistentTest/LifecycleGate",
+    ) {}
+    class LifecycleDenied extends Schema.TaggedError<
+      LifecycleDenied,
+      { readonly brand: unique symbol }
+    >()("BrowserReplicaPersistentTest/LifecycleDenied", {}) {}
+    // Locals may consume the projection service; the constructor provides it.
+    const locals = Layer.effect(
+      LocalProjection,
+      Effect.map(NoteProjection.service, (service) => service.contract.table),
+    )
+    const lifecycle = Layer.effect(
+      Mutation.ClientLifecycle,
+      Effect.gen(function* () {
+        const allowed = yield* LifecycleGate
+        if (!allowed) return yield* new LifecycleDenied()
+        return {
+          afterApply: () => Effect.void,
+          afterWrite: () => Effect.void,
+        }
+      }),
+    )
+    const layer = BrowserReplica.persistentResource(
+      boundAccount(
+        Layer.succeed(
+          BrowserReplica.Owner,
+          ownerOf(Effect.runSync(EventJournal.makeMemory)),
+        ),
+      ),
+      NoteDefinition,
+      {
+        name: "persistent-notes-specialized",
+        projection: NoteProjection,
+        handlers: NoteHandlers,
+        locals,
+        lifecycle,
+      },
+    )
+    type ProjectionTag = Context.Service.Identifier<
+      typeof NoteProjection.service
+    >
+    // The projection requirement is internal to the constructor, and a local's
+    // own output is not a requirement of the layer.
+    expectTypeOf<
+      Extract<Layer.Services<typeof layer>, ProjectionTag>
+    >().toEqualTypeOf<never>()
+    expectTypeOf<
+      Extract<Layer.Services<typeof layer>, LocalProjection>
+    >().toEqualTypeOf<never>()
+    // The custom lifecycle's own requirement and typed build failure stay in
+    // the layer's channels.
+    expectTypeOf<
+      Extract<Layer.Services<typeof layer>, LifecycleGate>
+    >().toEqualTypeOf<LifecycleGate>()
+    expectTypeOf<
+      Extract<Layer.Error<typeof layer>, LifecycleDenied>
+    >().toEqualTypeOf<LifecycleDenied>()
+  })
+
+  it.effect("builds locals after the projection service is available", () =>
+    withJournal((journal) =>
+      Effect.gen(function* () {
+        const owner = yield* openOwner(
+          uniqueDatabase("specialized-projection-locals"),
+        )
+        class LocalProjectionTable extends Context.Service<
+          LocalProjectionTable,
+          string
+        >()("BrowserReplicaPersistentTest/LocalProjectionTable") {}
+        const locals = Layer.effect(
+          LocalProjectionTable,
+          Effect.map(
+            NoteProjection.service,
+            (service) => service.contract.table,
+          ),
+        )
+        const layer = BrowserReplica.persistentResource(
+          boundAccount(Layer.succeed(BrowserReplica.Owner, ownerOf(journal))),
+          NoteDefinition,
+          {
+            name: "persistent-notes-specialized",
+            projection: NoteProjection,
+            handlers: NoteHandlers,
+            locals,
+          },
+        )
+        const context = yield* Layer.build(
+          layer.pipe(
+            Layer.provide(Layer.succeed(ProjectionDatabase, owner.database)),
+          ),
+        )
+        expect(Context.get(context, LocalProjectionTable)).toBe(
+          NoteProjectionTable.tableName,
+        )
+        yield* Scope.close(owner.scope, Exit.void)
+      }),
+    ),
+  )
+
+  it.effect(
+    "explicit replay selection is installed on the native replica",
+    () =>
+      withJournal((journal) =>
+        Effect.gen(function* () {
+          const owner = yield* openOwner(uniqueDatabase("specialized-replay"))
+          const layer = BrowserReplica.persistentResource(
+            boundAccount(Layer.succeed(BrowserReplica.Owner, ownerOf(journal))),
+            NoteDefinition,
+            {
+              name: "persistent-notes-specialized",
+              projection: NoteProjection,
+              handlers: NoteHandlers,
+              locals: Layer.empty,
+              replay: replayOnly([WriteNote.name]),
+            },
+          )
+          const context = yield* Layer.build(
+            layer.pipe(
+              Layer.provide(Layer.succeed(ProjectionDatabase, owner.database)),
+            ),
+          )
+          const diagnostics = yield* Context.get(
+            context,
+            BrowserReplica.Controls,
+          ).diagnostics
+          const boot = diagnostics.recentEvents.find(
+            (event) => event.event === "boot",
+          )
+          expect(boot?.summary).toContain(`replaying ${WriteNote.name} only`)
+          yield* Scope.close(owner.scope, Exit.void)
+        }),
+      ),
+  )
+})
+
+/** The fixture row event declares no rejection; this local probe declares one. */
+class NoteWriteRejected extends Schema.TaggedError<
+  NoteWriteRejected,
+  { readonly brand: unique symbol }
+>()("NoteWriteRejected", {}) {}
+
+const RejectNoteEvent = Event.make({
+  tag: "RejectNote.v1",
+  primaryKey: () => "rejected",
+  payload: Schema.String,
+  success: Schema.Void,
+  error: NoteWriteRejected,
+})
+const RejectNote = Mutation.make(RejectNoteEvent.tag, {
+  version: 1,
+  event: RejectNoteEvent,
+})
+
+/**
+ * The rejection probe is declared on the fixture's own note resource so the
+ * accepted write is the ordinary `WriteNote` path. A rejected mutation never
+ * reaches the journal, so the descriptor's events/compaction stay unchanged.
+ */
+const RejectionDefinition = Definition.make({
+  version: 1,
+  models: [],
+  mutations: [WriteNote, RejectNote],
+  queries: [ReadNotes],
+})
+
+const RejectionHandlers = Layer.merge(
+  NoteHandlers,
+  RejectNote.toLayer(() => Effect.fail(new NoteWriteRejected())),
+)
+
+describe("BrowserReplica.persistent rejection", () => {
+  it("types the declared rejection locally", () => {
+    expectTypeOf<
+      Mutation.Rejection<typeof RejectNote>
+    >().toEqualTypeOf<NoteWriteRejected>()
+  })
+
+  it.effect(
+    "keeps a typed rejection out of the journal and materialization, then commits the next write",
+    () =>
+      withJournal((journal) =>
+        Effect.gen(function* () {
+          const owner = yield* openOwner(uniqueDatabase("rejected"))
+          const layer = BrowserReplica.persistent(RejectionDefinition, {
+            name: "persistent-rejected",
+            descriptor: NoteDescriptor,
+            projection: NoteProjection,
+            handlers: RejectionHandlers,
+            compaction: NoteCompaction,
+          })
+          const context = yield* Layer.build(
+            layer.pipe(
+              Layer.provide(
+                Layer.succeed(BrowserReplica.Owner, ownerOf(journal)),
+              ),
+              Layer.provide(Layer.succeed(ProjectionDatabase, owner.database)),
+            ),
+          )
+          const space = yield* Context.get(
+            context,
+            BrowserReplica.Service,
+          ).space(NoteStore.make(account))
+
+          // Prime the materializer so the change subscription below is ready
+          // before the first mutation; the empty projection emits no rows.
+          const initial = yield* NoteProjection.persisted.pipe(
+            Effect.provide(context),
+          )
+          expect(initial).toEqual([])
+
+          const changes = yield* Ref.make(0)
+          const mounted = yield* Deferred.make<void>()
+          const materialized = yield* Deferred.make<void>()
+          yield* Effect.forkScoped(
+            NoteProjection.changes.pipe(
+              Stream.runForEach(() =>
+                Effect.gen(function* () {
+                  const count = yield* Ref.updateAndGet(
+                    changes,
+                    (seen) => seen + 1,
+                  )
+                  if (count === 1) yield* Deferred.succeed(mounted, undefined)
+                  if (count === 2)
+                    yield* Deferred.succeed(materialized, undefined)
+                }),
+              ),
+              Effect.provide(context),
+            ),
+          )
+          yield* Deferred.await(mounted)
+
+          const rejected = yield* space
+            .mutate(RejectNote, "denied")
+            .pipe(Effect.exit)
+          expect(normalizedError(rejected)).toBeInstanceOf(NoteWriteRejected)
+          // No durable entry, no materialization of one, no projection change.
+          const durableAfterRejection = yield* journal.entries
+          expect(durableAfterRejection).toEqual([])
+          const persistedAfterRejection = yield* NoteProjection.persisted.pipe(
+            Effect.provide(context),
+          )
+          expect(persistedAfterRejection).toEqual([])
+          const emissionsAfterRejection = yield* Ref.get(changes)
+          expect(emissionsAfterRejection).toBe(1)
+
+          yield* space.mutate(
+            WriteNote,
+            NoteRow.set({ id: "note-1", text: "hello" }).payload,
+          )
+          // The accepted write commits durably, materializes, and publishes.
+          yield* Deferred.await(materialized)
+          const durable = yield* journal.entries
+          expect(durable).toHaveLength(1)
+          const persisted = yield* NoteProjection.persisted.pipe(
+            Effect.provide(context),
+          )
+          expect(persisted.map((row) => row.id)).toEqual(["note-1"])
+          const rows = yield* space.query(ReadNotes, undefined)
+          expect(rows.get("note-1")).toEqual({ id: "note-1", text: "hello" })
+          const emissions = yield* Ref.get(changes)
+          expect(emissions).toBe(2)
+
+          yield* Scope.close(owner.scope, Exit.void)
         }),
       ),
   )

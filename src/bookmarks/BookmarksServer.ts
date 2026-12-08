@@ -1,6 +1,6 @@
-import { journalOnlyHandler } from "../replication/projection/MemoryProjection.ts"
+import * as Mutation from "../replication/Mutation.ts"
 import { BookmarkRow, WriteBookmark } from "./Bookmarks.ts"
 
 export const BookmarksServerHandlers = WriteBookmark.toLayer(
-  journalOnlyHandler(BookmarkRow),
+  Mutation.journalOnlyHandler(BookmarkRow),
 )
