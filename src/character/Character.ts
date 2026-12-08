@@ -186,7 +186,6 @@ export const CharacterDocumentCompaction = EventLog.groupCompaction(
 
 /** One sync store per character. */
 export const CharacterStore = prefixedStore("character")
-export type CharacterStoreIdSuffix = typeof CharacterStore.keySchema.Type
 export const { make: storeIdFor, parse: characterIdFromStoreId } =
   CharacterStore
 

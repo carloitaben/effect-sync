@@ -29,12 +29,6 @@ type DocumentWriter = (
  * seed belong to one local replica scope. The seed is never journal authority:
  * query composition ignores it for a journal base or removal.
  */
-export type BootstrapSeedResult =
-  | "accepted"
-  | "unavailable"
-  | "refused"
-  | "already"
-
 export const makeLocal = (options: {
   readonly write: DocumentWriter
   /** Structured projection commits/session wakes used to re-drive a refused seed. */
