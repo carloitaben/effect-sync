@@ -41,7 +41,6 @@ export const BookmarksDefinition = Definition.make({
 })
 
 export const BookmarkEvents = WriteBookmark.eventGroup
-export const BookmarkLog = Definition.eventLogSchema(BookmarksDefinition)
 export const BookmarkCompaction = EventRow.compaction(
   BookmarkEvents,
   BookmarkRow,

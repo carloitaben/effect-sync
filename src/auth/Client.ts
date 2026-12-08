@@ -16,12 +16,6 @@ export const User = Schema.Struct({
 })
 export type User = typeof User.Type
 
-type AuthSession = ReturnType<typeof createAuthClient>["$Infer"]["Session"]
-export type SessionIdentity = {
-  readonly sessionId: string
-  readonly user: AuthSession["user"]
-}
-
 export const Access = Schema.Struct({
   characterId: Schema.String,
   role: AccessRole,
