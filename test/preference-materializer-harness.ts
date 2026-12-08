@@ -14,12 +14,10 @@ import { withSchema } from "./bookmark-materializer-harness.ts"
 export {
   importRemote,
   inspectMeta,
-  inspectProgress,
   installJournalGlobals,
   makeJournal,
   makeOwner,
   uniqueDatabase,
-  withFallbackLock,
 } from "./bookmark-materializer-harness.ts"
 
 export type Assignment = {

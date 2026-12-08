@@ -65,7 +65,6 @@ export const UserPreferenceCompaction = EventRow.compaction(
 )
 
 export const PreferenceStore = prefixedStore("preferences")
-export type PreferenceStoreIdSuffix = typeof PreferenceStore.keySchema.Type
 export const {
   make: preferenceStoreIdFor,
   parse: userIdFromPreferenceStoreId,
