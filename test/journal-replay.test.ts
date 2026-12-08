@@ -469,6 +469,7 @@ describe("journal replay coordination", () => {
         })
         const applied = makeAppliedEntries()
         const calls: Array<string> = []
+        const replayed = yield* Deferred.make<EventJournal.Entry>()
         yield* makeJournalReplay(
           "test-hint-during-initial-read",
           journal,
@@ -479,12 +480,22 @@ describe("journal replay coordination", () => {
             }),
           (effect) => effect,
           Stream.fromPubSub(hints),
-          undefined,
+          // `onRefresh` runs after the applied set is updated, so completing
+          // here proves the hint was not lost before the worker attached.
+          () =>
+            Effect.suspend(() =>
+              appended !== undefined && applied.has(appended)
+                ? Deferred.succeed(replayed, appended)
+                : Effect.void,
+            ),
           undefined,
           undefined,
           replayOnly(["Doc.v1"]),
         )
-        yield* Effect.sleep("20 millis")
+        const barrier = yield* Deferred.await(replayed).pipe(
+          Effect.timeoutOption("1 second"),
+        )
+        expect(Option.isSome(barrier)).toBe(true)
         expect(appended).toBeDefined()
         if (appended === undefined) return
         expect(calls).toContain(seed.idString)
