@@ -1,0 +1,175 @@
+import { IndexedDbTable } from "@effect/platform-browser"
+import * as Schema from "effect/Schema"
+import { Character } from "./Character.ts"
+import { Outfit } from "./Outfit.ts"
+
+/** Non-key scalar fields a journal patch can write. */
+const PatchedFields = Schema.Struct({
+  name: Schema.optionalKey(Character.fields.name),
+  species: Schema.optionalKey(Character.fields.species),
+  status: Schema.optionalKey(Character.fields.status),
+  isArchived: Schema.optionalKey(Character.fields.isArchived),
+})
+
+export type PatchedFields = typeof PatchedFields.Type
+
+/**
+ * Journal-derived character presence. Only the durable journal, never the
+ * trusted bootstrap seed, decides this value:
+ *
+ * - `base`: a set established the row, with later non-conflicting patches merged.
+ * - `patched`: fields arrived before any base; they are kept only to compose
+ *   over a trusted bootstrap base and never make a character on their own.
+ * - `removed`: a remove decided the character is gone. Later patches cannot
+ *   resurrect it or enable bootstrap; only a later set can establish a base.
+ */
+export const CharacterPresence = Schema.Union([
+  Schema.TaggedStruct("base", { row: Character }),
+  Schema.TaggedStruct("patched", { fields: PatchedFields }),
+  Schema.TaggedStruct("removed", {}),
+])
+
+export type CharacterPresence = typeof CharacterPresence.Type
+
+/** One resolved journal write applied to character presence. */
+export type CharacterPresenceChange =
+  | { readonly _tag: "set"; readonly row: Character }
+  | { readonly _tag: "patch"; readonly fields: PatchedFields }
+  | { readonly _tag: "remove" }
+
+/**
+ * Journal presence semantics shared by the persistent materializer and the
+ * explicit memory adapter: a set establishes/replaces a base, a patch never
+ * creates a base or resurrects a removal, and a remove is final until a newer
+ * set in journal order. Native EventRow handlers still resolve conflicts.
+ */
+export const applyCharacterPresence = (
+  current: CharacterPresence | undefined,
+  change: CharacterPresenceChange,
+): CharacterPresence => {
+  switch (change._tag) {
+    case "set":
+      return { _tag: "base", row: change.row }
+    case "remove":
+      return { _tag: "removed" }
+    case "patch":
+      if (current === undefined)
+        return { _tag: "patched", fields: change.fields }
+      switch (current._tag) {
+        case "base":
+          return { _tag: "base", row: { ...current.row, ...change.fields } }
+        case "patched":
+          return {
+            _tag: "patched",
+            fields: { ...current.fields, ...change.fields },
+          }
+        case "removed":
+          return current
+      }
+  }
+}
+
+/** Where a displayed character came from; `none` means no base is known yet. */
+export type CharacterProvenance = "journal" | "bootstrap" | "none"
+
+export interface ResolvedCharacter {
+  readonly character: Character | undefined
+  readonly provenance: CharacterProvenance
+}
+
+/**
+ * Compose journal presence with the non-authoritative trusted bootstrap
+ * seed/cache. This adds no synthetic journal entry and makes the cache no
+ * authority: a journal base wins, a journal removal is final even when a seed
+ * exists, and pre-base patches only dress a trusted seed. The runtime keeps the
+ * existing directory display order (pending/awaiting-canonical overlays before
+ * the snapshot); this is provenance only.
+ */
+export const resolveCharacter = (
+  presence: CharacterPresence | undefined,
+  bootstrap: Character | undefined,
+): ResolvedCharacter => {
+  if (presence === undefined)
+    return bootstrap === undefined
+      ? { character: undefined, provenance: "none" }
+      : { character: bootstrap, provenance: "bootstrap" }
+  switch (presence._tag) {
+    case "base":
+      return { character: presence.row, provenance: "journal" }
+    case "removed":
+      return { character: undefined, provenance: "journal" }
+    case "patched":
+      return bootstrap === undefined
+        ? { character: undefined, provenance: "none" }
+        : {
+            character: { ...bootstrap, ...presence.fields },
+            provenance: "bootstrap",
+          }
+  }
+}
+
+/** Reserved physical row key for the one character presence row per namespace. */
+export const CharacterProjectionKey = "character"
+
+/**
+ * Physical row payload for the character journal resource: either the
+ * character presence or one outfit. Outfits keep their native `OutfitRow.keyOf`
+ * primary key as `rowKey`, so the reserved character key and JSON outfit keys
+ * cannot collide.
+ */
+export const CharacterProjectionPayload = Schema.Union([
+  Schema.TaggedStruct("character", { presence: CharacterPresence }),
+  Schema.TaggedStruct("outfit", Outfit.fields),
+])
+
+export type CharacterProjectionPayload = typeof CharacterProjectionPayload.Type
+
+/**
+ * Journal-derived character and outfit rows for the account projection.
+ *
+ * One row per `[namespace, rowKey]` shares the existing single-table
+ * materialization: one applied progress set and one revision per character
+ * journal. `rowKey` is the reserved character key or the native outfit key; the
+ * `payload` tag keeps both row shapes typed. Existing Model/EventRow schemas and
+ * Yjs document events are unchanged.
+ */
+export const CharacterProjectionTable = IndexedDbTable.make({
+  name: "character-resource",
+  schema: Schema.Struct({
+    namespace: Schema.String,
+    rowKey: Schema.String,
+    payload: CharacterProjectionPayload,
+  }),
+  keyPath: ["namespace", "rowKey"],
+  indexes: { byNamespace: "namespace" },
+})
+
+export type CharacterProjectionRow = Schema.Schema.Type<
+  typeof CharacterProjectionTable.tableSchema
+>
+
+/** The journal-derived presence among a namespace's rows, if any. */
+export const characterPresenceOf = (
+  rows: ReadonlyArray<CharacterProjectionRow>,
+): CharacterPresence | undefined => {
+  for (const row of rows) {
+    if (row.payload._tag === "character") return row.payload.presence
+  }
+  return undefined
+}
+
+/** The outfit rows among a namespace's rows, without their physical tag. */
+export const outfitsOf = (
+  rows: ReadonlyArray<CharacterProjectionRow>,
+): ReadonlyArray<Outfit> =>
+  rows.flatMap((row) =>
+    row.payload._tag === "outfit"
+      ? [
+          {
+            characterId: row.payload.characterId,
+            id: row.payload.id,
+            name: row.payload.name,
+          },
+        ]
+      : [],
+  )

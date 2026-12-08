@@ -16,7 +16,6 @@ export interface ReplicaAddress {
   readonly database: string
   readonly remoteIdKey: string
   readonly offlineKey: string
-  readonly discardKey: string
 }
 
 /** Resolves every browser-local address for one account and logical replica database. */
@@ -35,7 +34,6 @@ export const replicaAddressForDatabase = (
   database,
   remoteIdKey: `eventlog-remote-id:${database}`,
   offlineKey: `eventlog-offline:${database}`,
-  discardKey: `eventlog-discard:${database}`,
 })
 
 export class IdentityLockUnavailable extends Data.TaggedError(

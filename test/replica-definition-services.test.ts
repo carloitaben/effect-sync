@@ -176,7 +176,7 @@ describe("replica definition services", () => {
       const scope = yield* Scope.make()
       const openPreferences = (userId: string) =>
         Layer.buildWithScope(
-          PreferencesReplica.layer(
+          PreferencesReplica.layerMemory(
             Layer.succeed(BrowserReplica.Owner, { userId, platform }),
           ),
           scope,
@@ -190,7 +190,7 @@ describe("replica definition services", () => {
       const alicePreferences = yield* openPreferences("alice")
       const bobPreferences = yield* openPreferences("bob")
       const bookmarks = yield* Layer.buildWithScope(
-        BookmarksReplica.layer(
+        BookmarksReplica.layerMemory(
           Layer.succeed(BrowserReplica.Owner, { userId: "alice", platform }),
         ),
         scope,
@@ -205,7 +205,7 @@ describe("replica definition services", () => {
       })
       const openCharacter = (id: string) =>
         Layer.buildWithScope(
-          CharacterReplica.layer(CharacterReplica.owner(owner, id), id),
+          CharacterReplica.layerMemory(CharacterReplica.owner(owner, id), id),
           scope,
         )
       const foxContext = yield* openCharacter("fox")

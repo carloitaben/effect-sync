@@ -71,7 +71,10 @@ function RouteContent() {
   const search = Route.useSearch()
   const navigate = useNavigate({ from: "/" })
   const serverUrl = search.server ?? DEFAULT_SERVER_URL
-  const characterId = search.character ?? "fox"
+  // An explicit empty selection is a directory-only visit: no character replica
+  // is mounted, so inactive directory reads cannot open any character journal.
+  const characterId =
+    search.character === "" ? undefined : (search.character ?? "fox")
   const state = useAtomValue(AuthState.authState)
   const authStateRef = useRef(state)
   authStateRef.current = state
@@ -190,7 +193,10 @@ function RouteContent() {
   const canSignOut =
     stateForServer._tag === "SignedIn" || stateForServer._tag === "Expired"
   const cached = stateForServer._tag !== "SignedIn"
-  const role = access.find((entry) => entry.characterId === characterId)?.role
+  const role =
+    characterId === undefined
+      ? undefined
+      : access.find((entry) => entry.characterId === characterId)?.role
   const permission: PermissionStatus =
     role === undefined
       ? { _tag: "NoAccess", refreshError: undefined }
@@ -216,13 +222,15 @@ function RouteContent() {
                 Account: <b>{account.user.name}</b>
                 {cached && " (offline identity)"}
               </span>
-              <label>
-                Character <span data-testid="character">{characterId}</span>
-              </label>
+              {characterId !== undefined && (
+                <label>
+                  Character <span data-testid="character">{characterId}</span>
+                </label>
+              )}
             </header>
             <DirectoryView
               account={{ serverUrl, userId: account.user.id }}
-              selectedCharacterId={characterId}
+              selectedCharacterId={characterId ?? null}
               query={search}
               navigate={(query) => {
                 const keys = [
@@ -262,22 +270,24 @@ function RouteContent() {
             {logoutMessage && (
               <p role="alert">Sign out failed: {logoutMessage}</p>
             )}
-            <Replica
-              key={`${serverUrl}/${account.user.id}/${characterId}`}
-              userId={account.user.id}
-              characterId={characterId}
-              serverUrl={serverUrl}
-              permission={permission}
-              authenticated={isAuthenticated}
-              sessionExpired={stateForServer._tag === "Expired"}
-              ownerAccess={
-                isAuthenticated &&
-                permission._tag === "Member" &&
-                permission.role === "owner"
-              }
-              canSignOut={canSignOut}
-              signOut={submitLogout}
-            />
+            {characterId !== undefined && (
+              <Replica
+                key={`${serverUrl}/${account.user.id}/${characterId}`}
+                userId={account.user.id}
+                characterId={characterId}
+                serverUrl={serverUrl}
+                permission={permission}
+                authenticated={isAuthenticated}
+                sessionExpired={stateForServer._tag === "Expired"}
+                ownerAccess={
+                  isAuthenticated &&
+                  permission._tag === "Member" &&
+                  permission.role === "owner"
+                }
+                canSignOut={canSignOut}
+                signOut={submitLogout}
+              />
+            )}
           </>
         </Suspense>
       </>
@@ -287,7 +297,7 @@ function RouteContent() {
 
 type DirectoryViewProps = {
   account: { serverUrl: string; userId: string }
-  selectedCharacterId: string
+  selectedCharacterId: string | null
   query: ReturnType<typeof Route.useSearch>
   navigate: (query: Record<string, unknown>) => void
   select: (id: string) => void
@@ -316,13 +326,19 @@ function LoadedDirectory(
     () => new Set(directory.pendingIds),
     [directory.pendingIds],
   )
-  const status = !online
-    ? { _tag: "Offline" as const }
-    : directory.loading
-      ? { _tag: "Refreshing" as const }
-      : directory.error
-        ? { _tag: "Error" as const, message: directory.error._tag }
-        : { _tag: "Online" as const }
+  // A visible storage error outranks the network status: the manual reset
+  // guidance must stay reachable while offline. Otherwise the ordering is the
+  // ordinary offline → refreshing → error → online precedence.
+  const status =
+    directory.error?._tag === "CacheInvalid"
+      ? { _tag: "Blocked" as const }
+      : !online
+        ? { _tag: "Offline" as const }
+        : directory.loading
+          ? { _tag: "Refreshing" as const }
+          : directory.error
+            ? { _tag: "Error" as const, message: directory.error._tag }
+            : { _tag: "Online" as const }
   return (
     <LoadedDirectoryBookmarks
       {...props}
@@ -346,13 +362,6 @@ function LoadedDirectoryBookmarks(props: DirectoryBookmarksProps) {
   if (!AsyncResult.isSuccess(rows)) {
     return (
       <>
-        {AsyncResult.isFailure(rows) ? (
-          <p role="alert">
-            Could not open bookmarks: {describeCause(rows.cause)}
-          </p>
-        ) : (
-          <p role="status">Loading bookmarks…</p>
-        )}
         <DirectoryPanel
           rows={props.rows}
           query={props.query}
@@ -362,6 +371,12 @@ function LoadedDirectoryBookmarks(props: DirectoryBookmarksProps) {
           pendingIDs={props.pendingIDs}
           viewStatus={props.status}
           onRefresh={props.refresh}
+        />
+        {/* The panel owns the failure/reload/rebuild recovery affordance. */}
+        <BookmarksPanel
+          account={props.account}
+          rows={props.rows}
+          onSelect={props.select}
         />
       </>
     )

@@ -59,11 +59,6 @@ const encodedCodePointOrder = Order.mapInput(Order.String, (value: string) =>
 const codePointOrder = (left: string, right: string) =>
   left === right ? 0 : encodedCodePointOrder(left, right)
 
-export const matchesDirectoryQuery = (
-  row: DirectoryRow,
-  query: DirectoryQueryInput,
-) => matchesNormalizedDirectoryQuery(row, normalizeDirectoryQuery(query))
-
 const matchesNormalizedDirectoryQuery = (
   row: DirectoryRow,
   normalized: DirectoryQuery,
@@ -78,12 +73,6 @@ const matchesNormalizedDirectoryQuery = (
       asciiLower(row.species).includes(needle))
   )
 }
-
-export const compareDirectoryRows = (
-  left: DirectoryRow,
-  right: DirectoryRow,
-  query: DirectoryQueryInput,
-) => compareNormalizedDirectoryRows(left, right, normalizeDirectoryQuery(query))
 
 const compareNormalizedDirectoryRows = (
   left: DirectoryRow,

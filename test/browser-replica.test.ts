@@ -26,8 +26,10 @@ import { BookmarksDescriptor } from "../src/bookmarks/BookmarksDescriptor.ts"
 import * as BookmarksReplica from "../src/bookmarks/BookmarksReplica.ts"
 import * as BrowserReplica from "../src/replication/BrowserReplica.ts"
 import * as Definition from "../src/replication/Definition.ts"
+import { replayOnly } from "../src/replication/JournalReplay.ts"
 import * as Mutation from "../src/replication/Mutation.ts"
 import * as Query from "../src/replication/Query.ts"
+import * as Replica from "../src/replication/Replica.ts"
 import * as ReplicaAtom from "../src/replication/ReplicaAtom.ts"
 import {
   replicaAddressForDatabase,
@@ -252,6 +254,38 @@ describe("browser replica composition", () => {
   )
 
   it.effect(
+    "rejects an undeclared replay tag before touching storage or platform",
+    () =>
+      Effect.gen(function* () {
+        let touches = 0
+        const platform = new Proxy({} as ReplicaPlatform, {
+          get() {
+            touches++
+            throw new Error("platform touched")
+          },
+        })
+        const error = yield* Replica.openLog(
+          {
+            resource: BookmarksDescriptor.resource,
+            resourceKey: account,
+            identityStorageKey: "replay-selection-identity",
+            compaction: BookmarkCompaction,
+            syncPolicy: { _tag: "AlwaysOnline" },
+          },
+          Definition.eventLogSchema(BookmarksDefinition),
+          () => Layer.empty,
+          account,
+          platform,
+          { _tag: "Default" },
+          replayOnly(["NotDeclared.v1"]),
+        ).pipe(Effect.scoped, Effect.flip)
+        expect(error).toBeInstanceOf(Replica.ReplicaReplaySelectionError)
+        expect(error).toMatchObject({ tag: "NotDeclared.v1" })
+        expect(touches).toBe(0)
+      }),
+  )
+
+  it.effect(
     "reports native mutation success values and rejects without appending",
     () =>
       Effect.gen(function* () {
@@ -320,7 +354,7 @@ describe("browser replica composition", () => {
         },
       }
       const graph = ReplicaAtom.make(
-        BookmarksReplica.layer(
+        BookmarksReplica.layerMemory(
           Layer.succeed(BrowserReplica.Owner, ownerWithJournal),
         ),
       )
@@ -346,7 +380,7 @@ describe("browser replica composition", () => {
           ),
       })
       const graph = ReplicaAtom.make(
-        BookmarksReplica.layer(
+        BookmarksReplica.layerMemory(
           Layer.succeed(BrowserReplica.Owner, {
             ...owner,
             platform: {
@@ -406,7 +440,7 @@ describe("browser replica composition", () => {
           ),
         )
         const graph = ReplicaAtom.make(
-          BookmarksReplica.layer(
+          BookmarksReplica.layerMemory(
             Layer.succeed(BrowserReplica.Owner, ownerWithJournal),
           ),
           { owner: () => viewOwner },
@@ -592,7 +626,9 @@ describe("browser replica composition", () => {
     Effect.gen(function* () {
       const { owner, journal } = yield* localOwner
       const graph = ReplicaAtom.make(
-        BookmarksReplica.layer(Layer.succeed(BrowserReplica.Owner, owner)),
+        BookmarksReplica.layerMemory(
+          Layer.succeed(BrowserReplica.Owner, owner),
+        ),
       )
       const registry = yield* makeRegistry
       const save = graph.mutation(space, WriteBookmark)
@@ -615,7 +651,7 @@ describe("browser replica composition", () => {
       Effect.gen(function* () {
         const { owner, journal } = yield* localOwner
         const gate = yield* gatedOwner(Effect.succeed(owner))
-        const graph = ReplicaAtom.make(BookmarksReplica.layer(gate.layer))
+        const graph = ReplicaAtom.make(BookmarksReplica.layerMemory(gate.layer))
         const registry = yield* makeRegistry
         const save = graph.mutation(space, WriteBookmark)
         registry.set(save, firstBookmark)
@@ -634,7 +670,7 @@ describe("browser replica composition", () => {
   it.effect("surfaces the typed build failure to queued commands", () =>
     Effect.gen(function* () {
       const gate = yield* gatedOwner(Effect.fail(new CannotOpen()))
-      const graph = ReplicaAtom.make(BookmarksReplica.layer(gate.layer))
+      const graph = ReplicaAtom.make(BookmarksReplica.layerMemory(gate.layer))
       const registry = yield* makeRegistry
       const save = graph.mutation(space, WriteBookmark)
       registry.set(save, firstBookmark)
@@ -655,7 +691,7 @@ describe("browser replica composition", () => {
       Effect.gen(function* () {
         const { owner, journal } = yield* localOwner
         const gate = yield* gatedOwner(Effect.succeed(owner))
-        const graph = ReplicaAtom.make(BookmarksReplica.layer(gate.layer))
+        const graph = ReplicaAtom.make(BookmarksReplica.layerMemory(gate.layer))
         const registry = yield* makeRegistry
         const save = graph.mutation(space, WriteBookmark)
         registry.set(save, firstBookmark)

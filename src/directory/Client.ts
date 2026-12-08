@@ -1,42 +1,36 @@
 import * as Effect from "effect/Effect"
-import * as Option from "effect/Option"
-import * as KeyValueStore from "effect/persistence/KeyValueStore"
 import * as Schema from "effect/Schema"
-import * as Semaphore from "effect/Semaphore"
+import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import type { AccessRole } from "../auth/AccessRole.ts"
-import {
-  Character,
-  type Character as CharacterType,
-} from "../character/Character.ts"
+import type { Character as CharacterType } from "../character/Character.ts"
+import type { CharacterPresence } from "../character/CharacterProjection.ts"
 import { request } from "../sync/serverApi.ts"
+import type { DirectoryCacheError, DirectoryCacheModel } from "./Cache.ts"
+import {
+  directoryCacheView,
+  directoryMembership,
+  emptyDirectoryCache,
+} from "./Cache.ts"
+import type { DirectoryCacheServiceShape } from "./CacheService.ts"
 import {
   DirectoryResponse,
-  DirectoryRow as DirectoryRowSchema,
   filterAndSortDirectory,
   type DirectoryQueryInput,
   type DirectoryRow,
 } from "./Directory.ts"
 
-const CachedModel = Schema.Struct({
-  snapshot: Schema.Array(DirectoryRowSchema),
-  snapshotKnown: Schema.optional(Schema.Boolean),
-  overlays: Schema.Array(
-    Schema.Struct({
-      id: Schema.String,
-      row: Schema.NullOr(Character),
-      pending: Schema.Boolean,
-      awaitingCanonicalRevision: Schema.NullOr(Schema.Finite),
-    }),
-  ),
-})
+/**
+ * The exposed client view of a durable overlay. The durable cache stores the
+ * tagged `pending | awaitingCanonical | settled` state; this mapping keeps the
+ * existing display/bootstrapping shape without a second persisted format.
+ */
 export type DirectoryOverlayState = {
   readonly id: string
   row: CharacterType | null
   pending: boolean
   awaitingCanonicalRevision: number | null
 }
-type Model = typeof CachedModel.Type
 
 export type DirectoryClientError =
   | { readonly _tag: "AuthRequired" }
@@ -68,17 +62,16 @@ export interface ClientDirectory {
   readonly query: (
     query: DirectoryQueryInput,
   ) => Effect.Effect<ReadonlyArray<DirectoryRow>>
-  readonly knownIds: Effect.Effect<ReadonlyArray<string>>
   readonly refreshSnapshot: () => Effect.Effect<void, DirectoryClientError>
+  /** Re-read the durable table only; used by peer hints and resume. */
+  readonly reload: () => Effect.Effect<void, DirectoryClientError>
   readonly applyLocalProjection: (
     characterId: string,
-    character: Option.Option<Character>,
+    presence: CharacterPresence | undefined,
     pendingScalar: boolean,
   ) => Effect.Effect<void, DirectoryClientError>
 }
 
-const cacheKey = (serverUrl: string, userId: string) =>
-  `directory-snapshot:${new URL(serverUrl).toString().replace(/\/+$/, "")}:${userId}`
 const canonicalUrl = (serverUrl: string) =>
   `${serverUrl.replace(/\/+$/, "")}/directory`
 
@@ -88,241 +81,224 @@ const usesLocalRow = (overlay: DirectoryOverlayState) =>
 export const characterForBootstrap = (
   state: DirectoryClientState,
   characterId: string,
-): Character | null | undefined => {
+): CharacterType | null | undefined => {
   const overlay = state.overlays.find((row) => row.id === characterId)
   if (overlay !== undefined && usesLocalRow(overlay)) return overlay.row
+  return snapshotCharacter(state, characterId)
+}
+
+/** The server-authorized snapshot row for a character, never a local overlay. */
+export const snapshotCharacter = (
+  state: DirectoryClientState,
+  characterId: string,
+): CharacterType | undefined => {
   const row = state.snapshotRows.find(
     (candidate) => candidate.id === characterId,
   )
   if (row === undefined) return undefined
-  const { id, name, species, status, isArchived } = row
-  return { id, name, species, status, isArchived }
+  return {
+    id: row.id,
+    name: row.name,
+    species: row.species,
+    status: row.status,
+    isArchived: row.isArchived,
+  }
 }
 
-const overlayRows = (model: Model): ReadonlyArray<DirectoryRow> => {
-  const overlays = new Map(
-    model.overlays.map((overlay) => [overlay.id, overlay]),
-  )
-  return model.snapshot.flatMap((serverRow) => {
-    const overlay = overlays.get(serverRow.id)
-    if (!overlay) return [serverRow]
-    if (usesLocalRow(overlay)) {
-      return overlay.row === null
-        ? []
-        : [{ ...overlay.row, role: serverRow.role }]
-    }
-    return [serverRow]
-  })
+/**
+ * Trusted bootstrap candidates for a character: the current display row (local
+ * overlay precedence, possibly `null`) and the server snapshot row. The
+ * character runtime composes the journal presence over the selected seed; a
+ * patch-only null overlay may fall back to the snapshot, while a journal
+ * removal always wins in that composition.
+ */
+export const bootstrapCandidate = (
+  state: DirectoryClientState,
+  characterId: string,
+): {
+  readonly display: CharacterType | null | undefined
+  readonly snapshot: CharacterType | undefined
+} => ({
+  display: characterForBootstrap(state, characterId),
+  snapshot: snapshotCharacter(state, characterId),
+})
+
+const toClientError = (error: DirectoryCacheError): DirectoryClientError => {
+  switch (error._tag) {
+    case "CacheInvalid":
+      return { _tag: "CacheInvalid", cause: error.cause }
+    case "CacheUnavailable":
+      return { _tag: "Unavailable", cause: error.cause }
+    case "UnknownCharacter":
+      return { _tag: "UnknownCharacter", characterId: error.characterId }
+    case "AccountMismatch":
+      return { _tag: "AccountMismatch" }
+  }
+}
+
+const viewOf = (model: DirectoryCacheModel) => {
+  const view = directoryCacheView(model)
+  return {
+    snapshotRows: view.snapshotRows,
+    rows: view.rows,
+    pendingIds: view.pendingIds,
+    snapshotKnown: view.snapshotKnown,
+    overlays: model.overlays.map((overlay): DirectoryOverlayState => ({
+      id: overlay.id,
+      row: overlay.row,
+      pending: overlay._tag === "pending",
+      awaitingCanonicalRevision:
+        overlay._tag === "awaitingCanonical" ? overlay.token : null,
+    })),
+  }
 }
 
 const toState = (
-  model: Model,
+  model: DirectoryCacheModel,
   loading: boolean,
   error: DirectoryClientError | undefined,
 ): DirectoryClientState => ({
-  snapshotRows: model.snapshot,
-  overlays: model.overlays,
-  rows: overlayRows(model),
-  pendingIds: model.overlays.filter((o) => o.pending).map((o) => o.id),
+  ...viewOf(model),
   loading,
   error,
-  snapshotKnown: model.snapshotKnown ?? false,
 })
 
+/**
+ * Directory client over the durable C1 cache. Ordinary reads, filters, sorts,
+ * and resumes observe only the account cache table; the network is used only by
+ * `refreshSnapshot`. The client owns loading/error presentation, while every
+ * durable transition is performed by the repository inside one transaction.
+ */
 export const makeClientDirectory = (options: {
   readonly serverUrl: string
   readonly userId: string
+  readonly cache: DirectoryCacheServiceShape
   readonly fetchSnapshot?: () => Effect.Effect<unknown, unknown>
 }) =>
   Effect.gen(function* () {
-    const storage = yield* KeyValueStore.KeyValueStore
-    const key = cacheKey(options.serverUrl, options.userId)
-    const serialized = yield* storage.get(key)
-    let model: Model = { snapshot: [], overlays: [], snapshotKnown: false }
-    let cacheError: DirectoryClientError | undefined
-    if (serialized !== undefined) {
-      const decoded = yield* Schema.decodeUnknownEffect(
-        Schema.fromJsonString(CachedModel),
-      )(serialized).pipe(
-        Effect.match({
-          onFailure: (cause) => ({ ok: false as const, cause }),
-          onSuccess: (value) => ({ ok: true as const, value }),
-        }),
-      )
-      if (decoded.ok)
-        model = {
-          ...decoded.value,
-          snapshotKnown: decoded.value.snapshotKnown ?? true,
-        }
-      else cacheError = { _tag: "CacheInvalid", cause: decoded.cause }
-    }
-    const state = yield* SubscriptionRef.make(toState(model, false, cacheError))
-    const writes = yield* Semaphore.make(1)
-    let nextRevision = 0
-    let issuedRequest = 0
-    let appliedRequest = 0
-    const persist = (next: Model) =>
-      Schema.encodeEffect(Schema.fromJsonString(CachedModel))(next).pipe(
-        Effect.flatMap((encoded) => storage.set(key, encoded)),
-        Effect.mapError((cause) => ({ _tag: "Unavailable", cause }) as const),
+    const loaded = yield* options.cache.load.pipe(
+      Effect.match({
+        onFailure: (error) => ({ ok: false as const, error }),
+        onSuccess: (model) => ({ ok: true as const, model }),
+      }),
+    )
+    const initialModel = loaded.ok ? loaded.model : emptyDirectoryCache
+    const initialError: DirectoryClientError | undefined = loaded.ok
+      ? undefined
+      : toClientError(loaded.error)
+    const state = yield* SubscriptionRef.make(
+      toState(initialModel, false, initialError),
+    )
+    const setModel = (model: DirectoryCacheModel) =>
+      SubscriptionRef.update(state, (current) => ({
+        ...current,
+        ...viewOf(model),
+      }))
+    const setFailure = (error: DirectoryCacheError) =>
+      error._tag === "CacheInvalid" || error._tag === "CacheUnavailable"
+        ? SubscriptionRef.update(state, (current) => ({
+            ...current,
+            error: toClientError(error),
+          }))
+        : Effect.void
+
+    // A write through a shared cache instance refreshes the mounted view without
+    // another journal read. Failures become visible, never an empty cache.
+    yield* Effect.forkScoped(
+      options.cache.changes.pipe(Stream.runForEach(setModel)),
+    )
+    yield* Effect.forkScoped(
+      options.cache.failures.pipe(Stream.runForEach(setFailure)),
+    )
+
+    const refreshSnapshot = (): Effect.Effect<void, DirectoryClientError> =>
+      Effect.gen(function* () {
+        // A malformed durable row is a visible blocking error with reload and
+        // manual derived-cache reset guidance. Never repair, delete, or fall
+        // back to the network from an undecodable cache.
+        const begun = yield* options.cache.beginSnapshot.pipe(
+          Effect.mapError(toClientError),
+        )
+        yield* SubscriptionRef.update(state, (current) => ({
+          ...current,
+          loading: true,
+        }))
+        const raw = yield* (
+          options.fetchSnapshot?.() ?? request(canonicalUrl(options.serverUrl))
+        ).pipe(
+          Effect.mapError((cause): DirectoryClientError =>
+            typeof cause === "object" &&
+            cause !== null &&
+            "status" in cause &&
+            cause.status === 401
+              ? { _tag: "AuthRequired" }
+              : { _tag: "Unavailable", cause },
+          ),
+        )
+        const response = yield* Schema.decodeUnknownEffect(DirectoryResponse)(
+          raw,
+        ).pipe(
+          Effect.mapError((cause): DirectoryClientError => ({
+            _tag: "Unavailable",
+            cause,
+          })),
+        )
+        if (response._tag !== "Snapshot")
+          return yield* Effect.fail({
+            _tag: "Unavailable",
+            cause: "Expected full snapshot",
+          } as const)
+        if (response.userId !== options.userId)
+          return yield* Effect.fail({ _tag: "AccountMismatch" } as const)
+        const model = yield* options.cache
+          .commitSnapshot(begun, response)
+          .pipe(Effect.mapError(toClientError))
+        yield* SubscriptionRef.update(state, (current) => ({
+          ...current,
+          ...viewOf(model),
+          loading: false,
+          error: undefined,
+        }))
+      }).pipe(
+        Effect.tapError((error) =>
+          error._tag === "AccountMismatch"
+            ? SubscriptionRef.update(state, (current) => ({
+                ...current,
+                loading: false,
+              }))
+            : SubscriptionRef.update(state, (current) => ({
+                ...current,
+                loading: false,
+                error,
+              })),
+        ),
       )
 
     const service: ClientDirectory = {
       state,
       membership: (characterId) =>
-        Effect.sync(() => {
-          if (!(model.snapshotKnown ?? false)) return { _tag: "Unknown" }
-          const row = model.snapshot.find(
-            (candidate) => candidate.id === characterId,
-          )
-          return row ? { _tag: "Member", role: row.role } : { _tag: "Revoked" }
-        }),
-      knownIds: Effect.sync(() => model.snapshot.map((r) => r.id)),
-      query: (query) =>
-        Effect.map(SubscriptionRef.get(state), (s) =>
-          filterAndSortDirectory(s.rows, query),
+        Effect.map(SubscriptionRef.get(state), (current) =>
+          directoryMembership(current, characterId),
         ),
-      applyLocalProjection: (characterId, projected, pendingScalar) =>
-        writes
-          .withPermit(
-            Effect.gen(function* () {
-              const current = yield* SubscriptionRef.get(state)
-              if (!model.snapshot.some((row) => row.id === characterId)) {
-                return yield* Effect.fail({
-                  _tag: "UnknownCharacter",
-                  characterId,
-                } as const)
-              }
-              const previous = model.overlays.find(
-                (overlay) => overlay.id === characterId,
-              )
-              const nextOverlay: DirectoryOverlayState = pendingScalar
-                ? {
-                    id: characterId,
-                    row: Option.isSome(projected) ? projected.value : null,
-                    pending: true,
-                    awaitingCanonicalRevision: null,
-                  }
-                : previous?.pending
-                  ? {
-                      id: characterId,
-                      row: previous.row,
-                      pending: false,
-                      awaitingCanonicalRevision: ++nextRevision,
-                    }
-                  : previous && previous.awaitingCanonicalRevision !== null
-                    ? { ...previous }
-                    : {
-                        id: characterId,
-                        row: Option.isSome(projected) ? projected.value : null,
-                        pending: false,
-                        awaitingCanonicalRevision: null,
-                      }
-              const overlays = [
-                ...model.overlays.filter(
-                  (overlay) => overlay.id !== characterId,
-                ),
-                nextOverlay,
-              ]
-              const next = { ...model, overlays }
-              yield* persist(next)
-              model = next
-              yield* SubscriptionRef.set(
-                state,
-                toState(model, current.loading, current.error),
-              )
-            }),
-          )
+      query: (query) =>
+        Effect.map(SubscriptionRef.get(state), (current) =>
+          filterAndSortDirectory(current.rows, query),
+        ),
+      reload: () =>
+        options.cache.load.pipe(
+          Effect.tap(setModel),
+          Effect.mapError(toClientError),
+          Effect.asVoid,
+        ),
+      refreshSnapshot,
+      applyLocalProjection: (characterId, presence, pendingScalar) =>
+        options.cache
+          .recordLocalProjection(characterId, presence, pendingScalar)
           .pipe(
-            Effect.mapError((cause): DirectoryClientError =>
-              typeof cause === "object" &&
-              cause !== null &&
-              "_tag" in cause &&
-              cause._tag === "UnknownCharacter"
-                ? (cause as DirectoryClientError)
-                : { _tag: "Unavailable", cause },
-            ),
+            Effect.tap(setModel),
+            Effect.mapError(toClientError),
+            Effect.asVoid,
           ),
-      refreshSnapshot: () => {
-        const requestId = ++issuedRequest
-        const startedRevisions = new Map(
-          model.overlays.map((overlay) => [
-            overlay.id,
-            overlay.awaitingCanonicalRevision,
-          ]),
-        )
-        return Effect.gen(function* () {
-          yield* SubscriptionRef.update(state, (s) => ({ ...s, loading: true }))
-          const raw = yield* (
-            options.fetchSnapshot?.() ??
-            request(canonicalUrl(options.serverUrl))
-          ).pipe(
-            Effect.mapError((cause): DirectoryClientError =>
-              typeof cause === "object" &&
-              cause !== null &&
-              "status" in cause &&
-              cause.status === 401
-                ? { _tag: "AuthRequired" }
-                : { _tag: "Unavailable", cause },
-            ),
-          )
-          const response = yield* Schema.decodeUnknownEffect(DirectoryResponse)(
-            raw,
-          ).pipe(
-            Effect.mapError((cause): DirectoryClientError => ({
-              _tag: "Unavailable",
-              cause,
-            })),
-          )
-          if (response._tag !== "Snapshot") {
-            return yield* Effect.fail({
-              _tag: "Unavailable",
-              cause: "Expected full snapshot",
-            } as const)
-          }
-          if (response.userId !== options.userId)
-            return yield* Effect.fail({ _tag: "AccountMismatch" } as const)
-          yield* writes.withPermit(
-            Effect.gen(function* () {
-              if (requestId < appliedRequest) return
-              appliedRequest = requestId
-              const authorized = new Set(response.rows.map((row) => row.id))
-              const overlays = model.overlays.flatMap((overlay) => {
-                if (!authorized.has(overlay.id)) return []
-                const started = startedRevisions.get(overlay.id)
-                if (
-                  !overlay.pending &&
-                  overlay.awaitingCanonicalRevision !== null &&
-                  started === overlay.awaitingCanonicalRevision
-                )
-                  return []
-                return [overlay]
-              })
-              const next: Model = {
-                snapshot: response.rows,
-                overlays,
-                snapshotKnown: true,
-              }
-              yield* persist(next)
-              model = next
-              yield* SubscriptionRef.set(
-                state,
-                toState(model, false, undefined),
-              )
-            }),
-          )
-        }).pipe(
-          Effect.tapError((error) =>
-            error._tag === "AccountMismatch"
-              ? SubscriptionRef.update(state, (s) => ({ ...s, loading: false }))
-              : SubscriptionRef.update(state, (s) => ({
-                  ...s,
-                  loading: false,
-                  error,
-                })),
-          ),
-        )
-      },
     }
     return service
   })

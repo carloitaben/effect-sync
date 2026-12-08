@@ -27,7 +27,7 @@ import {
 const openPreferences = (userId: string, platform: ReplicaPlatform) =>
   Effect.gen(function* () {
     const graph = ReplicaAtom.make(
-      PreferencesReplica.layer(
+      PreferencesReplica.layerMemory(
         Layer.succeed(BrowserReplica.Owner, { userId, platform }),
       ),
     )

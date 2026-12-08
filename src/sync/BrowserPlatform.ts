@@ -10,7 +10,6 @@ import {
   EventLogSessionAuth,
 } from "effect/eventlog"
 import * as Layer from "effect/Layer"
-import * as KeyValueStore from "effect/persistence/KeyValueStore"
 import * as Rpc from "effect/rpc/Rpc"
 import * as RpcClient from "effect/rpc/RpcClient"
 import { RpcClientDefect, RpcClientError } from "effect/rpc/RpcClientError"
@@ -22,7 +21,6 @@ import * as SessionRpc from "../auth/SessionRpc.ts"
 import {
   IdentityLockUnavailable,
   replicaAddressForDatabase,
-  type ReplicaAddress,
 } from "../replication/ReplicaPlatform.ts"
 import type { AccountReplicaPlatform } from "../replication/ReplicaPlatform.ts"
 import { makeJournalHintPoster } from "./JournalHints.ts"
@@ -313,32 +311,6 @@ const recoveryHints: Stream.Stream<void> =
         { concurrency: 3, bufferSize: 1 },
       ).pipe(Stream.map(() => undefined))
 
-/** DEV ONLY crude recovery: drop this replica's journal on next boot and re-sync from the server. */
-export const scheduleDiscard = (address: ReplicaAddress) =>
-  KeyValueStore.KeyValueStore.pipe(
-    Effect.flatMap((storage) => storage.set(address.discardKey, "1")),
-    Effect.provide(BrowserKeyValueStore.layerLocalStorage),
-  )
-
-export const discardIfScheduled = (
-  database: string,
-  storage: KeyValueStore.KeyValueStore,
-) =>
-  Effect.gen(function* () {
-    const address = replicaAddressForDatabase(database)
-    if ((yield* storage.get(address.discardKey)) === undefined) return
-    yield* Effect.callback<void, Error>((resume) => {
-      const request = indexedDB.deleteDatabase(database)
-      request.onsuccess = () => resume(Effect.void)
-      request.onerror = () =>
-        resume(Effect.fail(new Error(`could not delete ${database}`)))
-      request.onblocked = () =>
-        resume(Effect.fail(new Error(`${database} is open elsewhere`)))
-    })
-    yield* storage.remove(address.discardKey)
-    yield* storage.remove(address.remoteIdKey)
-  })
-
 const decorateJournal = (
   database: string,
 ): Layer.Layer<EventJournal.EventJournal, unknown> =>
@@ -360,7 +332,7 @@ const decorateJournal = (
     }),
   ).pipe(Layer.provide(EventJournal.layerIndexedDb({ database })))
 
-/** Read-only directory access uses the same native stores without scheduled discard side effects. */
+/** Read-only directory access uses the same native stores without replica startup side effects. */
 export const localProjection = {
   persistent: BrowserKeyValueStore.layerLocalStorage,
   journal: (database: string) => EventJournal.layerIndexedDb({ database }),
@@ -371,14 +343,7 @@ export const make = (serverUrl: string): AccountReplicaPlatform => ({
   recoveryHints,
   withIdentityLock,
   directoryJournal: localProjection.journal,
-  journal: (database) =>
-    Layer.unwrap(
-      Effect.gen(function* () {
-        const storage = yield* KeyValueStore.KeyValueStore
-        yield* discardIfScheduled(database, storage)
-        return decorateJournal(database)
-      }),
-    ).pipe(Layer.provide(BrowserKeyValueStore.layerLocalStorage)),
+  journal: (database) => decorateJournal(database),
   protocol: (hooks) =>
     RpcClient.layerProtocolSocket({ retryTransientErrors: true }).pipe(
       Layer.provide([

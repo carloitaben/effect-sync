@@ -10,6 +10,7 @@ import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as KeyValueStore from "effect/persistence/KeyValueStore"
 import * as Queue from "effect/Queue"
+import * as Ref from "effect/Ref"
 import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
@@ -20,6 +21,7 @@ import {
   CharacterDocumentUpdated,
   CharacterRow,
   ReadCharacter,
+  UpdateCharacterDocument,
   storeIdFor,
   WriteCharacter,
 } from "../src/character/Character.ts"
@@ -29,6 +31,7 @@ import {
   inspectPendingEntries,
   makeAppliedEntries,
   makeJournalReplay,
+  replayOnly,
 } from "../src/replication/JournalReplay.ts"
 import { replicaAddressForDatabase } from "../src/replication/ReplicaPlatform.ts"
 import * as CharacterReplica from "../src/sync/CharacterReplica.ts"
@@ -100,7 +103,7 @@ const open = (platform: CharacterReplica.ReplicaPlatform, cold = true) =>
           ),
         ).pipe(Layer.provide(owner))
     const context = yield* Layer.buildWithScope(
-      CharacterReplica.layer(bound, config.characterId),
+      CharacterReplica.layerMemory(bound, config.characterId),
       scope,
     )
     return { ...Context.get(context, CharacterReplica.Local), context, scope }
@@ -384,5 +387,127 @@ it.live(
           .map((entry) => entry.idString)
           .sort(),
       ).toEqual(pendingEntries.map((entry) => entry.idString).sort())
+    }),
+)
+
+it.live(
+  "persistent replay selection skips structured rows and marks only document sources",
+  () =>
+    Effect.gen(function* () {
+      const source = new Y.Doc()
+      source.getText("bio").insert(0, "selected ")
+      const updates: Array<Uint8Array> = [Y.encodeStateAsUpdate(source)]
+      for (const text of ["replay", "!"]) {
+        const vector = Y.encodeStateVector(source)
+        source.getText("bio").insert(9, text)
+        updates.push(Y.encodeStateAsUpdate(source, vector))
+      }
+      const nextVector = Y.encodeStateVector(source)
+      source.getText("bio").insert(16, " more")
+      const fourth = Y.encodeStateAsUpdate(source, nextVector)
+      source.destroy()
+
+      const row = {
+        id: config.characterId,
+        name: "Cold",
+        species: "fox",
+        status: "active" as const,
+        isArchived: false,
+      }
+      const journal = yield* EventJournal.makeMemory
+      for (const name of ["first", "second", "third"]) {
+        const payload = yield* Schema.encodeUnknownEffect(
+          SchemaBinary.toCodec(CharacterRow.payload),
+        )(CharacterRow.set({ ...row, name }).payload)
+        yield* journal.write({
+          event: CharacterRow.tag,
+          primaryKey: row.id,
+          payload,
+          effect: () => Effect.void,
+        })
+      }
+      for (const update of updates) {
+        yield* journal.write({
+          event: UpdateCharacterDocument.name,
+          primaryKey: config.characterId,
+          payload: yield* encodedUpdate(update),
+          effect: () => Effect.void,
+        })
+      }
+      const originals = yield* journal.entries
+
+      const registryContext = yield* Layer.build(EventLog.layerRegistry)
+      const registry = Context.get(registryContext, EventLog.Registry)
+      yield* Layer.build(
+        CharacterDocumentCompaction.pipe(
+          Layer.provide(Layer.succeed(EventLog.Registry, registry)),
+        ),
+      )
+      const rowCompactions = yield* Ref.make(0)
+      const compactors = new Map(registry.compactors)
+      compactors.set(CharacterRow.tag, {
+        events: new Set([CharacterRow.tag]),
+        remote: true,
+        effect: ({ entries, write }) =>
+          Ref.update(rowCompactions, (seen) => seen + 1).pipe(
+            Effect.andThen(
+              Effect.forEach(entries, (entry) => write(entry), {
+                discard: true,
+              }),
+            ),
+          ),
+      })
+
+      const applied = makeAppliedEntries()
+      const replayed: Array<EventJournal.Entry> = []
+      const coordinator = yield* makeJournalReplay(
+        "character-selected-cold-replay",
+        journal,
+        applied,
+        (entry) => Effect.sync(() => replayed.push(entry)),
+        (effect) => effect,
+        undefined,
+        undefined,
+        "character selected cold replay failed",
+        compactors,
+        replayOnly([UpdateCharacterDocument.name]),
+      )
+      const rowEntries = originals.filter(
+        (entry) => entry.event === CharacterRow.tag,
+      )
+      const documentEntries = originals.filter(
+        (entry) => entry.event === UpdateCharacterDocument.name,
+      )
+      expect(rowEntries).toHaveLength(3)
+      expect(documentEntries).toHaveLength(3)
+      expect(yield* Ref.get(rowCompactions)).toBe(0)
+      expect(replayed).toHaveLength(1)
+      const [synthetic] = replayed
+      expect(synthetic?.event).toBe(UpdateCharacterDocument.name)
+      expect(
+        originals.some((entry) => entry.idString === synthetic?.idString),
+      ).toBe(false)
+      expect(documentEntries.every((entry) => applied.has(entry))).toBe(true)
+      expect(rowEntries.every((entry) => !applied.has(entry))).toBe(true)
+      if (synthetic !== undefined) expect(applied.has(synthetic)).toBe(false)
+
+      // A later document append replays once; rows stay out of replay.
+      const appended = yield* journal.write({
+        event: UpdateCharacterDocument.name,
+        primaryKey: config.characterId,
+        payload: yield* encodedUpdate(fourth),
+        effect: (entry) => Effect.succeed(entry),
+      })
+      coordinator.signal()
+      yield* Effect.yieldNow
+      coordinator.signal()
+      yield* Effect.yieldNow
+      expect(replayed.map((entry) => entry.idString)).toEqual([
+        synthetic?.idString,
+        appended.idString,
+      ])
+      expect(applied.has(appended)).toBe(true)
+      expect(yield* Ref.get(rowCompactions)).toBe(0)
+      expect(rowEntries.every((entry) => !applied.has(entry))).toBe(true)
     }),
 )

@@ -1,11 +1,13 @@
 import { RegistryProvider, useAtomValue } from "@effect/atom-react"
-import { describe, expect, it, vi } from "@effect/vitest"
+import { IndexedDb, IndexedDbDatabase } from "@effect/platform-browser"
+import { beforeEach, describe, expect, it, vi } from "@effect/vitest"
 import * as Cause from "effect/Cause"
 import * as Context from "effect/Context"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import { Base64, SchemaBinary } from "effect/encoding"
 import { EventJournal, EventLogRemote } from "effect/eventlog"
+import * as Fiber from "effect/Fiber"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as KeyValueStore from "effect/persistence/KeyValueStore"
@@ -17,6 +19,8 @@ import { RpcClient, RpcSerialization } from "effect/rpc"
 import * as Schema from "effect/Schema"
 import * as Semaphore from "effect/Semaphore"
 import * as Stream from "effect/Stream"
+import * as SubscriptionRef from "effect/SubscriptionRef"
+import { IDBKeyRange, indexedDB } from "fake-indexeddb"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import {
@@ -28,11 +32,19 @@ import {
   type Bookmark,
 } from "../src/bookmarks/Bookmarks.ts"
 import {
+  type Character,
   CharacterRow,
   OutfitRow,
   storeIdFor,
 } from "../src/character/Character.ts"
 import { OutfitId } from "../src/character/Outfit.ts"
+import {
+  type DirectoryCacheError,
+  type DirectoryCacheModel,
+  makeDirectoryCache,
+} from "../src/directory/Cache.ts"
+import { DirectoryCacheTable } from "../src/directory/Cache.ts"
+import { PreferenceProjectionTable } from "../src/preferences/PreferenceProjection.ts"
 import {
   preferenceStoreIdFor,
   ReadPreferences,
@@ -41,6 +53,14 @@ import {
   UserPreferenceAssignment,
   userPreferenceDefaults,
 } from "../src/preferences/Preferences.ts"
+import type { AccountProjection } from "../src/replication/AccountProjection.ts"
+import { makeAccountProjection } from "../src/replication/AccountProjection.ts"
+import {
+  AccountProjectionSchema,
+  AccountProjectionVersion,
+  ProjectionMetaTable,
+  accountProjectionDatabase,
+} from "../src/replication/AccountProjectionSchema.ts"
 import {
   replicaAddressForDatabase,
   resolveReplicaAddress,
@@ -58,10 +78,40 @@ import {
   replicaKey,
   useReplicaState,
 } from "../src/sync/ReplicaRuntime.ts"
+import { withSchema } from "./bookmark-materializer-harness.ts"
+import { check, eventually } from "./harness.ts"
 
 const aliceFoxConfig = { userId: "alice", characterId: "fox" }
 const aliceFoxDatabase = CharacterReplica.journalDatabase(aliceFoxConfig)
-import { check, eventually } from "./harness.ts"
+
+const fakeIndexedDb = Layer.succeed(
+  IndexedDb.IndexedDb,
+  IndexedDb.make({ indexedDB, IDBKeyRange }),
+)
+
+/** Inject the native factory explicitly; never rely on `window` in Node. */
+const makeTestAtoms = (platformFor: Parameters<typeof makeReplicaAtoms>[0]) =>
+  makeReplicaAtoms(platformFor, { indexedDb: fakeIndexedDb })
+
+// The account projection database is durable in fake-indexeddb across tests in
+// this file; clear it so account/resource lifecycle assertions start cold.
+beforeEach(async () => {
+  const databases = await indexedDB.databases()
+  await Promise.all(
+    databases
+      .filter((database) => database.name?.includes(":account-projection"))
+      .map(
+        (database) =>
+          new Promise<void>((resolve) => {
+            if (database.name === undefined) return resolve()
+            const request = indexedDB.deleteDatabase(database.name)
+            request.onsuccess = () => resolve()
+            request.onerror = () => resolve()
+            request.onblocked = () => resolve()
+          }),
+      ),
+  )
+})
 
 const serverUrl = "http://localhost:1"
 const bookmarkDate = new Date("2025-01-01T00:00:00.000Z")
@@ -129,40 +179,15 @@ const memoryKeyValueStore = (
 const localPlatform = (options?: {
   readonly failingIdentity?: boolean
   readonly failingStorage?: boolean
-  readonly failingDirectoryCache?: boolean
-  readonly directoryCacheGate?: Deferred.Deferred<void>
-  readonly directoryCacheStarted?: Deferred.Deferred<void>
   readonly journalWriteGate?: Deferred.Deferred<void>
   readonly journalWriteStarted?: Deferred.Deferred<void>
+  readonly entriesGate?: Deferred.Deferred<void>
+  readonly entriesStarted?: Deferred.Deferred<void>
 }) => {
   let persistentWrites = 0
-  const directoryCacheGate = options?.directoryCacheGate
-  const directoryCacheStarted = options?.directoryCacheStarted
-  const persistent = memoryKeyValueStore(
-    (key) => {
-      if (!key.startsWith("directory-snapshot:")) return Effect.void
-      if (directoryCacheGate !== undefined) {
-        return Effect.gen(function* () {
-          if (directoryCacheStarted !== undefined) {
-            yield* Deferred.succeed(directoryCacheStarted, undefined)
-          }
-          yield* Deferred.await(directoryCacheGate)
-        })
-      }
-      if (options?.failingDirectoryCache === true) {
-        return Effect.fail(
-          new KeyValueStore.KeyValueStoreError({
-            method: "get",
-            message: "directory cache unavailable",
-          }),
-        )
-      }
-      return Effect.void
-    },
-    () => {
-      persistentWrites++
-    },
-  )
+  const persistent = memoryKeyValueStore(undefined, () => {
+    persistentWrites++
+  })
   const session = memoryKeyValueStore()
   let remoteStarts = 0
   let remoteStops = 0
@@ -171,13 +196,30 @@ const localPlatform = (options?: {
   const journalStarts: Array<string> = []
   const journalStops: Array<string> = []
   const journals = new Map<string, EventJournal.EventJournal["Service"]>()
+  const nativeJournals = new Map<string, EventJournal.EventJournal["Service"]>()
   const identityLocks = new Map<string, Semaphore.Semaphore>()
   const journalWriteGate = options?.journalWriteGate
   const journalWriteStarted = options?.journalWriteStarted
+  const entriesGate = options?.entriesGate
+  const entriesStarted = options?.entriesStarted
+  let armNextEntriesRead = false
+  const gateEntries = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    Effect.suspend(() => {
+      if (!armNextEntriesRead || entriesGate === undefined) return effect
+      armNextEntriesRead = false
+      return Effect.gen(function* () {
+        if (entriesStarted !== undefined)
+          yield* Deferred.succeed(entriesStarted, undefined)
+        yield* Deferred.await(entriesGate)
+        return yield* effect
+      })
+    })
+  const journalCalls = new Map<string, number>()
   const journalFor = (database: string) => {
     const existing = journals.get(database)
     if (existing !== undefined) return existing
     const native = Effect.runSync(EventJournal.makeMemory)
+    nativeJournals.set(database, native)
     let gateNextWrite = journalWriteGate !== undefined
     const gateWrite = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
       Effect.suspend(() => {
@@ -224,7 +266,18 @@ const localPlatform = (options?: {
         Effect.acquireRelease(
           Effect.sync(() => {
             journalStarts.push(database)
-            return journalFor(database)
+            const created = journalFor(database)
+            const call = (journalCalls.get(database) ?? 0) + 1
+            journalCalls.set(database, call)
+            // The replica opens the journal first; later layers are the
+            // projection materializer. Gate only those structured scans so the
+            // replica's own pending-count read is not conflated with them.
+            return call === 1
+              ? created
+              : EventJournal.EventJournal.of({
+                  ...created,
+                  entries: gateEntries(created.entries),
+                })
           }),
           () => Effect.sync(() => void journalStops.push(database)),
         ),
@@ -268,13 +321,35 @@ const localPlatform = (options?: {
         : persistent.layer,
     session: session.layer,
   }
-  const directoryJournal = (database: string) =>
-    Layer.succeed(EventJournal.EventJournal, journalFor(database))
+  const directoryJournal = (database: string) => {
+    journalFor(database)
+    const native = nativeJournals.get(database)
+    if (native === undefined) throw new Error("journal missing")
+    return Layer.succeed(EventJournal.EventJournal, native)
+  }
   return {
     ...platform,
     directoryJournal,
     journalStarts,
     journalStops,
+    patchCharacter: (
+      userId: string,
+      characterId: string,
+      fields: Partial<Character>,
+    ) =>
+      journalFor(
+        accountJournalDatabase(
+          { serverUrl, userId },
+          CharacterReplica.journalDatabase({ userId, characterId }),
+        ),
+      ).write({
+        event: CharacterRow.tag,
+        primaryKey: characterId,
+        payload: encodeCharacter(
+          CharacterRow.patch(characterId, fields).payload,
+        ),
+        effect: () => Effect.void,
+      }),
     seedCharacter: (userId: string, characterId: string) =>
       journalFor(
         accountJournalDatabase(
@@ -307,6 +382,23 @@ const localPlatform = (options?: {
         payload: encodeCharacter(CharacterRow.remove(characterId).payload),
         effect: () => Effect.void,
       }),
+    journalEntryCount: (userId: string, characterId: string) =>
+      Effect.suspend(() => {
+        const journal = nativeJournals.get(
+          accountJournalDatabase(
+            { serverUrl, userId },
+            CharacterReplica.journalDatabase({ userId, characterId }),
+          ),
+        )
+        return journal === undefined
+          ? Effect.succeed(0)
+          : Effect.map(journal.entries, (entries) => entries.length)
+      }),
+    journalEntriesFor: (database: string) =>
+      Effect.suspend(() => {
+        const journal = nativeJournals.get(database)
+        return journal === undefined ? Effect.succeed([]) : journal.entries
+      }),
     acknowledgeCharacter: (userId: string, characterId: string) =>
       journalFor(
         accountJournalDatabase(
@@ -332,6 +424,9 @@ const localPlatform = (options?: {
     },
     get protocolStops() {
       return protocolStops
+    },
+    armEntriesGate: () => {
+      armNextEntriesRead = true
     },
     protocol: () =>
       Layer.merge(
@@ -412,11 +507,46 @@ const waitDestroyed = (doc: import("yjs").Doc) =>
 const disposeRegistry = (registry: AtomRegistry.AtomRegistry) =>
   Effect.sync(() => registry.dispose())
 
-const directoryCacheKey = (userId: string) =>
-  `directory-snapshot:${new URL(serverUrl).toString().replace(/\/+$/, "")}:${userId}`
+/** Corrupt only the derived content-schema version, as the recovery UI covers. */
+const corruptCharacterMeta = (database: string, namespace: string) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const context = yield* Layer.build(
+        AccountProjectionSchema.layer(database).pipe(
+          Layer.provide(fakeIndexedDb),
+        ),
+      )
+      const qb = yield* AccountProjectionSchema.getQueryBuilder.pipe(
+        Effect.provideService(
+          IndexedDbDatabase.IndexedDbDatabase,
+          Context.get(context, IndexedDbDatabase.IndexedDbDatabase),
+        ),
+      )
+      const rows = yield* qb
+        .from(ProjectionMetaTable.tableName)
+        .select()
+        .equals(namespace)
+      yield* Effect.forEach(
+        rows,
+        (row) =>
+          qb
+            .from(ProjectionMetaTable.tableName)
+            .upsert({ ...row, schemaVersion: 999 }),
+        { discard: true },
+      )
+    }),
+  )
+
+const cachedDirectoryRow = {
+  id: "fox",
+  name: "Cached name",
+  species: "fox",
+  status: "active" as const,
+  isArchived: false,
+  role: "owner" as const,
+}
 
 const seedDirectoryCache = (
-  platform: ReturnType<typeof localPlatform>,
   userId: string,
   overlays: ReadonlyArray<{
     readonly id: string
@@ -430,24 +560,72 @@ const seedDirectoryCache = (
     readonly pending: boolean
     readonly awaitingCanonicalRevision: number | null
   }> = [],
-) =>
-  platform.persistentValues.set(
-    directoryCacheKey(userId),
-    JSON.stringify({
-      snapshot: [
-        {
-          id: "fox",
-          name: "Cached name",
-          species: "fox",
-          status: "active",
-          isArchived: false,
-          role: "owner",
-        },
-      ],
-      snapshotKnown: true,
-      overlays,
+): Effect.Effect<void, DirectoryCacheError, never> =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const owner: AccountProjection<typeof AccountProjectionVersion> =
+        yield* makeAccountProjection({
+          database: accountProjectionDatabase({ serverUrl, userId }),
+          schema: AccountProjectionSchema,
+          indexedDb: fakeIndexedDb,
+        })
+      const cache = makeDirectoryCache(owner, { userId })
+      const request = yield* cache.beginSnapshot
+      yield* cache.commitSnapshot(request, {
+        _tag: "Snapshot",
+        userId,
+        rows: [cachedDirectoryRow],
+      })
+      for (const overlay of overlays) {
+        yield* cache.recordLocalProjection(
+          overlay.id,
+          overlay.row === null
+            ? { _tag: "removed" }
+            : { _tag: "base", row: overlay.row },
+          overlay.pending,
+        )
+      }
     }),
   )
+
+const readDirectoryCache = (
+  userId: string,
+): Effect.Effect<DirectoryCacheModel, DirectoryCacheError, never> =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const owner: AccountProjection<typeof AccountProjectionVersion> =
+        yield* makeAccountProjection({
+          database: accountProjectionDatabase({ serverUrl, userId }),
+          schema: AccountProjectionSchema,
+          indexedDb: fakeIndexedDb,
+        })
+      return yield* makeDirectoryCache(owner, { userId }).load
+    }),
+  )
+
+const writeRawDirectoryRow = (userId: string, value: unknown) =>
+  Effect.callback<void, never>((resume) => {
+    const request = indexedDB.open(
+      accountProjectionDatabase({ serverUrl, userId }),
+    )
+    request.onerror = () => resume(Effect.die(request.error))
+    request.onsuccess = () => {
+      const connection = request.result
+      const transaction = connection.transaction(
+        DirectoryCacheTable.tableName,
+        "readwrite",
+      )
+      transaction.objectStore(DirectoryCacheTable.tableName).put(value)
+      transaction.oncomplete = () => {
+        connection.close()
+        resume(Effect.void)
+      }
+      transaction.onerror = () => {
+        connection.close()
+        resume(Effect.die(transaction.error))
+      }
+    }
+  })
 
 function ReplicaStateProbe() {
   const result = useReplicaState({
@@ -481,7 +659,7 @@ describe("account-keyed replica atoms", () => {
   it.live("directory runtime receives the read-only journal port", () =>
     Effect.gen(function* () {
       const platform = localPlatform()
-      const atoms = makeReplicaAtoms(() => platform)
+      const atoms = makeTestAtoms(() => platform)
       const registry = AtomRegistry.make()
       const runtimeAtom = atoms.accountRuntime(
         accountKey({ serverUrl, userId: "alice" }),
@@ -511,7 +689,7 @@ describe("account-keyed replica atoms", () => {
     () =>
       Effect.gen(function* () {
         const platform = localPlatform()
-        const atoms = makeReplicaAtoms(() => platform)
+        const atoms = makeTestAtoms(() => platform)
         const account = { serverUrl, userId: "bookmark-user" }
         const registry = AtomRegistry.make()
         const bookmarks = atoms.bookmarks(account)
@@ -623,7 +801,7 @@ describe("account-keyed replica atoms", () => {
   it.live("a durable cross-tab hint refreshes the mounted bookmark query", () =>
     Effect.gen(function* () {
       const platform = localPlatform()
-      const atoms = makeReplicaAtoms(() => platform)
+      const atoms = makeTestAtoms(() => platform)
       const account = { serverUrl, userId: "bookmark-user" }
       const graph = atoms.bookmarks(account)
       const rows = graph.query(
@@ -682,7 +860,7 @@ describe("account-keyed replica atoms", () => {
           journalWriteGate,
           journalWriteStarted,
         })
-        const atoms = makeReplicaAtoms(() => platform)
+        const atoms = makeTestAtoms(() => platform)
         const account = { serverUrl, userId: "preferences-user" }
         const registry = AtomRegistry.make()
         const peer = AtomRegistry.make()
@@ -782,12 +960,100 @@ describe("account-keyed replica atoms", () => {
   )
 
   it.live(
-    "directory cache failure does not block or unload the local replica",
+    "persistent preferences commit locally, store only explicit assignments, and add no directory pending mark",
     () =>
       Effect.gen(function* () {
-        const platform = localPlatform({ failingDirectoryCache: true })
+        const platform = localPlatform()
+        const atoms = makeTestAtoms(() => platform)
+        const account = { serverUrl, userId: "preferences-persistent-user" }
+        const registry = AtomRegistry.make()
+        yield* Effect.addFinalizer(() => disposeRegistry(registry))
+        const graph = atoms.preferences(account)
+        const spaceId = preferenceStoreIdFor(account.userId)
+        const values = graph.query(spaceId, ReadPreferences)(undefined)
+        const write = graph.mutation(spaceId, WritePreference)
+        registry.mount(values)
+        expect(yield* waitReplica(registry, values)).toEqual(
+          userPreferenceDefaults,
+        )
+
+        registry.set(
+          write,
+          UserPreferenceAssignment.set({
+            setting: "showMatureContent",
+            value: true,
+          }).payload,
+        )
+        yield* AtomRegistry.getResult(registry, write, {
+          suspendOnWaiting: true,
+        })
+        const mature = { ...userPreferenceDefaults, showMatureContent: true }
+        yield* eventually(
+          check(() => expect(atomValue(registry, values)).toEqual(mature)),
+        )
+
+        const database = accountJournalDatabase(
+          account,
+          preferencesJournalDatabaseFor(account.userId),
+        )
+        const entries = yield* platform.journalEntriesFor(database)
+        expect(entries).toHaveLength(1)
+        expect(entries[0]).toMatchObject({
+          event: UserPreferenceAssignment.tag,
+          primaryKey: "showMatureContent",
+        })
+
+        // One account projection database, one explicit assignment row, and no
+        // default rows for the two untouched settings.
+        const projectionDatabase = accountProjectionDatabase(account)
+        const rows = yield* withSchema(projectionDatabase, (qb) =>
+          qb
+            .from(PreferenceProjectionTable.tableName)
+            .select("byNamespace")
+            .equals(String(spaceId)),
+        )
+        expect(rows).toEqual([
+          {
+            namespace: String(spaceId),
+            setting: "showMatureContent",
+            value: true,
+          },
+        ])
+        const databases = yield* Effect.promise(() => indexedDB.databases())
+        expect(
+          databases.filter((candidate) =>
+            candidate.name?.includes(":account-projection"),
+          ),
+        ).toHaveLength(1)
+
+        // A preference flag write never marks the active character pending.
+        const cache = yield* readDirectoryCache(account.userId)
+        expect(cache.overlays).toEqual([])
+
+        const reopened = AtomRegistry.make()
+        yield* Effect.addFinalizer(() => disposeRegistry(reopened))
+        const reopenedValues = graph.query(spaceId, ReadPreferences)(undefined)
+        reopened.mount(reopenedValues)
+        expect(yield* waitReplica(reopened, reopenedValues)).toEqual(mature)
+      }),
+  )
+
+  it.live(
+    "a corrupt directory cache row is visible without blocking the local replica",
+    () =>
+      Effect.gen(function* () {
+        const platform = localPlatform()
         yield* platform.seedCharacter("alice", "fox")
-        const atoms = makeReplicaAtoms(() => platform)
+        yield* seedDirectoryCache("alice")
+        yield* writeRawDirectoryRow("alice", {
+          key: "directory",
+          snapshot: "not-an-array",
+          snapshotKnown: true,
+          overlays: [],
+          counter: 0,
+          lastAppliedSnapshotTicket: 0,
+        })
+        const atoms = makeTestAtoms(() => platform)
         const registry = AtomRegistry.make()
         const account = accountKey({ serverUrl, userId: "alice" })
         const rawKey = replicaKey({
@@ -802,15 +1068,16 @@ describe("account-keyed replica atoms", () => {
         const unmountCharacter = registry.mount(characterAtom)
 
         const replica = yield* waitReplica(registry, characterAtom)
-        yield* patch(registry, replica, "Local despite directory failure")
+        yield* patch(registry, replica, "Local despite cache failure")
         yield* eventually(
           check(() => {
             const result = registry.get(directoryAtom)
-            expect(AsyncResult.isFailure(result)).toBe(true)
-            if (AsyncResult.isFailure(result)) {
-              expect(Cause.pretty(result.cause)).toContain(
-                "directory cache unavailable",
-              )
+            expect(AsyncResult.isSuccess(result)).toBe(true)
+            if (AsyncResult.isSuccess(result)) {
+              expect(
+                Effect.runSync(SubscriptionRef.get(result.value.service.state))
+                  .error,
+              ).toMatchObject({ _tag: "CacheInvalid" })
             }
           }),
         )
@@ -820,7 +1087,11 @@ describe("account-keyed replica atoms", () => {
           value: { doc: replica.doc },
         })
         expect(replica.doc.isDestroyed).toBe(false)
-        expect(yield* entryCount(registry, replica)).toBeGreaterThan(0)
+        // The seeded set plus the accepted patch: the failed derived-cache write
+        // never rolls back, duplicates, or acknowledges the committed journal.
+        expect(yield* platform.journalEntryCount("alice", "fox")).toBe(2)
+        yield* Effect.sleep("50 millis")
+        expect(yield* platform.journalEntryCount("alice", "fox")).toBe(2)
         const runtimeResult = registry.get(atoms.accountRuntime(account))
         expect(AsyncResult.isSuccess(runtimeResult)).toBe(true)
         if (AsyncResult.isSuccess(runtimeResult)) {
@@ -840,18 +1111,13 @@ describe("account-keyed replica atoms", () => {
   )
 
   it.live(
-    "a character is ready before the delayed directory cache and projects when it arrives",
+    "a character write durably projects into the directory cache without a mounted directory",
     () =>
       Effect.gen(function* () {
-        const directoryCacheGate = yield* Deferred.make<void>()
-        const directoryCacheStarted = yield* Deferred.make<void>()
-        const platform = localPlatform({
-          directoryCacheGate,
-          directoryCacheStarted,
-        })
+        const platform = localPlatform()
         yield* platform.seedCharacter("alice", "fox")
-        seedDirectoryCache(platform, "alice")
-        const atoms = makeReplicaAtoms(() => platform)
+        yield* seedDirectoryCache("alice")
+        const atoms = makeTestAtoms(() => platform)
         const registry = AtomRegistry.make()
         const account = accountKey({ serverUrl, userId: "alice" })
         const rawKey = replicaKey({
@@ -862,16 +1128,23 @@ describe("account-keyed replica atoms", () => {
         const directoryAtom = atoms.directory(account)
         const characterAtom = atoms.characterReplica(rawKey)
         const unmountAccount = registry.mount(atoms.accountRuntime(account))
-        const unmountDirectory = registry.mount(directoryAtom)
         const unmountCharacter = registry.mount(characterAtom)
 
-        yield* Deferred.await(directoryCacheStarted)
         const replica = yield* waitReplica(registry, characterAtom)
-        yield* patch(registry, replica, "Projected from local journal")
-        expect(AsyncResult.isSuccess(registry.get(directoryAtom))).toBe(false)
+        yield* patch(registry, replica, "Projected after navigation")
         expect(yield* entryCount(registry, replica)).toBeGreaterThan(0)
 
-        yield* Deferred.succeed(directoryCacheGate, undefined)
+        // No directory atom has been mounted yet: the write itself must have
+        // recorded the pending row durably, before a later directory visit.
+        const durable = yield* readDirectoryCache("alice")
+        expect(
+          durable.overlays.find((overlay) => overlay.id === "fox"),
+        ).toMatchObject({
+          _tag: "pending",
+          row: { name: "Projected after navigation" },
+        })
+
+        const unmountDirectory = registry.mount(directoryAtom)
         const directory = yield* eventually(
           Effect.gen(function* () {
             const result = registry.get(directoryAtom)
@@ -881,24 +1154,134 @@ describe("account-keyed replica atoms", () => {
             return result.value
           }),
         )
-        yield* eventually(
-          check(() =>
-            expect(
-              platform.persistentValues.get(directoryCacheKey("alice")),
-            ).toContain("Projected from local journal"),
-          ),
-        )
         const result = yield* directory.service.query({})
         expect(result).toMatchObject([
-          { id: "fox", name: "Projected from local journal" },
+          { id: "fox", name: "Projected after navigation" },
         ])
-        expect(yield* entryCount(registry, replica)).toBeGreaterThan(0)
-        expect(platform.persistentWrites).toBeGreaterThan(0)
 
         unmountCharacter()
         unmountDirectory()
         unmountAccount()
         yield* disposeRegistry(registry)
+      }),
+  )
+
+  it.live(
+    "inactive directory reads and reloads never open character journals",
+    () =>
+      Effect.gen(function* () {
+        const platform = localPlatform()
+        yield* seedDirectoryCache("alice")
+        const atoms = makeTestAtoms(() => platform)
+        const registry = AtomRegistry.make({ defaultIdleTTL: 60_000 })
+        const account = accountKey({ serverUrl, userId: "alice" })
+        const directoryAtom = atoms.directory(account)
+        const unmount = registry.mount(directoryAtom)
+        const directory = yield* eventually(
+          Effect.gen(function* () {
+            const result = registry.get(directoryAtom)
+            if (!AsyncResult.isSuccess(result)) {
+              return yield* Effect.fail(new Error("directory is not ready"))
+            }
+            return result.value
+          }),
+        )
+        expect(
+          (yield* SubscriptionRef.get(
+            directory.service.state,
+          )).snapshotRows.map((row) => row.id),
+        ).toEqual(["fox"])
+        expect(
+          (yield* directory.service.query({ search: "cached" })).map(
+            (row) => row.id,
+          ),
+        ).toEqual(["fox"])
+        expect(
+          yield* directory.service.query({
+            sort: "species",
+            direction: "desc",
+          }),
+        ).toMatchObject([{ id: "fox" }])
+        yield* directory.service.reload()
+        expect(yield* directory.service.membership("fox")).toEqual({
+          _tag: "Member",
+          role: "owner",
+        })
+        expect(
+          platform.journalStarts.filter((database) =>
+            database.includes("character-journal"),
+          ),
+        ).toEqual([])
+        unmount()
+        yield* disposeRegistry(registry)
+      }),
+  )
+
+  it.live(
+    "a completed local write is visible to a later directory-only visit from the cache table",
+    () =>
+      Effect.gen(function* () {
+        const platform = localPlatform()
+        yield* platform.seedCharacter("alice", "fox")
+        yield* seedDirectoryCache("alice")
+        const atoms = makeTestAtoms(() => platform)
+        const registry = AtomRegistry.make({ defaultIdleTTL: 60_000 })
+        const account = accountKey({ serverUrl, userId: "alice" })
+        const rawKey = replicaKey({
+          serverUrl,
+          userId: "alice",
+          characterId: "fox",
+        })
+        const characterAtom = atoms.characterReplica(rawKey)
+        const unmountAccount = registry.mount(atoms.accountRuntime(account))
+        const unmountCharacter = registry.mount(characterAtom)
+        const replica = yield* waitReplica(registry, characterAtom)
+        yield* patch(registry, replica, "Offline before navigating")
+        unmountCharacter()
+        unmountAccount()
+        yield* disposeRegistry(registry)
+
+        const durable = yield* readDirectoryCache("alice")
+        expect(
+          durable.overlays.find((overlay) => overlay.id === "fox"),
+        ).toMatchObject({
+          _tag: "pending",
+          row: { name: "Offline before navigating" },
+        })
+
+        // A directory-only activation must serve the pending row from the table
+        // without touching any character journal.
+        const throwingPlatform = {
+          ...platform,
+          journal: () =>
+            Layer.effect(
+              EventJournal.EventJournal,
+              Effect.die(new Error("directory opened a character journal")),
+            ),
+          directoryJournal: () =>
+            Layer.effect(
+              EventJournal.EventJournal,
+              Effect.die(new Error("directory opened a character journal")),
+            ),
+        }
+        const retryAtoms = makeTestAtoms(() => throwingPlatform)
+        const retryRegistry = AtomRegistry.make({ defaultIdleTTL: 60_000 })
+        const directoryAtom = retryAtoms.directory(account)
+        const unmount = retryRegistry.mount(directoryAtom)
+        const directory = yield* eventually(
+          Effect.gen(function* () {
+            const result = retryRegistry.get(directoryAtom)
+            if (!AsyncResult.isSuccess(result)) {
+              return yield* Effect.fail(new Error("directory is not ready"))
+            }
+            return result.value
+          }),
+        )
+        expect(yield* directory.service.query({})).toMatchObject([
+          { id: "fox", name: "Offline before navigating" },
+        ])
+        unmount()
+        yield* disposeRegistry(retryRegistry)
       }),
   )
 
@@ -962,8 +1345,8 @@ describe("account-keyed replica atoms", () => {
       const platform = localPlatform()
       yield* platform.seedCharacter("alice", "fox")
       platform.sessionValues.set(aliceFoxOfflineKey, "1")
-      seedDirectoryCache(platform, "alice")
-      const atoms = makeReplicaAtoms(() => platform)
+      yield* seedDirectoryCache("alice")
+      const atoms = makeTestAtoms(() => platform)
       const registry = AtomRegistry.make({
         defaultIdleTTL: 0,
         timeoutResolution: 10,
@@ -998,8 +1381,9 @@ describe("account-keyed replica atoms", () => {
           check(() => {
             expect(channels.length).toBeGreaterThan(0)
             expect(
-              platform.persistentValues.get(directoryCacheKey("alice")),
-            ).toContain('"pending":true')
+              Effect.runSync(SubscriptionRef.get(directory.service.state))
+                .pendingIds,
+            ).toContain("fox")
           }),
         )
         yield* eventually(
@@ -1040,8 +1424,9 @@ describe("account-keyed replica atoms", () => {
         yield* eventually(
           check(() =>
             expect(
-              platform.persistentValues.get(directoryCacheKey("alice")),
-            ).toContain('"pending":true'),
+              Effect.runSync(SubscriptionRef.get(directory.service.state))
+                .pendingIds,
+            ).toContain("fox"),
           ),
         )
         yield* eventually(
@@ -1062,19 +1447,20 @@ describe("account-keyed replica atoms", () => {
           }),
         )
 
-        const writesBeforeClose = platform.persistentWrites
         if (channels.length === 0) {
           return yield* Effect.fail(
             new Error("broadcast channel was not created"),
           )
         }
+        unmountCharacter()
+        characterMounted = false
+        yield* waitDestroyed(replica.doc)
+        yield* Effect.sleep("400 millis")
+        const writesBeforeClose = platform.persistentWrites
         const messagesBeforeClose = channels.flatMap(
           (channel) => channel.messages,
         )
         expect(messagesBeforeClose.length).toBeGreaterThan(0)
-        unmountCharacter()
-        characterMounted = false
-        yield* waitDestroyed(replica.doc)
         expect(AsyncResult.isSuccess(registry.get(directoryAtom))).toBe(true)
         expect(
           AsyncResult.isSuccess(registry.get(atoms.accountRuntime(account))),
@@ -1156,7 +1542,7 @@ describe("account-keyed replica atoms", () => {
     () =>
       Effect.gen(function* () {
         const platform = localPlatform()
-        const atoms = makeReplicaAtoms(() => platform)
+        const atoms = makeTestAtoms(() => platform)
         const key = {
           serverUrl,
           userId: "alice",
@@ -1196,6 +1582,19 @@ describe("account-keyed replica atoms", () => {
         expect(
           yield* entryCount(reopened, reopenedReplica),
         ).toBeGreaterThanOrEqual(written)
+        // The persistent character vertical replays only its Yjs document;
+        // structured rows come from the cached projection, never from replay.
+        const boot = atomValue(
+          reopened,
+          reopenedReplica.debug,
+        ).recentEvents.find((event) => event.event === "boot")
+        expect(boot?.summary).toContain(
+          "replaying CharacterDocumentUpdated.v1 only",
+        )
+        expect(boot?.summary).toContain(
+          "structured rows from the cached projection",
+        )
+        expect(boot?.summary).not.toContain("rebuilt from")
         yield* disposeRegistry(reopened)
       }),
   )
@@ -1205,7 +1604,7 @@ describe("account-keyed replica atoms", () => {
       const platform = localPlatform()
       const key = aliceFoxOfflineKey
       platform.sessionValues.set(key, "1")
-      const atoms = makeReplicaAtoms(() => platform)
+      const atoms = makeTestAtoms(() => platform)
       const registry = AtomRegistry.make()
       const atom = atoms.characterReplica(
         replicaKey({ serverUrl, userId: "alice", characterId: "fox" }),
@@ -1231,7 +1630,7 @@ describe("account-keyed replica atoms", () => {
       const platform = localPlatform()
       yield* platform.seedCharacter("alice", "fox")
       yield* platform.seedCharacter("bob", "fox")
-      const atoms = makeReplicaAtoms(() => platform)
+      const atoms = makeTestAtoms(() => platform)
       const registry = AtomRegistry.make()
       const aliceAtom = atoms.characterReplica(
         replicaKey({ serverUrl, userId: "alice", characterId: "fox" }),
@@ -1281,7 +1680,7 @@ describe("account-keyed replica atoms", () => {
           aliceFoxRemoteIdKey,
           Base64.encode(testRemoteId),
         )
-        const atoms = makeReplicaAtoms(() => ({
+        const atoms = makeTestAtoms(() => ({
           ...platform,
           recoveryHints: Stream.fromPubSub(hints),
         }))
@@ -1443,7 +1842,7 @@ describe("account-keyed replica atoms", () => {
     () =>
       Effect.gen(function* () {
         const platform = localPlatform()
-        const atoms = makeReplicaAtoms(() => platform)
+        const atoms = makeTestAtoms(() => platform)
         const registry = AtomRegistry.make()
         yield* Effect.addFinalizer(() => disposeRegistry(registry))
         const rawKey = replicaKey({ ...aliceAccount, characterId: "fox" })
@@ -1510,14 +1909,18 @@ describe("account-keyed replica atoms", () => {
         expect(same.doc).toBe(doc)
         expect(same.character).toBe(query)
         expect(same.writeCharacter).toBe(command)
-        expect(platform.journalStarts).toHaveLength(3)
+        // The character replica, its projection materializer, and the
+        // bookmark/preference replicas plus their materializers share three
+        // physical journal databases (preferences, bookmarks, character); the
+        // projection materializers add one lazy start each on those databases.
+        expect(platform.journalStarts).toHaveLength(6)
         expect(new Set(platform.journalStarts).size).toBe(3)
         yield* eventually(check(() => expect(platform.protocolStarts).toBe(1)))
         yield* disposeRegistry(registry)
         yield* waitDestroyed(doc)
         yield* eventually(
           check(() => {
-            expect(platform.journalStops).toHaveLength(3)
+            expect(platform.journalStops).toHaveLength(6)
             expect(platform.protocolStops).toBe(1)
           }),
         )
@@ -1529,7 +1932,7 @@ describe("account-keyed replica atoms", () => {
     () =>
       Effect.gen(function* () {
         const platform = localPlatform()
-        seedDirectoryCache(platform, "bob", [
+        yield* seedDirectoryCache("bob", [
           {
             id: "fox",
             row: {
@@ -1546,7 +1949,7 @@ describe("account-keyed replica atoms", () => {
         // The persisted overlay is already available; do not reconcile it with
         // the (deliberately empty) journal while checking trusted bootstrap.
         const readStarted = yield* Deferred.make<void>()
-        const atoms = makeReplicaAtoms(() => ({
+        const atoms = makeTestAtoms(() => ({
           ...platform,
           directoryJournal: () =>
             Layer.effect(
@@ -1595,11 +1998,13 @@ describe("account-keyed replica atoms", () => {
           const entries = yield* entryCount(registry, replica)
           expect(initialized).toBe(true)
           expect(entries).toBe(0)
-          const durableCache = platform.persistentValues.get(
-            directoryCacheKey("bob"),
-          )
-          expect(durableCache).toContain("Pending offline value")
-          expect(durableCache).toContain('"pending":true')
+          const durableCache = yield* readDirectoryCache("bob")
+          expect(
+            durableCache.overlays.find((overlay) => overlay.id === "fox"),
+          ).toMatchObject({
+            _tag: "pending",
+            row: { name: "Pending offline value" },
+          })
         } finally {
           unmount()
           yield* disposeRegistry(registry)
@@ -1614,8 +2019,8 @@ describe("account-keyed replica atoms", () => {
         const platform = localPlatform()
         const offlineKey = aliceFoxOfflineKey
         platform.sessionValues.set(offlineKey, "1")
-        const atoms = makeReplicaAtoms(() => platform)
-        const registry = AtomRegistry.make()
+        const atoms = makeTestAtoms(() => platform)
+        const registry = AtomRegistry.make({ defaultIdleTTL: 60_000 })
         const rawKey = replicaKey({
           serverUrl,
           userId: "alice",
@@ -1627,6 +2032,7 @@ describe("account-keyed replica atoms", () => {
         const directoryAtom = atoms.directory(
           accountKey({ serverUrl, userId: "alice" }),
         )
+        registry.mount(directoryAtom)
         yield* eventually(
           check(() =>
             expect(AsyncResult.isSuccess(registry.get(directoryAtom))).toBe(
@@ -1696,7 +2102,7 @@ describe("account-keyed replica atoms", () => {
     () =>
       Effect.gen(function* () {
         const platform = localPlatform()
-        const atoms = makeReplicaAtoms(() => platform)
+        const atoms = makeTestAtoms(() => platform)
         const registry = AtomRegistry.make()
         const atom = atoms.characterReplica(
           replicaKey({ serverUrl, userId: "alice", characterId: "fox" }),
@@ -1725,7 +2131,7 @@ describe("account-keyed replica atoms", () => {
         const platform = localPlatform()
         const key = aliceFoxOfflineKey
         platform.sessionValues.set(key, "1")
-        const atoms = makeReplicaAtoms(() => platform)
+        const atoms = makeTestAtoms(() => platform)
         const registry = AtomRegistry.make()
         const atom = atoms.characterReplica(
           replicaKey({ serverUrl, userId: "alice", characterId: "fox" }),
@@ -1750,7 +2156,7 @@ describe("account-keyed replica atoms", () => {
     Effect.gen(function* () {
       const alicePlatform = localPlatform()
       const bobPlatform = localPlatform()
-      const atoms = makeReplicaAtoms((account: AccountKey) =>
+      const atoms = makeTestAtoms((account: AccountKey) =>
         account.userId === "alice" ? alicePlatform : bobPlatform,
       )
       const aliceRegistry = AtomRegistry.make()
@@ -1785,8 +2191,8 @@ describe("account-keyed replica atoms", () => {
   it.live("hydrates an empty replica from the trusted directory snapshot", () =>
     Effect.gen(function* () {
       const platform = localPlatform()
-      seedDirectoryCache(platform, "bob")
-      const atoms = makeReplicaAtoms(() => platform)
+      yield* seedDirectoryCache("bob")
+      const atoms = makeTestAtoms(() => platform)
       const registry = AtomRegistry.make()
       const atom = atoms.characterReplica(
         replicaKey({ serverUrl, userId: "bob", characterId: "fox" }),
@@ -1824,7 +2230,7 @@ describe("account-keyed replica atoms", () => {
       Effect.gen(function* () {
         const platform = localPlatform()
         yield* platform.removeCharacter("bob", "fox")
-        seedDirectoryCache(platform, "bob", [
+        yield* seedDirectoryCache("bob", [
           {
             id: "fox",
             row: null,
@@ -1832,7 +2238,7 @@ describe("account-keyed replica atoms", () => {
             awaitingCanonicalRevision: null,
           },
         ])
-        const atoms = makeReplicaAtoms(() => platform)
+        const atoms = makeTestAtoms(() => platform)
         const registry = AtomRegistry.make()
         const atom = atoms.characterReplica(
           replicaKey({ serverUrl, userId: "bob", characterId: "fox" }),
@@ -1863,11 +2269,465 @@ describe("account-keyed replica atoms", () => {
   )
 
   it.live(
+    "keeps a patch-only journal edit over the trusted directory seed across reload",
+    () =>
+      Effect.gen(function* () {
+        const platform = localPlatform()
+        yield* seedDirectoryCache("bob")
+        yield* platform.patchCharacter("bob", "fox", { name: "Patched only" })
+        const atoms = makeTestAtoms(() => platform)
+        const key = replicaKey({ serverUrl, userId: "bob", characterId: "fox" })
+        const open = () =>
+          Effect.gen(function* () {
+            const registry = AtomRegistry.make()
+            const atom = atoms.characterReplica(key)
+            const unmount = registry.mount(atom)
+            const replica = yield* waitReplica(registry, atom)
+            registry.mount(replica.character)
+            registry.mount(replica.characterInitialized)
+            return { registry, atom, unmount, replica }
+          })
+        const characterName = (
+          registry: AtomRegistry.AtomRegistry,
+          replica: CharacterRuntime,
+          expected: string,
+        ) =>
+          eventually(
+            check(() => {
+              const character = atomValue(registry, replica.character)
+              expect(Option.isSome(character)).toBe(true)
+              if (Option.isSome(character))
+                expect(character.value.name).toBe(expected)
+            }),
+          )
+
+        const first = yield* open()
+        try {
+          yield* characterName(first.registry, first.replica, "Patched only")
+          expect(
+            atomValue(first.registry, first.replica.characterInitialized),
+          ).toBe(true)
+          yield* patch(first.registry, first.replica, "Edited offline")
+          yield* characterName(first.registry, first.replica, "Edited offline")
+        } finally {
+          first.unmount()
+          yield* disposeRegistry(first.registry)
+        }
+
+        const second = yield* open()
+        try {
+          yield* characterName(
+            second.registry,
+            second.replica,
+            "Edited offline",
+          )
+          expect(yield* entryCount(second.registry, second.replica)).toBe(2)
+          const directory = yield* AtomRegistry.getResult(
+            second.registry,
+            atoms.directory(accountKey({ serverUrl, userId: "bob" })),
+          )
+          const state = yield* SubscriptionRef.get(directory.service.state)
+          expect(state.rows.find((row) => row.id === "fox")?.name).toBe(
+            "Edited offline",
+          )
+        } finally {
+          second.unmount()
+          yield* disposeRegistry(second.registry)
+        }
+      }),
+  )
+
+  it.live(
+    "re-drives the trusted seed after an explicit rebuild repairs a refused bootstrap",
+    () =>
+      Effect.gen(function* () {
+        const platform = localPlatform()
+        yield* seedDirectoryCache("bob")
+        yield* platform.patchCharacter("bob", "fox", {
+          name: "Seed after rebuild",
+        })
+        const atoms = makeTestAtoms(() => platform)
+        const key = replicaKey({ serverUrl, userId: "bob", characterId: "fox" })
+        const open = () =>
+          Effect.gen(function* () {
+            const registry = AtomRegistry.make()
+            const atom = atoms.characterReplica(key)
+            const unmount = registry.mount(atom)
+            const replica = yield* waitReplica(registry, atom)
+            registry.mount(replica.character)
+            registry.mount(replica.characterInitialized)
+            return { registry, atom, unmount, replica }
+          })
+
+        const first = yield* open()
+        try {
+          yield* eventually(
+            check(() =>
+              expect(
+                atomValue(first.registry, first.replica.character),
+              ).toMatchObject({
+                _tag: "Some",
+                value: { name: "Seed after rebuild" },
+              }),
+            ),
+          )
+        } finally {
+          first.unmount()
+          yield* disposeRegistry(first.registry)
+        }
+
+        yield* corruptCharacterMeta(
+          accountProjectionDatabase({ serverUrl, userId: "bob" }),
+          String(storeIdFor("fox")),
+        )
+        const second = yield* open()
+        try {
+          // The first post-reload read (and the seed attempt) is refused by the
+          // corrupt schema.
+          yield* eventually(
+            check(() =>
+              expect(
+                second.registry.get(second.replica.character),
+              ).toMatchObject({ _tag: "Failure" }),
+            ),
+          )
+          second.registry.set(second.replica.rebuildProjection, undefined)
+          yield* AtomRegistry.getResult(
+            second.registry,
+            second.replica.rebuildProjection,
+            { suspendOnWaiting: true },
+          )
+          // The rebuild commit wakes the seed retry; no reload or network.
+          yield* eventually(
+            check(() =>
+              expect(
+                atomValue(second.registry, second.replica.character),
+              ).toMatchObject({
+                _tag: "Some",
+                value: { name: "Seed after rebuild" },
+              }),
+            ),
+          )
+          expect(
+            atomValue(second.registry, second.replica.characterInitialized),
+          ).toBe(true)
+        } finally {
+          second.unmount()
+          yield* disposeRegistry(second.registry)
+        }
+      }),
+  )
+
+  it.live(
+    "a journaled removal rejects later patches and never resurrects the cache",
+    () =>
+      Effect.gen(function* () {
+        const platform = localPlatform()
+        yield* platform.removeCharacter("bob", "fox")
+        yield* seedDirectoryCache("bob")
+        const atoms = makeTestAtoms(() => platform)
+        const registry = AtomRegistry.make()
+        yield* Effect.addFinalizer(() => disposeRegistry(registry))
+        const atom = atoms.characterReplica(
+          replicaKey({ serverUrl, userId: "bob", characterId: "fox" }),
+        )
+        registry.mount(atom)
+        const replica = yield* waitReplica(registry, atom)
+        registry.mount(replica.character)
+        registry.mount(replica.characterInitialized)
+        yield* eventually(
+          check(() =>
+            expect(atomValue(registry, replica.character)).toMatchObject({
+              _tag: "None",
+            }),
+          ),
+        )
+        expect(atomValue(registry, replica.characterInitialized)).toBe(true)
+
+        // A patch after the removal is journaled but cannot resurrect it.
+        yield* patch(registry, replica, "Resurrected")
+        expect(atomValue(registry, replica.character)).toMatchObject({
+          _tag: "None",
+        })
+      }),
+  )
+
+  it.live(
+    "outfit edits and removals survive a reload with their native declared key",
+    () =>
+      Effect.gen(function* () {
+        const platform = localPlatform()
+        const atoms = makeTestAtoms(() => platform)
+        const key = replicaKey({
+          serverUrl,
+          userId: "alice",
+          characterId: "fox",
+        })
+        const id = yield* Schema.decodeEffect(OutfitId)("cape")
+        const outfit = { characterId: "fox", id, name: "Cape" }
+        const open = () =>
+          Effect.gen(function* () {
+            const registry = AtomRegistry.make()
+            const atom = atoms.characterReplica(key)
+            const unmount = registry.mount(atom)
+            const replica = yield* waitReplica(registry, atom)
+            const selected = replica.outfit(id)
+            registry.mount(selected)
+            registry.mount(replica.outfits)
+            return { registry, unmount, replica, selected }
+          })
+        const settle = (
+          registry: AtomRegistry.AtomRegistry,
+          replica: CharacterRuntime,
+        ) =>
+          AtomRegistry.getResult(registry, replica.writeOutfit, {
+            suspendOnWaiting: true,
+          })
+        const selectedIs = (
+          registry: AtomRegistry.AtomRegistry,
+          selected: Atom.Atom<
+            AsyncResult.AsyncResult<
+              import("../src/character/Outfit.ts").Outfit | undefined,
+              unknown
+            >
+          >,
+          predicate: (
+            value: import("../src/character/Outfit.ts").Outfit | undefined,
+          ) => void,
+        ) => eventually(check(() => predicate(atomValue(registry, selected))))
+
+        const first = yield* open()
+        try {
+          first.registry.set(
+            first.replica.writeOutfit,
+            OutfitRow.set(outfit).payload,
+          )
+          yield* settle(first.registry, first.replica)
+          yield* selectedIs(first.registry, first.selected, (value) =>
+            expect(value).toEqual(outfit),
+          )
+          first.registry.set(
+            first.replica.writeOutfit,
+            OutfitRow.patch({ characterId: "fox", id }, { name: "Travel" })
+              .payload,
+          )
+          yield* settle(first.registry, first.replica)
+          yield* selectedIs(first.registry, first.selected, (value) =>
+            expect(value?.name).toBe("Travel"),
+          )
+        } finally {
+          first.unmount()
+          yield* disposeRegistry(first.registry)
+        }
+
+        const second = yield* open()
+        try {
+          yield* selectedIs(second.registry, second.selected, (value) =>
+            expect(value?.name).toBe("Travel"),
+          )
+          second.registry.set(
+            second.replica.writeOutfit,
+            OutfitRow.remove({ characterId: "fox", id }).payload,
+          )
+          yield* settle(second.registry, second.replica)
+          yield* selectedIs(second.registry, second.selected, (value) =>
+            expect(value).toBeUndefined(),
+          )
+        } finally {
+          second.unmount()
+          yield* disposeRegistry(second.registry)
+        }
+
+        const third = yield* open()
+        try {
+          yield* selectedIs(third.registry, third.selected, (value) =>
+            expect(value).toBeUndefined(),
+          )
+        } finally {
+          third.unmount()
+          yield* disposeRegistry(third.registry)
+        }
+      }),
+  )
+
+  it.live(
+    "only successful character writes increment the scalar commit counter",
+    () =>
+      Effect.gen(function* () {
+        const platform = localPlatform()
+        const atoms = makeTestAtoms(() => platform)
+        const registry = AtomRegistry.make()
+        yield* Effect.addFinalizer(() => disposeRegistry(registry))
+        const atom = atoms.characterReplica(
+          replicaKey({ serverUrl, userId: "alice", characterId: "fox" }),
+        )
+        registry.mount(atom)
+        const replica = yield* waitReplica(registry, atom)
+        const commits = () => replica.scalarCommits
+        expect(yield* commits()).toBe(0)
+
+        registry.set(
+          replica.writeCharacter,
+          CharacterRow.set({
+            id: "fox",
+            name: "Fox",
+            species: "fox",
+            status: "draft",
+            isArchived: false,
+          }).payload,
+        )
+        yield* AtomRegistry.getResult(registry, replica.writeCharacter, {
+          suspendOnWaiting: true,
+        })
+        expect(yield* commits()).toBe(1)
+
+        const id = yield* Schema.decodeEffect(OutfitId)("cape")
+        registry.set(
+          replica.writeOutfit,
+          OutfitRow.set({ characterId: "fox", id, name: "Cape" }).payload,
+        )
+        yield* AtomRegistry.getResult(registry, replica.writeOutfit, {
+          suspendOnWaiting: true,
+        })
+        const persisted = yield* Stream.runHead(
+          replica.docStatsChanges.pipe(
+            Stream.filter((stats) => stats.persisted >= 1),
+          ),
+        ).pipe(Effect.forkScoped)
+        replica.doc.getText("bio").insert(0, "text")
+        yield* Fiber.join(persisted)
+        expect(yield* commits()).toBe(1)
+
+        yield* patch(registry, replica, "One")
+        yield* patch(registry, replica, "Two")
+        expect(yield* commits()).toBe(3)
+      }),
+  )
+
+  it.live(
+    "only structured character writes await projection materialization",
+    () =>
+      Effect.sync(() => {
+        const { awaitsStructuredMaterialization } = CharacterReplica
+        const document = "CharacterDocumentUpdated.v1"
+        expect(awaitsStructuredMaterialization(CharacterRow.tag)).toBe(true)
+        expect(awaitsStructuredMaterialization(OutfitRow.tag)).toBe(true)
+        expect(awaitsStructuredMaterialization(document)).toBe(false)
+        expect(awaitsStructuredMaterialization("anything-else")).toBe(false)
+      }),
+  )
+
+  it.live(
+    "a document-only write settles while a structured journal scan is blocked",
+    () =>
+      Effect.gen(function* () {
+        const entriesGate = yield* Deferred.make<void>()
+        const entriesStarted = yield* Deferred.make<void>()
+        const platform = localPlatform({ entriesGate, entriesStarted })
+        yield* Effect.addFinalizer(() =>
+          Deferred.succeed(entriesGate, undefined),
+        )
+        const atoms = makeTestAtoms(() => platform)
+        const registry = AtomRegistry.make()
+        yield* Effect.addFinalizer(() => disposeRegistry(registry))
+        const atom = atoms.characterReplica(
+          replicaKey({ serverUrl, userId: "alice", characterId: "fox" }),
+        )
+        registry.mount(atom)
+        const replica = yield* waitReplica(registry, atom)
+        // No character query is mounted: the projection runtime stays unopened,
+        // so only an incorrect afterWrite materialization could scan entries.
+        registry.mount(replica.docStats)
+        yield* eventually(
+          check(() =>
+            expect(atomValue(registry, replica.docStats).persisted).toBe(0),
+          ),
+        )
+        platform.armEntriesGate()
+        replica.doc.getText("bio").insert(0, "offline text")
+        // The Yjs update reached the durable journal without any structured
+        // journal scan (the gate was never taken).
+        yield* eventually(
+          check(() =>
+            expect(atomValue(registry, replica.docStats).persisted).toBe(1),
+          ),
+        )
+        const scan = yield* Deferred.poll(entriesStarted)
+        expect(scan._tag).toBe("None")
+        expect(yield* platform.journalEntryCount("alice", "fox")).toBe(1)
+      }),
+  )
+
+  it.live(
+    "bookmarks and two characters share one lazy account projection open",
+    () =>
+      Effect.gen(function* () {
+        const opens: Array<string> = []
+        const factory: IDBFactory = {
+          open(name, version) {
+            opens.push(name)
+            return version === undefined
+              ? indexedDB.open(name)
+              : indexedDB.open(name, version)
+          },
+          deleteDatabase: (name) => indexedDB.deleteDatabase(name),
+          cmp: (first, second) => indexedDB.cmp(first, second),
+          databases: () =>
+            indexedDB.databases === undefined
+              ? Promise.resolve([])
+              : indexedDB.databases(),
+        }
+        const platform = localPlatform()
+        const atoms = makeReplicaAtoms(() => platform, {
+          indexedDb: Layer.succeed(
+            IndexedDb.IndexedDb,
+            IndexedDb.make({ indexedDB: factory, IDBKeyRange }),
+          ),
+        })
+        const registry = AtomRegistry.make()
+        yield* Effect.addFinalizer(() => disposeRegistry(registry))
+        const fox = atoms.characterReplica(
+          replicaKey({ ...aliceAccount, characterId: "fox" }),
+        )
+        const wolf = atoms.characterReplica(
+          replicaKey({ ...aliceAccount, characterId: "wolf" }),
+        )
+        const bookmarks = atoms
+          .bookmarks(aliceAccount)
+          .query(
+            bookmarkStoreIdFor(aliceAccount.userId),
+            ReadBookmarks,
+          )(undefined)
+        const account = accountKey(aliceAccount)
+        const directory = atoms.directory(account)
+        registry.mount(atoms.accountRuntime(account))
+        registry.mount(fox)
+        registry.mount(wolf)
+        registry.mount(bookmarks)
+        registry.mount(directory)
+        yield* waitReplica(registry, fox)
+        yield* waitReplica(registry, wolf)
+        yield* eventually(
+          check(() =>
+            expect(AsyncResult.isSuccess(registry.get(bookmarks))).toBe(true),
+          ),
+        )
+        yield* eventually(
+          check(() =>
+            expect(AsyncResult.isSuccess(registry.get(directory))).toBe(true),
+          ),
+        )
+        const database = accountProjectionDatabase(aliceAccount)
+        expect(opens.filter((name) => name === database)).toHaveLength(1)
+      }),
+  )
+
+  it.live(
     "an unobserved character releases its replica after the idle TTL",
     () =>
       Effect.gen(function* () {
         const platform = localPlatform()
-        const atoms = makeReplicaAtoms(() => platform)
+        const atoms = makeTestAtoms(() => platform)
         const registry = AtomRegistry.make({
           defaultIdleTTL: 50,
           timeoutResolution: 10,
@@ -1887,7 +2747,7 @@ describe("account-keyed replica atoms", () => {
   it.live("a failing remote does not unload the local replica", () =>
     Effect.gen(function* () {
       const platform = localPlatform({ failingIdentity: true })
-      const atoms = makeReplicaAtoms(() => platform)
+      const atoms = makeTestAtoms(() => platform)
       const registry = AtomRegistry.make()
       const atom = atoms.characterReplica(
         replicaKey({ serverUrl, userId: "alice", characterId: "fox" }),
@@ -1904,7 +2764,7 @@ describe("account-keyed replica atoms", () => {
   it.live("a failing native key-value store fails replica initialization", () =>
     Effect.gen(function* () {
       const platform = localPlatform({ failingStorage: true })
-      const atoms = makeReplicaAtoms(() => platform)
+      const atoms = makeTestAtoms(() => platform)
       const registry = AtomRegistry.make()
       const atom = atoms.characterReplica(
         replicaKey({ serverUrl, userId: "alice", characterId: "fox" }),
@@ -1927,7 +2787,7 @@ describe("account-keyed replica atoms", () => {
   it.live("preferences identity remains in persistent native storage", () =>
     Effect.gen(function* () {
       const platform = localPlatform()
-      const atoms = makeReplicaAtoms(() => platform)
+      const atoms = makeTestAtoms(() => platform)
       const graph = atoms.preferences(aliceAccount)
       const values = graph.query(
         preferenceStoreIdFor(aliceAccount.userId),

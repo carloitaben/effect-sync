@@ -23,9 +23,42 @@ export const conflictsFor = (
   )
 
 /**
+ * Which durable journal entries a replica replays into its in-memory handlers.
+ * Persistent verticals whose rows come from the durable account projection
+ * replay `Only` their volatile event tags, or nothing at all.
+ */
+export type ReplaySelection =
+  | { readonly _tag: "All" }
+  | { readonly _tag: "Only"; readonly tags: ReadonlyArray<string> }
+
+/** Intentional in-memory semantics: the handlers are the only row store. */
+export const replayAll: ReplaySelection = { _tag: "All" }
+
+/** No entry is replayed: structured rows come from the durable projection. */
+export const replayNothing: ReplaySelection = { _tag: "Only", tags: [] }
+
+export const replayOnly = (tags: ReadonlyArray<string>): ReplaySelection => ({
+  _tag: "Only",
+  tags,
+})
+
+/** True when `selection` replays at least one journal entry kind. */
+export const replaysAnything = (selection: ReplaySelection) =>
+  selection._tag === "All" || selection.tags.length > 0
+
+/** Entry predicate for one selection; unselected entries stay in the journal. */
+export const replaySelector =
+  (selection: ReplaySelection) =>
+  (entry: EventJournal.Entry): boolean => {
+    if (selection._tag === "All") return true
+    return selection.tags.includes(entry.event)
+  }
+
+/**
  * Replays durable journal entries into an in-memory projection. Journal hints
  * are lossy invalidations, so every hint rereads the journal and applies entries
- * not yet observed by this projection.
+ * not yet observed by this projection. Only entries selected for replay are
+ * compacted, applied and marked; the others are never remembered.
  */
 export const makeAppliedEntries = () => {
   const entries = MutableHashSet.empty<string>()
@@ -55,29 +88,46 @@ export const makeJournalReplay = <ReplayError>(
   ) => Effect.Effect<void>,
   refreshFailureLabel = "journal refresh failed",
   compactors?: EventLog.Registry["Service"]["compactors"],
+  selection: ReplaySelection = replayAll,
 ) =>
   Effect.gen(function* () {
-    const hintStream = yield* makeJournalHintStream(database)
+    // A replica that replays nothing keeps no hint channel, wake queue,
+    // tracker or worker. The single raw read still feeds the diagnostic count.
+    if (!replaysAnything(selection)) {
+      const initialEntries = yield* journal.entries
+      return { initialEntries, signal: () => {} }
+    }
+
+    const selects = replaySelector(selection)
+    const ordered = (entries: ReadonlyArray<EventJournal.Entry>) =>
+      [...entries]
+        .filter(selects)
+        .sort((a, b) => EventJournal.EntryIdOrder(a.id, b.id))
+
     const wake = yield* Queue.dropping<void>(1)
     let dirty = false
     const signal = () => {
       dirty = true
       Queue.offerUnsafe(wake, undefined)
     }
-    const hints =
-      additionalHints === undefined
-        ? hintStream
-        : Stream.merge(hintStream, additionalHints)
-    yield* hints.pipe(
-      Stream.runForEach(() => Effect.sync(signal)),
-      Effect.forkScoped,
-    )
+    // Subscribe before the initial read, starting each consumer synchronously:
+    // a durable hint during hydration must wake the worker even if the entry it
+    // announces is absent from the initial snapshot. Each stream keeps its own
+    // fiber so the merge's lazy inner forks cannot delay listener attachment.
+    const hintStream = yield* makeJournalHintStream(database)
+    const listen = (stream: Stream.Stream<void>) =>
+      stream.pipe(
+        Stream.runForEach(() => Effect.sync(signal)),
+        Effect.forkScoped({ startImmediately: true }),
+      )
+    yield* listen(hintStream)
+    if (additionalHints !== undefined) yield* listen(additionalHints)
 
-    const read = Effect.map(journal.entries, (entries) =>
-      [...entries].sort((a, b) => EventJournal.EntryIdOrder(a.id, b.id)),
-    )
+    const allEntries = yield* journal.entries
+
     const applyMissing = Effect.gen(function* () {
-      const entries = yield* read
+      const all = yield* journal.entries
+      const entries = ordered(all)
       const missing = entries.filter((entry) => !applied.has(entry))
       yield* Effect.forEach(
         missing,
@@ -87,18 +137,18 @@ export const makeJournalReplay = <ReplayError>(
           ),
         { discard: true },
       )
-      if (onRefresh !== undefined) yield* onRefresh(entries)
+      if (onRefresh !== undefined) yield* onRefresh(all)
     }).pipe(serialize)
 
-    const initialEntries = yield* read
-    const coldEntries = yield* compactForColdReplay(initialEntries, compactors)
+    const initialSelected = ordered(allEntries)
+    const coldEntries = yield* compactForColdReplay(initialSelected, compactors)
     yield* Effect.forEach(
       coldEntries,
       (entry) =>
         replay(
           entry,
           compactors?.has(entry.event)
-            ? conflictsFor(initialEntries, entry)
+            ? conflictsFor(initialSelected, entry)
             : [],
           true,
         ),
@@ -106,7 +156,7 @@ export const makeJournalReplay = <ReplayError>(
         discard: true,
       },
     )
-    yield* Effect.forEach(initialEntries, applied.mark, { discard: true })
+    yield* Effect.forEach(initialSelected, applied.mark, { discard: true })
     yield* Effect.gen(function* () {
       while (true) {
         yield* Queue.take(wake)
@@ -120,7 +170,8 @@ export const makeJournalReplay = <ReplayError>(
         }
       }
     }).pipe(Effect.forkScoped)
-    return { initialEntries, signal }
+    // The raw journal at open, for the factual diagnostic count.
+    return { initialEntries: allEntries, signal }
   })
 
 const compactForColdReplay = (

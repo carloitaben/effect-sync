@@ -11,6 +11,7 @@ export type DirectoryViewStatus =
   | { _tag: "Online" }
   | { _tag: "Refreshing" }
   | { _tag: "Offline" }
+  | { _tag: "Blocked" }
   | { _tag: "Error"; message: string }
 
 export type DirectoryPanelProps = {
@@ -56,7 +57,9 @@ export function DirectoryPanel({
           type="button"
           onClick={onRefresh}
           disabled={
-            viewStatus._tag === "Offline" || viewStatus._tag === "Refreshing"
+            viewStatus._tag === "Offline" ||
+            viewStatus._tag === "Refreshing" ||
+            viewStatus._tag === "Blocked"
           }
         >
           {viewStatus._tag === "Refreshing" ? "Refreshing…" : "Refresh"}
@@ -76,6 +79,14 @@ export function DirectoryPanel({
       {viewStatus._tag === "Error" && (
         <p className="directory-panel__notice" role="status">
           Could not refresh the directory: {viewStatus.message}
+        </p>
+      )}
+      {viewStatus._tag === "Blocked" && (
+        <p className="directory-panel__notice" role="alert">
+          The local directory cache could not be read. In this local demo, reset
+          only the derived <code>account-projection</code> database in your
+          browser developer tools, then reload. Never delete character journals
+          or pending uploads.
         </p>
       )}
 

@@ -1,15 +1,13 @@
-import { useAtomValue } from "@effect/atom-react"
+import { useAtom, useAtomValue } from "@effect/atom-react"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import * as AsyncResult from "effect/reactivity/AsyncResult"
 import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import { useCallback, useEffect, useState } from "react"
-import { CharacterDescriptor } from "../character/CharacterDescriptor.ts"
-import { resolveReplicaAddress } from "../replication/ReplicaPlatform.ts"
-import { scheduleDiscard } from "../sync/BrowserPlatform.ts"
 import type { SyncState } from "../sync/CharacterReplica.ts"
 import type { CharacterRuntime as Replica } from "../sync/CharacterRuntime.ts"
+import { describeCause } from "../sync/ReplicaRuntime.ts"
 import { request } from "../sync/serverApi.ts"
 
 const STUCK_AFTER_MS = 10_000
@@ -186,6 +184,8 @@ export function DebugPanel({
   }
   const debug = debugResult.value
   const docStats = docStatsResult.value
+  const [rebuildResult, rebuild] = useAtom(replica.rebuildProjection)
+  const rebuilding = AsyncResult.isWaiting(rebuildResult)
   const [rejections, setRejections] = useState<
     ReadonlyArray<Rejection> | string
   >([])
@@ -273,26 +273,20 @@ export function DebugPanel({
         Refresh server rejections
       </button>
       <button
-        data-testid="discard-replica"
-        onClick={() => {
-          void Effect.runPromise(
-            scheduleDiscard(
-              resolveReplicaAddress(
-                CharacterDescriptor.resource.journalDatabase(
-                  replica.config.characterId,
-                ),
-                { serverUrl, userId: replica.config.userId },
-              ),
-            ),
-          ).then(
-            () => location.reload(),
-            (error) =>
-              console.error("could not schedule replica discard", error),
-          )
-        }}
+        data-testid="rebuild-character-projection"
+        disabled={rebuilding}
+        onClick={() => rebuild()}
       >
-        Discard local replica and reload
+        {rebuilding
+          ? "Rebuilding character projection…"
+          : "Rebuild character projection"}
       </button>
+      {AsyncResult.isFailure(rebuildResult) && (
+        <p role="alert">
+          Could not rebuild character projection:{" "}
+          {describeCause(rebuildResult.cause)}
+        </p>
+      )}
     </details>
   )
 }

@@ -10,6 +10,8 @@ import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import type * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
+import type { AccountProjection } from "./AccountProjection.ts"
+import type { AccountProjectionVersion } from "./AccountProjectionSchema.ts"
 import * as Definition from "./Definition.ts"
 import * as Mutation from "./Mutation.ts"
 import * as Query from "./Query.ts"
@@ -22,6 +24,12 @@ export class Owner extends Context.Service<
     readonly userId: string
     readonly platform: ReplicaPlatform
     readonly options?: Replica.ReplicaOpenOptions
+    /**
+     * Account-scoped projection owner created once by the account runtime.
+     * Present only when the persistent vertical is wired; the explicit
+     * in-memory adapter does not read it.
+     */
+    readonly projection?: AccountProjection<typeof AccountProjectionVersion>
   }
 >()("BrowserReplica/Owner") {}
 
@@ -162,6 +170,12 @@ type ClientOptions<
   }
   readonly handlers: Layer.Layer<HS, HE, HR>
   readonly changes: Effect.Effect<Stream.Stream<void>, ER, RR>
+  /**
+   * Journal entries replayed into this replica's in-memory handlers. Defaults
+   * to all; a persistent vertical whose rows come from the durable account
+   * projection replays nothing or only its volatile event tags.
+   */
+  readonly replay?: Replica.ReplaySelection
 }
 
 const makeClient = <
@@ -260,6 +274,7 @@ const makeClient = <
       owner.account.userId,
       owner.account.platform,
       owner.account.options,
+      options.replay,
     ).pipe(
       guardWriter,
       Effect.map((native) => ({
