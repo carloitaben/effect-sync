@@ -24,7 +24,7 @@ flowchart TD
 ```
 
 - **Journal durability:** a completed local mutation commits the native journal before any projection work. A projection failure never rolls the journal back, never deletes entries, and never retries the mutation as a duplicate write.
-- **Derived durability:** the browser account projection is a second IndexedDB database. It survives reloads but is disposable by design: rebuilding re-derives rows from the journal. Pending uploads, remote checkpoints, offline/discard markers, and identity live in the journal or key-value storage, not in the derived database. The trusted character bootstrap seed is per-tab state composed from the directory cache (a derived store, not journal authority); deleting that derived database loses the seed until a directory refresh.
+- **Derived durability:** the browser account projection is a second IndexedDB database. It survives reloads but is disposable by design: rebuilding re-derives rows from the journal. Pending uploads, remote checkpoints, offline markers, and identity live in the journal or key-value storage, not in the derived database. The trusted character bootstrap seed is per-tab state composed from the directory cache (a derived store, not journal authority); deleting that derived database loses the seed until a directory refresh.
 - **Live documents:** character text is a Yjs `Y.Doc` reconstructed from durable `CharacterDocumentUpdated.v1` events. The document itself is per-tab ephemeral memory, not a persisted projection row. Yjs compaction shapes replay delivery; it does not make the document a database.
 - **Authentication:** Better Auth identifies the user; server-side SQL authorization decides access. Projection caches, directory snapshots, and local overlays never grant a role or membership.
 
@@ -162,12 +162,12 @@ A structured local mutation commits the journal, awaits projection materializati
 
 A resource rebuild is available through the bookmarks panel, the character recovery/debug UI, and the settings panel. It re-derives only that resource namespace and its progress, preserving:
 
-- every journal entry and journal ID; pending uploads, remote checkpoints, offline/discard markers, and identity stay in their existing storage;
+- every journal entry and journal ID; pending uploads, remote checkpoints, offline markers, and identity stay in their existing storage;
 - sibling resource rows, progress, and meta rows in the same account database;
 - the live Yjs document, bridge state, and trusted bootstrap seed;
 - account/projection schema version 1 and its six stores.
 
-There is no destructive journal-discard path in this checkpoint. `BrowserPlatform.scheduleDiscard` remains a private/test helper and is never exposed as UX. The only developer reset is deleting the local `account-projection` database; never delete `character-journal:*` databases or pending uploads.
+There is no destructive journal-discard path in this checkpoint: no scheduled-discard helper, startup discard hook, or discard address key exists, and nothing deletes a journal or IndexedDB database at runtime. The only developer reset is deleting the local `account-projection` database; never delete `character-journal:*` databases or pending uploads.
 
 ## 8. Measurements and their limits
 
