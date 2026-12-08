@@ -26,8 +26,10 @@ import { BookmarksDescriptor } from "../src/bookmarks/BookmarksDescriptor.ts"
 import * as BookmarksReplica from "../src/bookmarks/BookmarksReplica.ts"
 import * as BrowserReplica from "../src/replication/BrowserReplica.ts"
 import * as Definition from "../src/replication/Definition.ts"
+import { replayOnly } from "../src/replication/JournalReplay.ts"
 import * as Mutation from "../src/replication/Mutation.ts"
 import * as Query from "../src/replication/Query.ts"
+import * as Replica from "../src/replication/Replica.ts"
 import * as ReplicaAtom from "../src/replication/ReplicaAtom.ts"
 import {
   replicaAddressForDatabase,
@@ -249,6 +251,38 @@ describe("browser replica composition", () => {
           "Incompatible handler contract for Replication/Query/ReadBookmarks",
         )
     }),
+  )
+
+  it.effect(
+    "rejects an undeclared replay tag before touching storage or platform",
+    () =>
+      Effect.gen(function* () {
+        let touches = 0
+        const platform = new Proxy({} as ReplicaPlatform, {
+          get() {
+            touches++
+            throw new Error("platform touched")
+          },
+        })
+        const error = yield* Replica.openLog(
+          {
+            resource: BookmarksDescriptor.resource,
+            resourceKey: account,
+            identityStorageKey: "replay-selection-identity",
+            compaction: BookmarkCompaction,
+            syncPolicy: { _tag: "AlwaysOnline" },
+          },
+          Definition.eventLogSchema(BookmarksDefinition),
+          () => Layer.empty,
+          account,
+          platform,
+          { _tag: "Default" },
+          replayOnly(["NotDeclared.v1"]),
+        ).pipe(Effect.scoped, Effect.flip)
+        expect(error).toBeInstanceOf(Replica.ReplicaReplaySelectionError)
+        expect(error).toMatchObject({ tag: "NotDeclared.v1" })
+        expect(touches).toBe(0)
+      }),
   )
 
   it.effect(

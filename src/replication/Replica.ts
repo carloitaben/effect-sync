@@ -9,10 +9,18 @@ import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import * as SubscriptionRef from "effect/SubscriptionRef"
-import { makeAppliedEntries, makeJournalReplay } from "./JournalReplay.ts"
+import {
+  makeAppliedEntries,
+  makeJournalReplay,
+  replayAll,
+  replaySelector,
+  type ReplaySelection,
+} from "./JournalReplay.ts"
 import type { ReplicaResource } from "./ReplicaDescriptor.ts"
 import type { ReplicaPlatform } from "./ReplicaPlatform.ts"
 import * as SyncStatus from "./SyncStatus.ts"
+
+export type { ReplaySelection } from "./JournalReplay.ts"
 
 const loadIdentity = Effect.fnUntraced(function* (
   storage: KeyValueStore.KeyValueStore,
@@ -50,6 +58,13 @@ export class ReplicaInfrastructureError extends Data.TaggedError(
   readonly cause: unknown
 }> {}
 
+/** A replica asked to replay an event tag its log does not declare. */
+export class ReplicaReplaySelectionError extends Data.TaggedError(
+  "ReplicaReplaySelectionError",
+)<{
+  readonly tag: string
+}> {}
+
 export const readExistingIdentity = Effect.fnUntraced(function* (
   storage: KeyValueStore.KeyValueStore,
   storageKey: string,
@@ -68,6 +83,20 @@ class ReplaySource extends Context.Reference<ReplaySourceValue>(
   "Replica/ReplaySource",
   { defaultValue: () => "remote" },
 ) {}
+
+/**
+ * Factual boot line. `All` rebuilds the in-memory handlers from the journal; a
+ * selection never claims a structured row rebuild, because those rows come from
+ * the cached account projection.
+ */
+const replaySummary = (selection: ReplaySelection, entries: number) =>
+  selection._tag === "All"
+    ? `rebuilt from ${entries} journal entries`
+    : `${entries} journal entries; ${
+        selection.tags.length === 0
+          ? "no volatile replay"
+          : `replaying ${selection.tags.join(", ")} only`
+      }; structured rows from the cached projection`
 
 export interface NativeResource {
   readonly resource: ReplicaResource
@@ -103,10 +132,22 @@ export const openLog = <
   userId: string,
   platform: ReplicaPlatform,
   options: ReplicaOpenOptions = { _tag: "Default" },
+  selection: ReplaySelection = replayAll,
 ) =>
   Effect.gen(function* () {
     const scope = yield* Scope.Scope
     const { resource } = config
+    const declared = new Set<string>()
+    for (const group of log.groups) {
+      for (const tag of Object.keys(group.events)) declared.add(tag)
+    }
+    if (selection._tag === "Only") {
+      for (const tag of selection.tags) {
+        if (!declared.has(tag))
+          return yield* new ReplicaReplaySelectionError({ tag })
+      }
+    }
+    const selects = replaySelector(selection)
     const resourceKey = yield* Schema.decodeEffect(resource.keySchema)(
       config.resourceKey,
     )
@@ -155,7 +196,7 @@ export const openLog = <
           ? effect
           : projection.withPermit(effect)
         if (source === "rehydrate" || source === "cold-replay") return result
-        yield* applied.mark(entry)
+        if (selects(entry)) yield* applied.mark(entry)
         if (event !== undefined) {
           yield* SubscriptionRef.update(diagnostics, (value) => ({
             ...value,
@@ -245,6 +286,7 @@ export const openLog = <
         })),
       "replica journal refresh failed",
       coldReplayCompactors,
+      selection,
     )
     yield* SubscriptionRef.update(diagnostics, (value) => ({
       ...value,
@@ -254,7 +296,10 @@ export const openLog = <
           at: Date.now(),
           source: "rehydrate" as const,
           event: "boot",
-          summary: `rebuilt from ${replayCoordinator.initialEntries.length} journal entries`,
+          summary: replaySummary(
+            selection,
+            replayCoordinator.initialEntries.length,
+          ),
         },
         ...value.recentEvents,
       ].slice(0, 40),

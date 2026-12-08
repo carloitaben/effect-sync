@@ -170,6 +170,12 @@ type ClientOptions<
   }
   readonly handlers: Layer.Layer<HS, HE, HR>
   readonly changes: Effect.Effect<Stream.Stream<void>, ER, RR>
+  /**
+   * Journal entries replayed into this replica's in-memory handlers. Defaults
+   * to all; a persistent vertical whose rows come from the durable account
+   * projection replays nothing or only its volatile event tags.
+   */
+  readonly replay?: Replica.ReplaySelection
 }
 
 const makeClient = <
@@ -268,6 +274,7 @@ const makeClient = <
       owner.account.userId,
       owner.account.platform,
       owner.account.options,
+      options.replay,
     ).pipe(
       guardWriter,
       Effect.map((native) => ({

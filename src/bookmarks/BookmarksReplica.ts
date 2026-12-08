@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import * as Stream from "effect/Stream"
 import * as BrowserReplica from "../replication/BrowserReplica.ts"
+import { replayAll, replayNothing } from "../replication/JournalReplay.ts"
 import * as Mutation from "../replication/Mutation.ts"
 import * as BookmarkHandlers from "./BookmarkHandlers.ts"
 import { BookmarkCompaction, BookmarksDefinition } from "./Bookmarks.ts"
@@ -33,6 +34,7 @@ export const layerMemory = <E, R>(
     changes: Effect.map(BookmarkHandlers.Projection, (projection) =>
       projection.changes.pipe(Stream.map(() => undefined)),
     ),
+    replay: replayAll,
   })
 
 /** The account/runtime binding did not provide its projection owner. */
@@ -95,4 +97,7 @@ export const layer = <E, R>(
     locals: persistentLocals,
     handlers: BookmarkHandlers.persistentLayer,
     changes: BookmarkHandlers.persistentChanges,
+    // Rows are derived from the durable journal into the account projection,
+    // so a cold start never replays structured entries into memory.
+    replay: replayNothing,
   })

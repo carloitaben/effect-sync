@@ -2,6 +2,7 @@ import { IndexedDb } from "@effect/platform-browser"
 import { describe, expect, it } from "@effect/vitest"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
+import * as SchemaBinary from "effect/encoding/SchemaBinary"
 import { EventJournal, EventLogRemote } from "effect/eventlog"
 import * as Exit from "effect/Exit"
 import * as Layer from "effect/Layer"
@@ -9,6 +10,7 @@ import * as KeyValueStore from "effect/persistence/KeyValueStore"
 import * as AsyncResult from "effect/reactivity/AsyncResult"
 import * as AtomRegistry from "effect/reactivity/AtomRegistry"
 import { RpcClient, RpcSerialization } from "effect/rpc"
+import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import { indexedDB, IDBKeyRange } from "fake-indexeddb"
@@ -192,6 +194,10 @@ const bookmark = (characterId: string, msecs = 0): Bookmark => ({
   characterId,
   createdAt: new Date(msecs),
 })
+
+const encodeBookmark = Schema.encodeSync(
+  SchemaBinary.toCodec(BookmarkRow.payload),
+)
 
 const openAtomGraph = (owner: BrowserReplica.Owner["Service"]) => {
   const graph = ReplicaAtom.make(
@@ -657,5 +663,121 @@ describe("persistent bookmark vertical", () => {
       const rows = yield* runtime.all
       expect(rows).toMatchObject([{ characterId: "fox" }])
     }),
+  )
+
+  it.live(
+    "a warm persistent bookmark replica hydrates no row and reports the raw journal",
+    () =>
+      Effect.gen(function* () {
+        const account = { serverUrl: uniqueServer(), userId: "warm" }
+        const platform = makePlatform()
+        const database = resolveReplicaAddress(
+          BookmarksDescriptor.resource.journalDatabase(account.userId),
+          account,
+        ).database
+        const journal = platform.journalFor(database)
+        const seeded = Array.from({ length: 100 }, (_, index) =>
+          bookmark(`c${index}`, index + 1),
+        )
+        yield* Effect.forEach(
+          seeded,
+          (row) =>
+            journal.write({
+              event: BookmarkRow.tag,
+              primaryKey: row.characterId,
+              payload: encodeBookmark(BookmarkRow.set(row).payload),
+              effect: () => Effect.void,
+            }),
+          { discard: true },
+        )
+        const seededIds = (yield* journal.entries).map(
+          (entry) => entry.idString,
+        )
+        const store = BookmarksDescriptor.resource.make(account.userId)
+
+        const { projection, scope } = yield* openOwner(account, fakeIndexedDb)
+        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+        const owner = BrowserReplica.Owner.of({
+          userId: account.userId,
+          platform: platform.platformFor(account),
+          projection,
+        })
+        const openReplica = () =>
+          Effect.gen(function* () {
+            const replicaScope = yield* Scope.make()
+            const context = yield* Layer.buildWithScope(
+              BookmarksReplica.layer(
+                Layer.succeed(BrowserReplica.Owner, owner),
+              ),
+              replicaScope,
+            )
+            const controls = Context.get(context, BrowserReplica.Controls)
+            const diagnostics = yield* controls.diagnostics
+            const space = yield* Context.get(
+              context,
+              BrowserReplica.Service,
+            ).space(store)
+            return { context, diagnostics, space, replicaScope }
+          })
+
+        const first = yield* openReplica()
+        const firstBoot = first.diagnostics.recentEvents.find(
+          (event) => event.event === "boot",
+        )
+        expect(firstBoot?.summary).toContain("no volatile replay")
+        expect(firstBoot?.summary).toContain(
+          "structured rows from the cached projection",
+        )
+        expect(firstBoot?.summary).not.toContain("rebuilt from")
+        expect(first.diagnostics.journalEntries).toBe(100)
+        const hydrated = yield* first.space.query(ReadBookmarks, undefined)
+        expect(hydrated.size).toBe(100)
+        expect(hydrated.get("c7")).toEqual(seeded[7])
+        // Opening and hydrating never rewrites the durable journal.
+        expect((yield* journal.entries).map((entry) => entry.idString)).toEqual(
+          seededIds,
+        )
+
+        // A live local commit still validates, appends and materializes.
+        const local = bookmark("local", 500)
+        yield* first.space.mutate(WriteBookmark, BookmarkRow.set(local).payload)
+        expect(
+          (yield* first.space.query(ReadBookmarks, undefined)).get("local"),
+        ).toEqual(local)
+        expect(yield* journal.entries).toHaveLength(101)
+        yield* Scope.close(first.replicaScope, Exit.void)
+
+        // A warm projection still replays no row and serves journal-derived data.
+        const warm = yield* openReplica()
+        yield* Effect.addFinalizer(() =>
+          Scope.close(warm.replicaScope, Exit.void),
+        )
+        const warmBoot = warm.diagnostics.recentEvents.find(
+          (event) => event.event === "boot",
+        )
+        expect(warmBoot?.summary).toContain("no volatile replay")
+        expect(warm.diagnostics.journalEntries).toBe(101)
+        const rows = yield* warm.space.query(ReadBookmarks, undefined)
+
+        // Independent in-memory cold oracle over the same durable journal.
+        const oracleScope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(oracleScope, Exit.void))
+        const oracleContext = yield* Layer.buildWithScope(
+          BookmarksReplica.layerMemory(
+            Layer.succeed(BrowserReplica.Owner, {
+              userId: account.userId,
+              platform: platform.platformFor(account),
+            }),
+          ),
+          oracleScope,
+        )
+        const oracle = yield* Context.get(
+          oracleContext,
+          BrowserReplica.Service,
+        ).space(store)
+        expect(rows).toEqual(yield* oracle.query(ReadBookmarks, undefined))
+        expect(rows.get("local")).toEqual(local)
+        expect(rows.get("c42")).toEqual(seeded[42])
+      }),
   )
 })

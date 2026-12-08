@@ -12,6 +12,7 @@ import {
 import { PreferencesDescriptor } from "../preferences/PreferencesDescriptor.ts"
 import * as PreferencesHandlers from "../preferences/PreferencesHandlers.ts"
 import * as BrowserReplica from "../replication/BrowserReplica.ts"
+import { replayAll, replayNothing } from "../replication/JournalReplay.ts"
 import * as Mutation from "../replication/Mutation.ts"
 
 const resource = {
@@ -37,6 +38,7 @@ export const layerMemory = <E, R>(
     changes: Effect.map(PreferencesHandlers.Projection, (projection) =>
       projection.changes.pipe(Stream.map(() => undefined)),
     ),
+    replay: replayAll,
   })
 
 /** The account/runtime binding did not provide its projection owner. */
@@ -96,4 +98,7 @@ export const layer = <E, R>(
     locals: persistentLocals,
     handlers: PreferencesHandlers.persistentLayer,
     changes: PreferencesHandlers.persistentChanges,
+    // Explicit assignments are derived from the durable journal into the
+    // account projection; a cold start never replays them into memory.
+    replay: replayNothing,
   })

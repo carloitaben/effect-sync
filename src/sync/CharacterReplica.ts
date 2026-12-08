@@ -24,6 +24,7 @@ import {
 } from "../character/CharacterProjectionRuntime.ts"
 import { DirectoryCacheService } from "../directory/CacheService.ts"
 import * as BrowserReplica from "../replication/BrowserReplica.ts"
+import { replayAll, replayOnly } from "../replication/JournalReplay.ts"
 import * as Mutation from "../replication/Mutation.ts"
 import * as ReplicaRuntime from "../replication/Replica.ts"
 import * as SyncStatus from "../replication/SyncStatus.ts"
@@ -218,13 +219,15 @@ export const layerMemory = <E, R>(
       Handlers.memoryQueryLayer,
     ),
     changes: Handlers.memoryChanges,
+    replay: replayAll,
   })
 
 /**
  * Production character vertical. Structured character/outfit state is derived
- * from the durable journal into the account projection; the Yjs document stays
- * in memory. The account projection owner is shared with bookmarks and other
- * characters of the same account.
+ * from the durable journal into the account projection; only the in-memory Yjs
+ * document is rebuilt from journal hydration (plus its cold compaction). The
+ * account projection owner is shared with bookmarks and other characters of the
+ * same account.
  */
 export const layer = <E, R>(
   owner: Layer.Layer<BrowserReplica.BoundOwner, E, R>,
@@ -239,6 +242,9 @@ export const layer = <E, R>(
       Handlers.persistentQueryLayer,
     ),
     changes: Handlers.persistentChanges,
+    // Structured rows and outfits live in the durable projection; only Yjs
+    // document updates are volatile per tab.
+    replay: replayOnly([UpdateCharacterDocument.name]),
   })
 
 const isAuthenticationFailure = (error: unknown): boolean => {

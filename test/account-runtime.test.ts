@@ -1582,6 +1582,19 @@ describe("account-keyed replica atoms", () => {
         expect(
           yield* entryCount(reopened, reopenedReplica),
         ).toBeGreaterThanOrEqual(written)
+        // The persistent character vertical replays only its Yjs document;
+        // structured rows come from the cached projection, never from replay.
+        const boot = atomValue(
+          reopened,
+          reopenedReplica.debug,
+        ).recentEvents.find((event) => event.event === "boot")
+        expect(boot?.summary).toContain(
+          "replaying CharacterDocumentUpdated.v1 only",
+        )
+        expect(boot?.summary).toContain(
+          "structured rows from the cached projection",
+        )
+        expect(boot?.summary).not.toContain("rebuilt from")
         yield* disposeRegistry(reopened)
       }),
   )
