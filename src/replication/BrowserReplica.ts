@@ -1,3 +1,4 @@
+import type { IndexedDbVersion } from "@effect/platform-browser"
 import * as Context from "effect/Context"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -10,10 +11,12 @@ import * as Schema from "effect/Schema"
 import * as Scope from "effect/Scope"
 import type * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
-import type { AccountProjection } from "./AccountProjection.ts"
-import type { AccountProjectionVersion } from "./AccountProjectionSchema.ts"
+import { ProjectionDatabase } from "./browser/AccountProjection.ts"
+import type { AccountProjection } from "./browser/AccountProjection.ts"
 import * as Definition from "./Definition.ts"
+import { replayNothing } from "./JournalReplay.ts"
 import * as Mutation from "./Mutation.ts"
+import type { ProjectionRuntimeShape } from "./projection/ProjectionRuntime.ts"
 import * as Query from "./Query.ts"
 import * as Replica from "./Replica.ts"
 import type { ReplicaPlatform } from "./ReplicaPlatform.ts"
@@ -24,12 +27,6 @@ export class Owner extends Context.Service<
     readonly userId: string
     readonly platform: ReplicaPlatform
     readonly options?: Replica.ReplicaOpenOptions
-    /**
-     * Account-scoped projection owner created once by the account runtime.
-     * Present only when the persistent vertical is wired; the explicit
-     * in-memory adapter does not read it.
-     */
-    readonly projection?: AccountProjection<typeof AccountProjectionVersion>
   }
 >()("BrowserReplica/Owner") {}
 
@@ -456,4 +453,166 @@ export function layer<
   return options.locals === undefined
     ? layerWithLocals(owner, options, Layer.empty)
     : layerWithLocals(owner, options, options.locals)
+}
+
+/**
+ * The durable half of a persistent vertical: the typed service key its
+ * handlers, queries and locals observe, plus how to build that runtime from the
+ * account's projection capability and the bound owner.
+ *
+ * `persistent` acquires `ProjectionDatabase<Version>` itself, so a missing
+ * projection capability is a compile-time requirement instead of a runtime
+ * branch and no vertical repeats the owner lookup.
+ */
+export interface PersistentOptions<
+  M extends NativeMutation,
+  Q extends Query.Any,
+  HS,
+  HE,
+  HR,
+  I,
+  Row,
+  Version extends IndexedDbVersion.AnyWithProps,
+  RE = never,
+  R2 = never,
+  LE2 = never,
+  LR2 = never,
+  ER = never,
+  RR = never,
+> {
+  readonly name: string
+  readonly definition: {
+    readonly mutations: ReadonlyArray<M>
+    readonly queries: ReadonlyArray<Q>
+  }
+  readonly runtime: {
+    readonly service: Context.Key<I, ProjectionRuntimeShape<Row>>
+    /** Build the runtime; it keeps its own typed error and requirement channels. */
+    readonly make: (options: {
+      readonly account: string
+      readonly owner: AccountProjection<Version>
+      readonly platform: ReplicaPlatform
+    }) => Effect.Effect<ProjectionRuntimeShape<Row>, RE, R2>
+  }
+  readonly handlers: Layer.Layer<HS, HE, HR>
+  /**
+   * Override the journal-first lifecycle. The default is a no-op `afterApply`
+   * and an `afterWrite` that awaits the projection runtime's materialization.
+   */
+  readonly lifecycle?: Layer.Layer<Mutation.ClientLifecycle, LE2, LR2>
+  /**
+   * Coarse invalidation stream; defaults to the projection runtime's own
+   * committed/journal/session stream.
+   */
+  readonly changes?: Effect.Effect<Stream.Stream<void>, ER, RR>
+  /** Journal entries replayed into memory. Persistent verticals default to none. */
+  readonly replay?: Replica.ReplaySelection
+}
+
+/**
+ * Common composition for a persistent vertical. It builds the durable
+ * projection runtime, wires the journal-first `ClientLifecycle` and coarse
+ * change stream, and leaves the native replica entrypoint (`layer`) unchanged.
+ *
+ * `locals` is always explicit (pass `Layer.empty` when a vertical has none);
+ * the runtime service and `ClientWriter` are provided to it. The character
+ * vertical uses it for its Yjs document and directory cache hook.
+ *
+ * The caller supplies only what is genuinely vertical-specific: its definition,
+ * runtime service, handlers, and locals. `afterApply` never materializes,
+ * because it runs before the journal commit; only `afterWrite` may await the
+ * projection, and that failure is visible on the next read rather than
+ * rejecting the committed mutation.
+ */
+export const persistent = <
+  E,
+  R,
+  M extends NativeMutation,
+  Q extends Query.Any,
+  HS,
+  HE,
+  HR,
+  I,
+  Row,
+  Version extends IndexedDbVersion.AnyWithProps,
+  RE = never,
+  R2 = never,
+  LS = never,
+  LE = never,
+  LR = never,
+  LE2 = never,
+  LR2 = never,
+  ER = never,
+  RR = never,
+>(
+  owner: Layer.Layer<BoundOwner, E, R>,
+  options: PersistentOptions<
+    M,
+    Q,
+    HS,
+    HE,
+    HR,
+    I,
+    Row,
+    Version,
+    RE,
+    R2,
+    LE2,
+    LR2,
+    ER,
+    RR
+  > & { readonly locals: Layer.Layer<LS, LE, LR> },
+) => {
+  const runtimeLayer = Layer.effect(
+    options.runtime.service,
+    Effect.gen(function* () {
+      const bound = yield* BoundOwner
+      const owner = yield* ProjectionDatabase<Version>()
+      return yield* options.runtime.make({
+        account: bound.account.userId,
+        owner,
+        platform: bound.account.platform,
+      })
+    }),
+  )
+  const withRuntime = Layer.flatMap(runtimeLayer, (runtimeContext) => {
+    const runtimeServices = Layer.succeedContext(runtimeContext)
+    const withLocals = Layer.provideMerge(options.locals, runtimeServices)
+    return Layer.flatMap(withLocals, (localsContext) => {
+      const localsContextLayer = Layer.succeedContext(localsContext)
+      const lifecycle =
+        options.lifecycle ??
+        Layer.effect(
+          Mutation.ClientLifecycle,
+          Effect.succeed({
+            afterApply: () => Effect.void,
+            // The journal commit already succeeded. Awaiting materialization
+            // must never fail the mutation; storage failure surfaces on the
+            // next read and through the runtime's change stream.
+            afterWrite: () =>
+              Context.get(runtimeContext, options.runtime.service).afterWrite,
+          }),
+        )
+      return Layer.merge(
+        localsContextLayer,
+        lifecycle.pipe(Layer.provide(localsContextLayer)),
+      )
+    })
+  })
+  const changes: Effect.Effect<
+    Stream.Stream<void>,
+    ER,
+    RR | I
+  > = options.changes ??
+  Effect.map(options.runtime.service, (runtime) => runtime.changes)
+  return layer(owner, {
+    name: options.name,
+    definition: options.definition,
+    handlers: options.handlers,
+    locals: withRuntime,
+    changes,
+    // Structured rows are derived from the durable journal; a cold start must
+    // not replay them into memory. Volatile tags stay an explicit override.
+    replay: options.replay ?? replayNothing,
+  })
 }

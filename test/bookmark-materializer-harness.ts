@@ -8,6 +8,10 @@ import * as Schema from "effect/Schema"
 import * as Semaphore from "effect/Semaphore"
 import { IDBKeyRange, indexedDB } from "fake-indexeddb"
 import {
+  AppProjectionSchema as AccountProjectionSchema,
+  AppProjectionVersion as AccountProjectionVersion,
+} from "../src/app/AppDatabase.ts"
+import {
   BookmarkProjectionTable,
   type BookmarkProjectionRow,
 } from "../src/bookmarks/BookmarkProjection.ts"
@@ -15,16 +19,14 @@ import { BookmarkRow, type Bookmark } from "../src/bookmarks/Bookmarks.ts"
 import {
   makeAccountProjection,
   type AccountProjection,
-} from "../src/replication/AccountProjection.ts"
+} from "../src/replication/browser/AccountProjection.ts"
+import { conflictsFor } from "../src/replication/JournalReplay.ts"
 import {
-  AccountProjectionSchema,
-  AccountProjectionVersion,
   ProjectionMetaTable,
   ProjectionProgressTable,
   type ProjectionMetaRow,
   type ProjectionProgressRow,
-} from "../src/replication/AccountProjectionSchema.ts"
-import { conflictsFor } from "../src/replication/JournalReplay.ts"
+} from "../src/replication/projection/ProjectionSchema.ts"
 
 export const fakeIndexedDb = Layer.succeed(
   IndexedDb.IndexedDb,

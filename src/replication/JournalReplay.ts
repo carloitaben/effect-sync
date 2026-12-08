@@ -5,7 +5,7 @@ import * as MutableHashSet from "effect/MutableHashSet"
 import * as Queue from "effect/Queue"
 import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
-import { makeJournalHintStream } from "../sync/JournalHints.ts"
+import { makeJournalHintStream } from "./browser/JournalHints.ts"
 
 export const decodeRemoteId = Schema.decodeEffect(
   Schema.Uint8ArrayFromBase64.pipe(Schema.decodeTo(EventJournal.RemoteId)),

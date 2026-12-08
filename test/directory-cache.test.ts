@@ -5,6 +5,11 @@ import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
 import * as Layer from "effect/Layer"
 import { IDBKeyRange, indexedDB } from "fake-indexeddb"
+import {
+  AppProjectionSchema as AccountProjectionSchema,
+  AppProjectionVersion as AccountProjectionVersion,
+  accountProjectionDatabase,
+} from "../src/app/AppDatabase.ts"
 import { BookmarkProjectionTable } from "../src/bookmarks/BookmarkProjection.ts"
 import {
   DirectoryCacheTable,
@@ -17,12 +22,7 @@ import type {
   DirectoryRow,
   DirectorySnapshot,
 } from "../src/directory/Directory.ts"
-import { makeAccountProjection } from "../src/replication/AccountProjection.ts"
-import {
-  AccountProjectionSchema,
-  AccountProjectionVersion,
-  accountProjectionDatabase,
-} from "../src/replication/AccountProjectionSchema.ts"
+import { makeAccountProjection } from "../src/replication/browser/AccountProjection.ts"
 
 let counter = 0
 const uniqueLabel = (label: string) =>

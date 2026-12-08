@@ -11,15 +11,15 @@ import * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import * as Stream from "effect/Stream"
 import * as TestClock from "effect/testing/TestClock"
+import * as CharacterReplica from "../src/character/CharacterReplica.ts"
 import * as Preferences from "../src/preferences/Preferences.ts"
+import * as PreferencesReplica from "../src/preferences/PreferencesReplica.ts"
 import * as BrowserReplica from "../src/replication/BrowserReplica.ts"
 import * as Replica from "../src/replication/Replica.ts"
 import {
   replicaAddressForDatabase,
   type ReplicaPlatform,
 } from "../src/replication/ReplicaPlatform.ts"
-import * as CharacterReplica from "../src/sync/CharacterReplica.ts"
-import * as PreferencesReplica from "../src/sync/PreferencesReplica.ts"
 import { check, eventually } from "./harness.ts"
 
 const makePlatform = Effect.sync(() => {

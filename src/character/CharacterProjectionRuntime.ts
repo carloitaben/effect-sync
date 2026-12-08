@@ -1,17 +1,19 @@
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import type * as Scope from "effect/Scope"
-import type { AccountProjection } from "../replication/AccountProjection.ts"
-import type { AccountProjectionVersion } from "../replication/AccountProjectionSchema.ts"
+import type { AccountProjection } from "../replication/browser/AccountProjection.ts"
 import {
   type ProjectionRuntimeFailure,
   type ProjectionRuntimeShape,
   makeProjectionRuntime,
-} from "../replication/ProjectionRuntime.ts"
+} from "../replication/projection/ProjectionRuntime.ts"
 import type { ReplicaPlatform } from "../replication/ReplicaPlatform.ts"
 import { CharacterDescriptor } from "./CharacterDescriptor.ts"
 import { makeCharacterProjection } from "./CharacterMaterializer.ts"
-import type { CharacterProjectionRow } from "./CharacterProjection.ts"
+import {
+  CharacterProjectionVersion,
+  type CharacterProjectionRow,
+} from "./CharacterProjection.ts"
 
 /**
  * The persistent character/outfit vertical for one character journal. It shares
@@ -28,7 +30,7 @@ export class CharacterProjectionRuntime extends Context.Service<
 
 export const make = (options: {
   readonly characterId: string
-  readonly owner: AccountProjection<typeof AccountProjectionVersion>
+  readonly owner: AccountProjection<typeof CharacterProjectionVersion>
   readonly platform: ReplicaPlatform
 }): Effect.Effect<
   CharacterProjectionRuntimeShape,

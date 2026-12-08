@@ -14,7 +14,7 @@ import {
   UserPreferenceAssignment,
   userPreferenceDefaults,
 } from "../src/preferences/Preferences.ts"
-import { ProjectionError } from "../src/replication/ProjectionMaterializer.ts"
+import { ProjectionError } from "../src/replication/projection/ProjectionMaterializer.ts"
 import {
   assignment,
   coldReplay,

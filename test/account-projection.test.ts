@@ -18,6 +18,11 @@ import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import { IDBKeyRange, indexedDB } from "fake-indexeddb"
 import {
+  AppProjectionSchema as AccountProjectionSchema,
+  AppProjectionVersion as AccountProjectionVersion,
+  accountProjectionDatabase,
+} from "../src/app/AppDatabase.ts"
+import {
   BookmarkProjectionTable,
   type BookmarkProjectionRow,
 } from "../src/bookmarks/BookmarkProjection.ts"
@@ -28,14 +33,11 @@ import {
   type Session,
   SessionError,
   makeAccountProjection,
-} from "../src/replication/AccountProjection.ts"
+} from "../src/replication/browser/AccountProjection.ts"
 import {
-  AccountProjectionSchema,
-  AccountProjectionVersion,
   ProjectionMetaTable,
   ProjectionProgressTable,
-  accountProjectionDatabase,
-} from "../src/replication/AccountProjectionSchema.ts"
+} from "../src/replication/projection/ProjectionSchema.ts"
 
 let counter = 0
 const uniqueDatabase = (label: string) =>

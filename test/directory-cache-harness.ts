@@ -3,6 +3,10 @@ import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import type * as Scope from "effect/Scope"
 import { IDBKeyRange, indexedDB } from "fake-indexeddb"
+import {
+  AppProjectionSchema as AccountProjectionSchema,
+  AppProjectionVersion as AccountProjectionVersion,
+} from "../src/app/AppDatabase.ts"
 import { makeDirectoryCache } from "../src/directory/Cache.ts"
 import {
   makeDirectoryCacheService,
@@ -12,12 +16,8 @@ import type {
   DirectoryRow,
   DirectorySnapshot,
 } from "../src/directory/Directory.ts"
-import { makeAccountProjection } from "../src/replication/AccountProjection.ts"
-import type { AccountProjection } from "../src/replication/AccountProjection.ts"
-import {
-  AccountProjectionSchema,
-  type AccountProjectionVersion,
-} from "../src/replication/AccountProjectionSchema.ts"
+import { makeAccountProjection } from "../src/replication/browser/AccountProjection.ts"
+import type { AccountProjection } from "../src/replication/browser/AccountProjection.ts"
 
 export const indexedDbLayer = (factory: IDBFactory) =>
   Layer.succeed(

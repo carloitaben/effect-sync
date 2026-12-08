@@ -8,8 +8,8 @@ import * as Semaphore from "effect/Semaphore"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import type { PermissionStatus } from "../auth/PermissionStatus.ts"
-import type { CharacterRuntime } from "../sync/CharacterRuntime.ts"
-import type { AccountKey } from "../sync/ReplicaRuntime.ts"
+import type { CharacterRuntime } from "../character/CharacterRuntime.ts"
+import type { ReplicaScope } from "../replication/ReplicaPlatform.ts"
 import type { DirectoryCacheServiceShape } from "./CacheService.ts"
 import * as DirectoryClient from "./Client.ts"
 import * as LocalProjection from "./LocalProjection.ts"
@@ -19,7 +19,7 @@ const ProjectionHint = Schema.Struct({
   characterId: Schema.String,
 })
 const decodeHint = Schema.decodeUnknownOption(ProjectionHint)
-const channelName = (account: AccountKey) =>
+const channelName = (account: ReplicaScope) =>
   `effect-directory:${new URL(account.serverUrl).toString().replace(/\/+$/, "")}:${account.userId}`
 
 /**
@@ -29,7 +29,7 @@ const channelName = (account: AccountKey) =>
  * character binding, never by directory refresh.
  */
 export const makeDirectoryRuntime = (
-  account: AccountKey,
+  account: ReplicaScope,
   options: {
     readonly cache: DirectoryCacheServiceShape
     readonly projection: LocalProjection.LocalProjectionPlatform

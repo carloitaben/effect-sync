@@ -1,16 +1,18 @@
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as Scope from "effect/Scope"
-import type { AccountProjection } from "../replication/AccountProjection.ts"
-import type { AccountProjectionVersion } from "../replication/AccountProjectionSchema.ts"
+import type { AccountProjection } from "../replication/browser/AccountProjection.ts"
 import {
   type ProjectionRuntimeFailure,
   type ProjectionRuntimeShape,
   makeProjectionRuntime,
-} from "../replication/ProjectionRuntime.ts"
+} from "../replication/projection/ProjectionRuntime.ts"
 import type { ReplicaPlatform } from "../replication/ReplicaPlatform.ts"
 import { makePreferenceProjection } from "./PreferenceMaterializer.ts"
-import type { PreferenceProjectionRow } from "./PreferenceProjection.ts"
+import {
+  PreferenceProjectionVersion,
+  type PreferenceProjectionRow,
+} from "./PreferenceProjection.ts"
 import { PreferencesDescriptor } from "./PreferencesDescriptor.ts"
 
 /**
@@ -28,7 +30,7 @@ export class PreferenceProjectionRuntime extends Context.Service<
 
 export const make = (options: {
   readonly account: string
-  readonly owner: AccountProjection<typeof AccountProjectionVersion>
+  readonly owner: AccountProjection<typeof PreferenceProjectionVersion>
   readonly platform: ReplicaPlatform
 }): Effect.Effect<
   PreferenceProjectionRuntimeShape,

@@ -1,21 +1,24 @@
-import { useAtom, useAtomValue } from "@effect/atom-react"
+import { useAtom } from "@effect/atom-react"
 import * as Cause from "effect/Cause"
 import * as AsyncResult from "effect/reactivity/AsyncResult"
 import { useMemo } from "react"
 import {
-  preferenceStoreIdFor,
+  describeCause,
+  type AccountKey,
+  replicaAtoms,
+} from "../app/AppRuntime.ts"
+import {
   ReadPreferences,
   WritePreference,
   type UserPreferenceSetting,
   UserPreferenceAssignment,
 } from "../preferences/Preferences.ts"
-import { SessionError } from "../replication/AccountProjection.ts"
-import { ProjectionRepairRequired } from "../replication/ProjectionMaterializer.ts"
+import { SessionError } from "../replication/browser/AccountProjection.ts"
+import { ProjectionRepairRequired } from "../replication/projection/ProjectionMaterializer.ts"
 import {
-  describeCause,
-  replicaAtoms,
-  type AccountKey,
-} from "../sync/ReplicaRuntime.ts"
+  useReplicaCommand,
+  useReplicaQuery,
+} from "../replication/ReplicaReact.ts"
 
 const labels: ReadonlyArray<{
   readonly setting: UserPreferenceSetting
@@ -125,16 +128,16 @@ function PreferencesRecovery(props: {
 }
 
 export function PreferencesSettings({ account }: { account: AccountKey }) {
-  const graph = replicaAtoms.preferences(account)
-  const spaceId = preferenceStoreIdFor(account.userId)
-  const preferences = useAtomValue(
-    graph.query(spaceId, ReadPreferences)(undefined),
-  )
-  const mutation = useMemo(
-    () => graph.mutation(spaceId, WritePreference),
-    [graph, spaceId],
-  )
-  const [saveResult, save] = useAtom(mutation)
+  const bound = replicaAtoms.preferences(account)
+  const preferences = useReplicaQuery({
+    bound,
+    query: ReadPreferences,
+    payload: undefined,
+  })
+  const [saveResult, save] = useReplicaCommand({
+    bound,
+    mutation: WritePreference,
+  })
   const [rebuildResult, rebuild] = useAtom(
     replicaAtoms.preferencesRebuild(account),
   )

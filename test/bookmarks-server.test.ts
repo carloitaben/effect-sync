@@ -4,7 +4,7 @@ import * as SchemaBinary from "effect/encoding/SchemaBinary"
 import * as Schema from "effect/Schema"
 import { BookmarkRow, bookmarkStoreIdFor } from "../src/bookmarks/Bookmarks.ts"
 import { BookmarksDescriptor } from "../src/bookmarks/BookmarksDescriptor.ts"
-import { makeResourcePolicy } from "../src/server/ResourcePolicy.ts"
+import { makeResourcePolicy } from "../src/replication/server/ResourcePolicy.ts"
 
 const encode = Schema.encodeSync(SchemaBinary.toCodec(BookmarkRow.payload))
 const row = BookmarkRow.set({

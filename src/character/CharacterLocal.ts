@@ -9,10 +9,10 @@ import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as Y from "yjs"
 import type * as BrowserReplica from "../replication/BrowserReplica.ts"
 import type * as Mutation from "../replication/Mutation.ts"
-import type { ProjectionRuntimeFailure } from "../replication/ProjectionRuntime.ts"
-import * as Bridge from "../sync/YjsEventLogBridge.ts"
+import type { ProjectionRuntimeFailure } from "../replication/projection/ProjectionRuntime.ts"
 import type { Character } from "./Character.ts"
 import type { CharacterPresence } from "./CharacterProjection.ts"
+import * as Bridge from "./YjsEventLogBridge.ts"
 
 type DocumentWriter = (
   update: Uint8Array,

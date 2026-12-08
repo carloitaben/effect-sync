@@ -9,8 +9,7 @@ import * as SubscriptionRef from "effect/SubscriptionRef"
 import {
   journalOnlyHandler,
   makeMapProjection,
-} from "../replication/RowProjection.ts"
-import * as Bridge from "../sync/YjsEventLogBridge.ts"
+} from "../replication/projection/MemoryProjection.ts"
 import {
   type Character,
   CharacterRow,
@@ -33,6 +32,7 @@ import {
 } from "./CharacterProjection.ts"
 import { CharacterProjectionRuntime } from "./CharacterProjectionRuntime.ts"
 import type { Outfit } from "./Outfit.ts"
+import * as Bridge from "./YjsEventLogBridge.ts"
 
 /**
  * Explicit in-memory projection for tests and the memory adapter. It owns only

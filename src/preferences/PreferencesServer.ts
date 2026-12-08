@@ -1,4 +1,4 @@
-import { journalOnlyHandler } from "../replication/RowProjection.ts"
+import { journalOnlyHandler } from "../replication/projection/MemoryProjection.ts"
 import { UserPreferenceAssignment, WritePreference } from "./Preferences.ts"
 
 export const PreferencesServerHandlers = WritePreference.toLayer(

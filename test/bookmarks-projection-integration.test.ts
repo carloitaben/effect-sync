@@ -15,6 +15,17 @@ import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import { indexedDB, IDBKeyRange } from "fake-indexeddb"
 import {
+  AppProjectionSchema as AccountProjectionSchema,
+  AppProjectionVersion as AccountProjectionVersion,
+  accountProjectionDatabase,
+} from "../src/app/AppDatabase.ts"
+import {
+  AccountRuntime,
+  accountKey,
+  makeReplicaAtoms,
+} from "../src/app/AppRuntime.ts"
+import { BookmarkProjectionVersion } from "../src/bookmarks/BookmarkProjection.ts"
+import {
   BookmarkRow,
   ReadBookmarks,
   WriteBookmark,
@@ -24,11 +35,12 @@ import {
 import { BookmarksDescriptor } from "../src/bookmarks/BookmarksDescriptor.ts"
 import * as BookmarksReplica from "../src/bookmarks/BookmarksReplica.ts"
 import * as BookmarksRuntime from "../src/bookmarks/BookmarksRuntime.ts"
-import { makeAccountProjection } from "../src/replication/AccountProjection.ts"
 import {
-  AccountProjectionSchema,
-  accountProjectionDatabase,
-} from "../src/replication/AccountProjectionSchema.ts"
+  makeAccountProjection,
+  ProjectionDatabase,
+  type AccountProjection,
+} from "../src/replication/browser/AccountProjection.ts"
+import { makeJournalHintPoster } from "../src/replication/browser/JournalHints.ts"
 import * as BrowserReplica from "../src/replication/BrowserReplica.ts"
 import * as ReplicaAtom from "../src/replication/ReplicaAtom.ts"
 import {
@@ -36,12 +48,6 @@ import {
   type AccountReplicaPlatform,
   type ReplicaPlatform,
 } from "../src/replication/ReplicaPlatform.ts"
-import { makeJournalHintPoster } from "../src/sync/JournalHints.ts"
-import {
-  AccountRuntime,
-  accountKey,
-  makeReplicaAtoms,
-} from "../src/sync/ReplicaRuntime.ts"
 import {
   inspectMeta,
   inspectProgress,
@@ -199,9 +205,22 @@ const encodeBookmark = Schema.encodeSync(
   SchemaBinary.toCodec(BookmarkRow.payload),
 )
 
-const openAtomGraph = (owner: BrowserReplica.Owner["Service"]) => {
+const projectionLayer = (
+  projection: AccountProjection<typeof AccountProjectionVersion>,
+) =>
+  Layer.succeed(
+    ProjectionDatabase<typeof BookmarkProjectionVersion>(),
+    projection,
+  )
+
+const openAtomGraph = (
+  owner: BrowserReplica.Owner["Service"],
+  projection: AccountProjection<typeof AccountProjectionVersion>,
+) => {
   const graph = ReplicaAtom.make(
-    BookmarksReplica.layer(Layer.succeed(BrowserReplica.Owner, owner)),
+    BookmarksReplica.layer(Layer.succeed(BrowserReplica.Owner, owner)).pipe(
+      Layer.provide(projectionLayer(projection)),
+    ),
   )
   const space = BookmarksDescriptor.resource.make(owner.userId)
   const rows = graph.query(space, ReadBookmarks)(undefined)
@@ -267,9 +286,8 @@ describe("persistent bookmark vertical", () => {
         const owner = BrowserReplica.Owner.of({
           userId: account.userId,
           platform: platform.platformFor(account),
-          projection,
         })
-        const { rows, write } = openAtomGraph(owner)
+        const { rows, write } = openAtomGraph(owner, projection)
         const registry = AtomRegistry.make()
         yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()))
         registry.mount(rows)
@@ -340,9 +358,8 @@ describe("persistent bookmark vertical", () => {
         const firstOwner = BrowserReplica.Owner.of({
           userId: account.userId,
           platform: platform.platformFor(account),
-          projection: first.projection,
         })
-        const firstGraph = openAtomGraph(firstOwner)
+        const firstGraph = openAtomGraph(firstOwner, first.projection)
         const registry = AtomRegistry.make()
         registry.mount(firstGraph.rows)
         yield* eventually(
@@ -375,9 +392,8 @@ describe("persistent bookmark vertical", () => {
         const secondOwner = BrowserReplica.Owner.of({
           userId: account.userId,
           platform: platform.platformFor(account),
-          projection: second.projection,
         })
-        const secondGraph = openAtomGraph(secondOwner)
+        const secondGraph = openAtomGraph(secondOwner, second.projection)
         const reopened = AtomRegistry.make()
         yield* Effect.addFinalizer(() => Effect.sync(() => reopened.dispose()))
         reopened.mount(secondGraph.rows)
@@ -409,11 +425,10 @@ describe("persistent bookmark vertical", () => {
         const owner = BrowserReplica.Owner.of({
           userId: account.userId,
           platform: platform.platformFor(account),
-          projection: opened.projection,
         })
 
-        const first = openAtomGraph(owner)
-        const second = openAtomGraph(owner)
+        const first = openAtomGraph(owner, opened.projection)
+        const second = openAtomGraph(owner, opened.projection)
         const firstRegistry = AtomRegistry.make()
         const secondRegistry = AtomRegistry.make()
         yield* Effect.addFinalizer(() =>
@@ -461,8 +476,8 @@ describe("persistent bookmark vertical", () => {
           BrowserReplica.Owner.of({
             userId: other.userId,
             platform: platform.platformFor(other),
-            projection: otherOwner.projection,
           }),
+          otherOwner.projection,
         )
         const otherRegistry = AtomRegistry.make()
         yield* Effect.addFinalizer(() =>
@@ -497,9 +512,8 @@ describe("persistent bookmark vertical", () => {
         const owner = BrowserReplica.Owner.of({
           userId: account.userId,
           platform: platform.platformFor(account),
-          projection,
         })
-        const { rows, write } = openAtomGraph(owner)
+        const { rows, write } = openAtomGraph(owner, projection)
         const registry = AtomRegistry.make()
         yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()))
         registry.mount(rows)
@@ -569,10 +583,9 @@ describe("persistent bookmark vertical", () => {
         const owner = BrowserReplica.Owner.of({
           userId: runtime.account.userId,
           platform: runtime.platform,
-          projection: runtime.projection,
         })
-        const first = openAtomGraph(owner)
-        const second = openAtomGraph(owner)
+        const first = openAtomGraph(owner, runtime.projection)
+        const second = openAtomGraph(owner, runtime.projection)
         const firstRegistry = AtomRegistry.make()
         const secondRegistry = AtomRegistry.make()
         yield* Effect.addFinalizer(() =>
@@ -627,12 +640,13 @@ describe("persistent bookmark vertical", () => {
       const owner = BrowserReplica.Owner.of({
         userId: account.userId,
         platform: platform.platformFor(account),
-        projection,
       })
       const replicaScope = yield* Scope.make()
       yield* Effect.addFinalizer(() => Scope.close(replicaScope, Exit.void))
       const context = yield* Layer.buildWithScope(
-        BookmarksReplica.layer(Layer.succeed(BrowserReplica.Owner, owner)),
+        BookmarksReplica.layer(Layer.succeed(BrowserReplica.Owner, owner)).pipe(
+          Layer.provide(projectionLayer(projection)),
+        ),
         replicaScope,
       )
       const runtime = Context.get(
@@ -700,7 +714,6 @@ describe("persistent bookmark vertical", () => {
         const owner = BrowserReplica.Owner.of({
           userId: account.userId,
           platform: platform.platformFor(account),
-          projection,
         })
         const openReplica = () =>
           Effect.gen(function* () {
@@ -708,7 +721,7 @@ describe("persistent bookmark vertical", () => {
             const context = yield* Layer.buildWithScope(
               BookmarksReplica.layer(
                 Layer.succeed(BrowserReplica.Owner, owner),
-              ),
+              ).pipe(Layer.provide(projectionLayer(projection))),
               replicaScope,
             )
             const controls = Context.get(context, BrowserReplica.Controls)

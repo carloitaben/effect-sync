@@ -1,8 +1,5 @@
 import * as Effect from "effect/Effect"
-import type {
-  ReplicaEntry,
-  ReplicaResource,
-} from "../replication/ReplicaDescriptor.ts"
+import type { ReplicaEntry, ReplicaResource } from "../ReplicaDescriptor.ts"
 
 export interface ResourcePolicy {
   readonly exists: (id: string) => Effect.Effect<boolean>

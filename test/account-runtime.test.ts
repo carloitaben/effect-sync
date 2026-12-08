@@ -24,7 +24,21 @@ import { IDBKeyRange, indexedDB } from "fake-indexeddb"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import {
-  bookmarkStoreIdFor,
+  AppProjectionSchema,
+  AppProjectionVersion,
+  accountProjectionDatabase,
+} from "../src/app/AppDatabase.ts"
+import {
+  type AccountKey,
+  AccountRuntime,
+  accountKey,
+  accountJournalDatabase,
+  makeReplicaAtoms,
+  replicaAtoms,
+  replicaKey,
+} from "../src/app/AppRuntime.ts"
+import { useReplicaState } from "../src/app/CharacterHooks.ts"
+import {
   BookmarkRow,
   ReadBookmarks,
   WriteBookmark,
@@ -37,6 +51,8 @@ import {
   OutfitRow,
   storeIdFor,
 } from "../src/character/Character.ts"
+import * as CharacterReplica from "../src/character/CharacterReplica.ts"
+import type { CharacterRuntime } from "../src/character/CharacterRuntime.ts"
 import { OutfitId } from "../src/character/Outfit.ts"
 import {
   type DirectoryCacheError,
@@ -53,31 +69,14 @@ import {
   UserPreferenceAssignment,
   userPreferenceDefaults,
 } from "../src/preferences/Preferences.ts"
-import type { AccountProjection } from "../src/replication/AccountProjection.ts"
-import { makeAccountProjection } from "../src/replication/AccountProjection.ts"
-import {
-  AccountProjectionSchema,
-  AccountProjectionVersion,
-  ProjectionMetaTable,
-  accountProjectionDatabase,
-} from "../src/replication/AccountProjectionSchema.ts"
+import type { AccountProjection } from "../src/replication/browser/AccountProjection.ts"
+import { makeAccountProjection } from "../src/replication/browser/AccountProjection.ts"
+import { makeJournalHintPoster } from "../src/replication/browser/JournalHints.ts"
+import { ProjectionMetaTable } from "../src/replication/projection/ProjectionSchema.ts"
 import {
   replicaAddressForDatabase,
   resolveReplicaAddress,
 } from "../src/replication/ReplicaPlatform.ts"
-import * as CharacterReplica from "../src/sync/CharacterReplica.ts"
-import type { CharacterRuntime } from "../src/sync/CharacterRuntime.ts"
-import { makeJournalHintPoster } from "../src/sync/JournalHints.ts"
-import {
-  type AccountKey,
-  AccountRuntime,
-  accountKey,
-  accountJournalDatabase,
-  makeReplicaAtoms,
-  replicaAtoms,
-  replicaKey,
-  useReplicaState,
-} from "../src/sync/ReplicaRuntime.ts"
 import { withSchema } from "./bookmark-materializer-harness.ts"
 import { check, eventually } from "./harness.ts"
 
@@ -512,11 +511,9 @@ const corruptCharacterMeta = (database: string, namespace: string) =>
   Effect.scoped(
     Effect.gen(function* () {
       const context = yield* Layer.build(
-        AccountProjectionSchema.layer(database).pipe(
-          Layer.provide(fakeIndexedDb),
-        ),
+        AppProjectionSchema.layer(database).pipe(Layer.provide(fakeIndexedDb)),
       )
-      const qb = yield* AccountProjectionSchema.getQueryBuilder.pipe(
+      const qb = yield* AppProjectionSchema.getQueryBuilder.pipe(
         Effect.provideService(
           IndexedDbDatabase.IndexedDbDatabase,
           Context.get(context, IndexedDbDatabase.IndexedDbDatabase),
@@ -563,10 +560,10 @@ const seedDirectoryCache = (
 ): Effect.Effect<void, DirectoryCacheError, never> =>
   Effect.scoped(
     Effect.gen(function* () {
-      const owner: AccountProjection<typeof AccountProjectionVersion> =
+      const owner: AccountProjection<typeof AppProjectionVersion> =
         yield* makeAccountProjection({
           database: accountProjectionDatabase({ serverUrl, userId }),
-          schema: AccountProjectionSchema,
+          schema: AppProjectionSchema,
           indexedDb: fakeIndexedDb,
         })
       const cache = makeDirectoryCache(owner, { userId })
@@ -593,10 +590,10 @@ const readDirectoryCache = (
 ): Effect.Effect<DirectoryCacheModel, DirectoryCacheError, never> =>
   Effect.scoped(
     Effect.gen(function* () {
-      const owner: AccountProjection<typeof AccountProjectionVersion> =
+      const owner: AccountProjection<typeof AppProjectionVersion> =
         yield* makeAccountProjection({
           database: accountProjectionDatabase({ serverUrl, userId }),
-          schema: AccountProjectionSchema,
+          schema: AppProjectionSchema,
           indexedDb: fakeIndexedDb,
         })
       return yield* makeDirectoryCache(owner, { userId }).load
@@ -638,20 +635,13 @@ function ReplicaStateProbe() {
 
 function BookmarksStateProbe() {
   const graph = replicaAtoms.bookmarks({ serverUrl, userId: "alice" })
-  const result = useAtomValue(
-    graph.query(bookmarkStoreIdFor("alice"), ReadBookmarks)(undefined),
-  )
+  const result = useAtomValue(graph.query(ReadBookmarks)(undefined))
   return createElement("span", null, result._tag)
 }
 
 function PreferencesStateProbe() {
   const graph = replicaAtoms.preferences(aliceAccount)
-  const result = useAtomValue(
-    graph.query(
-      preferenceStoreIdFor(aliceAccount.userId),
-      ReadPreferences,
-    )(undefined),
-  )
+  const result = useAtomValue(graph.query(ReadPreferences)(undefined))
   return createElement("span", null, result._tag)
 }
 
@@ -684,6 +674,25 @@ describe("account-keyed replica atoms", () => {
     }),
   )
 
+  it("definition-bound surfaces keep stable graph and operation atoms", () => {
+    const platform = localPlatform()
+    const atoms = makeTestAtoms(() => platform)
+    const account = { serverUrl, userId: "bound-user" }
+    const first = atoms.bookmarks(account)
+    const second = atoms.bookmarks(account)
+    expect(second).toBe(first)
+    expect(second.runtime).toBe(first.runtime)
+    expect(second.query(ReadBookmarks)(undefined)).toBe(
+      first.query(ReadBookmarks)(undefined),
+    )
+    expect(atoms.preferences(account)).toBe(atoms.preferences(account))
+    // The bound surface only accepts operations the definition declares.
+    // @ts-expect-error ReadPreferences is not a bookmark query
+    first.query(ReadPreferences)
+    // @ts-expect-error WritePreference is not a bookmark mutation
+    first.mutation(WritePreference)
+  })
+
   it.live(
     "bookmark query and commands are account-bound and share the account socket",
     () =>
@@ -693,27 +702,20 @@ describe("account-keyed replica atoms", () => {
         const account = { serverUrl, userId: "bookmark-user" }
         const registry = AtomRegistry.make()
         const bookmarks = atoms.bookmarks(account)
-        const spaceId = bookmarkStoreIdFor(account.userId)
-        const bookmarkAtom = bookmarks.query(spaceId, ReadBookmarks)(undefined)
-        const write = bookmarks.mutation(spaceId, WriteBookmark)
-        expect(
-          atoms.bookmarks(account).query(spaceId, ReadBookmarks)(undefined),
-        ).toBe(bookmarkAtom)
+        const bookmarkAtom = bookmarks.query(ReadBookmarks)(undefined)
+        const write = bookmarks.mutation(WriteBookmark)
+        expect(atoms.bookmarks(account).query(ReadBookmarks)(undefined)).toBe(
+          bookmarkAtom,
+        )
         expect(
           atoms
             .bookmarks({ ...account, serverUrl: `${serverUrl}/other` })
-            .query(
-              spaceId,
-              ReadBookmarks,
-            )(undefined),
+            .query(ReadBookmarks)(undefined),
         ).not.toBe(bookmarkAtom)
 
         const unmountBookmarks = registry.mount(bookmarkAtom)
         const preferencesGraph = atoms.preferences(account)
-        const preferences = preferencesGraph.query(
-          preferenceStoreIdFor(account.userId),
-          ReadPreferences,
-        )(undefined)
+        const preferences = preferencesGraph.query(ReadPreferences)(undefined)
         const unmountPreferences = registry.mount(preferences)
         yield* eventually(
           check(() =>
@@ -777,12 +779,9 @@ describe("account-keyed replica atoms", () => {
           serverUrl,
           userId: "other-account",
         }
-        const other = atoms
-          .bookmarks(otherAccount)
-          .query(
-            bookmarkStoreIdFor(otherAccount.userId),
-            ReadBookmarks,
-          )(undefined)
+        const other = atoms.bookmarks(otherAccount).query(ReadBookmarks)(
+          undefined,
+        )
         const unmountOther = switched.mount(other)
         expect((yield* waitReplica(switched, other)).size).toBe(0)
         unmountOther()
@@ -804,10 +803,7 @@ describe("account-keyed replica atoms", () => {
       const atoms = makeTestAtoms(() => platform)
       const account = { serverUrl, userId: "bookmark-user" }
       const graph = atoms.bookmarks(account)
-      const rows = graph.query(
-        bookmarkStoreIdFor(account.userId),
-        ReadBookmarks,
-      )(undefined)
+      const rows = graph.query(ReadBookmarks)(undefined)
       const registry = AtomRegistry.make()
       yield* Effect.addFinalizer(() => disposeRegistry(registry))
       registry.mount(rows)
@@ -869,11 +865,10 @@ describe("account-keyed replica atoms", () => {
           yield* Effect.addFinalizer(() => disposeRegistry(tab))
         }
         const graph = atoms.preferences(account)
-        const spaceId = preferenceStoreIdFor(account.userId)
-        const values = graph.query(spaceId, ReadPreferences)(undefined)
-        const write = graph.mutation(spaceId, WritePreference)
+        const values = graph.query(ReadPreferences)(undefined)
+        const write = graph.mutation(WritePreference)
         expect(
-          atoms.preferences(account).query(spaceId, ReadPreferences)(undefined),
+          atoms.preferences(account).query(ReadPreferences)(undefined),
         ).toBe(values)
         registry.mount(write)
         for (const tab of [registry, peer, anotherPeer]) {
@@ -924,12 +919,8 @@ describe("account-keyed replica atoms", () => {
         yield* Effect.addFinalizer(() => disposeRegistry(next))
         const otherAccount = { ...account, userId: "other-account" }
         const otherGraph = atoms.preferences(otherAccount)
-        const otherSpaceId = preferenceStoreIdFor(otherAccount.userId)
-        const otherValues = otherGraph.query(
-          otherSpaceId,
-          ReadPreferences,
-        )(undefined)
-        const otherWrite = otherGraph.mutation(otherSpaceId, WritePreference)
+        const otherValues = otherGraph.query(ReadPreferences)(undefined)
+        const otherWrite = otherGraph.mutation(WritePreference)
         expect(otherValues).not.toBe(values)
         next.mount(otherValues)
         const defaults = yield* waitReplica(next, otherValues)
@@ -970,8 +961,8 @@ describe("account-keyed replica atoms", () => {
         yield* Effect.addFinalizer(() => disposeRegistry(registry))
         const graph = atoms.preferences(account)
         const spaceId = preferenceStoreIdFor(account.userId)
-        const values = graph.query(spaceId, ReadPreferences)(undefined)
-        const write = graph.mutation(spaceId, WritePreference)
+        const values = graph.query(ReadPreferences)(undefined)
+        const write = graph.mutation(WritePreference)
         registry.mount(values)
         expect(yield* waitReplica(registry, values)).toEqual(
           userPreferenceDefaults,
@@ -1032,7 +1023,7 @@ describe("account-keyed replica atoms", () => {
 
         const reopened = AtomRegistry.make()
         yield* Effect.addFinalizer(() => disposeRegistry(reopened))
-        const reopenedValues = graph.query(spaceId, ReadPreferences)(undefined)
+        const reopenedValues = graph.query(ReadPreferences)(undefined)
         reopened.mount(reopenedValues)
         expect(yield* waitReplica(reopened, reopenedValues)).toEqual(mature)
       }),
@@ -1849,25 +1840,11 @@ describe("account-keyed replica atoms", () => {
 
         function mountAccountGraphs() {
           const preferencesGraph = atoms.preferences(aliceAccount)
-          const preferencesSpace = preferenceStoreIdFor(aliceAccount.userId)
-          const preferences = preferencesGraph.query(
-            preferencesSpace,
-            ReadPreferences,
-          )(undefined)
-          const preferenceWrite = preferencesGraph.mutation(
-            preferencesSpace,
-            WritePreference,
-          )
+          const preferences = preferencesGraph.query(ReadPreferences)(undefined)
+          const preferenceWrite = preferencesGraph.mutation(WritePreference)
           const bookmarksGraph = atoms.bookmarks(aliceAccount)
-          const bookmarksSpace = bookmarkStoreIdFor(aliceAccount.userId)
-          const bookmarks = bookmarksGraph.query(
-            bookmarksSpace,
-            ReadBookmarks,
-          )(undefined)
-          const bookmarkWrite = bookmarksGraph.mutation(
-            bookmarksSpace,
-            WriteBookmark,
-          )
+          const bookmarks = bookmarksGraph.query(ReadBookmarks)(undefined)
+          const bookmarkWrite = bookmarksGraph.mutation(WriteBookmark)
           registry.mount(preferences)
           registry.mount(preferenceWrite)
           registry.mount(bookmarks)
@@ -2692,12 +2669,9 @@ describe("account-keyed replica atoms", () => {
         const wolf = atoms.characterReplica(
           replicaKey({ ...aliceAccount, characterId: "wolf" }),
         )
-        const bookmarks = atoms
-          .bookmarks(aliceAccount)
-          .query(
-            bookmarkStoreIdFor(aliceAccount.userId),
-            ReadBookmarks,
-          )(undefined)
+        const bookmarks = atoms.bookmarks(aliceAccount).query(ReadBookmarks)(
+          undefined,
+        )
         const account = accountKey(aliceAccount)
         const directory = atoms.directory(account)
         registry.mount(atoms.accountRuntime(account))
@@ -2789,10 +2763,7 @@ describe("account-keyed replica atoms", () => {
       const platform = localPlatform()
       const atoms = makeTestAtoms(() => platform)
       const graph = atoms.preferences(aliceAccount)
-      const values = graph.query(
-        preferenceStoreIdFor(aliceAccount.userId),
-        ReadPreferences,
-      )(undefined)
+      const values = graph.query(ReadPreferences)(undefined)
       const registry = AtomRegistry.make()
       yield* Effect.addFinalizer(() => disposeRegistry(registry))
       registry.mount(values)

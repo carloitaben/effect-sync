@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect"
 import { EventRow } from "effect/eventlog"
 import * as Layer from "effect/Layer"
 import * as SubscriptionRef from "effect/SubscriptionRef"
-import * as RowProjection from "../replication/RowProjection.ts"
+import * as RowProjection from "../replication/projection/MemoryProjection.ts"
 import { preferenceValuesOf } from "./PreferenceProjection.ts"
 import { PreferenceProjectionRuntime } from "./PreferenceRuntime.ts"
 import {
@@ -74,10 +74,4 @@ export const persistentLayer = Layer.merge(
         ),
     ),
   ),
-)
-
-/** Coarse changes for the persistent vertical (committed apply, hints, session). */
-export const persistentChanges = Effect.map(
-  PreferenceProjectionRuntime,
-  (runtime) => runtime.changes,
 )

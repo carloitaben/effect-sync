@@ -1,5 +1,6 @@
 import { IndexedDbTable } from "@effect/platform-browser"
 import * as Schema from "effect/Schema"
+import { projectionVersion } from "../replication/projection/ProjectionSchema.ts"
 import { Bookmark } from "./Bookmarks.ts"
 
 /**
@@ -23,3 +24,12 @@ export const BookmarkProjectionTable = IndexedDbTable.make({
 export type BookmarkProjectionRow = Schema.Schema.Type<
   typeof BookmarkProjectionTable.tableSchema
 >
+
+/**
+ * The native version this resource materializes into: its own table plus the
+ * shared projection control tables. The application composes the physical
+ * database from these tables; the domain never imports that composition.
+ */
+export const BookmarkProjectionVersion = projectionVersion(
+  BookmarkProjectionTable,
+)

@@ -3,6 +3,7 @@ import * as Cause from "effect/Cause"
 import * as Effect from "effect/Effect"
 import { EventJournal, type EventLogMessage } from "effect/eventlog"
 import * as Exit from "effect/Exit"
+import { accountProjectionDatabase } from "../src/app/AppDatabase.ts"
 import {
   BookmarkProjectionDomain,
   makeBookmarkProjection,
@@ -12,14 +13,14 @@ import {
   type BookmarkProjectionRow,
 } from "../src/bookmarks/BookmarkProjection.ts"
 import { BookmarkRow, BookmarkStore } from "../src/bookmarks/Bookmarks.ts"
-import { accountProjectionDatabase } from "../src/replication/AccountProjectionSchema.ts"
 import { inspectPendingEntries } from "../src/replication/JournalReplay.ts"
 import {
   ProjectionBindingError,
   ProjectionError,
   ProjectionRepairRequired,
   makeProjectionMaterializer,
-} from "../src/replication/ProjectionMaterializer.ts"
+} from "../src/replication/projection/ProjectionMaterializer.ts"
+import { ProjectionControls } from "../src/replication/projection/ProjectionSchema.ts"
 import {
   bookmark,
   coldReplay,
@@ -444,6 +445,7 @@ describe("bookmark projection materializer", () => {
             journal,
             storeId,
             binding: { parse: BookmarkStore.parse, resourceKey: account },
+            controls: ProjectionControls,
             domain: failingDomain,
           })
           yield* writeLocal(journal, [
@@ -476,6 +478,7 @@ describe("bookmark projection materializer", () => {
               journal,
               storeId: BookmarkStore.make("bob"),
               binding: { parse: BookmarkStore.parse, resourceKey: account },
+              controls: ProjectionControls,
               domain: BookmarkProjectionDomain,
             }),
           ),

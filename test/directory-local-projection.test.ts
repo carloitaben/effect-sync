@@ -10,16 +10,16 @@ import * as KeyValueStore from "effect/persistence/KeyValueStore"
 import * as Schema from "effect/Schema"
 import { CharacterRow } from "../src/character/Character.ts"
 import {
+  identityStorageKey,
+  journalDatabase,
+  StoredIdentityDecodeError,
+} from "../src/character/CharacterReplica.ts"
+import {
   type LocalProjectionPlatform,
   LocalProjectionError,
   makePendingScalarReader,
 } from "../src/directory/LocalProjection.ts"
 import { resolveReplicaAddress } from "../src/replication/ReplicaPlatform.ts"
-import {
-  identityStorageKey,
-  journalDatabase,
-  StoredIdentityDecodeError,
-} from "../src/sync/CharacterReplica.ts"
 
 const account = { serverUrl: "http://localhost:1", userId: "alice" }
 const characterId = "fox"

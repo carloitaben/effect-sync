@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect"
 import { EventRow } from "effect/eventlog"
 import * as Layer from "effect/Layer"
 import * as SubscriptionRef from "effect/SubscriptionRef"
-import * as RowProjection from "../replication/RowProjection.ts"
+import * as RowProjection from "../replication/projection/MemoryProjection.ts"
 import type { BookmarkProjectionRow } from "./BookmarkProjection.ts"
 import {
   BookmarkRow,
@@ -71,10 +71,4 @@ export const persistentLayer = Layer.merge(
         ),
     ),
   ),
-)
-
-/** Coarse changes for the persistent vertical (committed apply, hints, session). */
-export const persistentChanges = Effect.map(
-  BookmarkProjectionRuntime,
-  (runtime) => runtime.changes,
 )

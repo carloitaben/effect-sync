@@ -59,6 +59,17 @@ export interface Handle<Version extends IndexedDbVersion.AnyWithProps> {
 }
 
 /**
+ * The narrow lifecycle capability a projection runtime consumes: it only warms
+ * the database before taking the journal lock and observes session transitions.
+ * It carries no table types, so it is version-independent by construction.
+ */
+export interface ProjectionSession {
+  readonly sessionChanges: Stream.Stream<Session>
+  /** Open the shared database if needed; the handle itself stays private. */
+  readonly acquire: Effect.Effect<unknown, SessionError>
+}
+
+/**
  * Lazy owner of one account-scoped projection database. Construction and scope
  * building open nothing; the first `acquire` opens once for all concurrent
  * users. It owns no projection logic, retries, memory fallback, or refcounts.
@@ -68,7 +79,7 @@ export interface Handle<Version extends IndexedDbVersion.AnyWithProps> {
  */
 export interface AccountProjection<
   Version extends IndexedDbVersion.AnyWithProps,
-> {
+> extends ProjectionSession {
   readonly name: string
   readonly session: Effect.Effect<Session>
   readonly sessionChanges: Stream.Stream<Session>
@@ -78,6 +89,21 @@ export interface AccountProjection<
     f: (handle: Handle<Version>) => Effect.Effect<A, E, R>,
   ) => Effect.Effect<A, E | SessionError, R>
 }
+
+/**
+ * Explicit typed capability for the account-scoped projection database.
+ * Composition provides it once from the opened owner; each persistent vertical
+ * consumes it under its own narrow native version, so no vertical imports the
+ * application schema and no missing capability degrades to a runtime branch.
+ * Every instantiation shares one runtime key, which is what makes a single
+ * provided owner usable by resources typed with different table sets.
+ */
+export const ProjectionDatabase = <
+  Version extends IndexedDbVersion.AnyWithProps,
+>() =>
+  Context.Service<AccountProjection<Version>, AccountProjection<Version>>()(
+    "AccountProjection/Database",
+  )
 
 type OpenGuard = {
   readonly tracked: Set<IDBOpenDBRequest>

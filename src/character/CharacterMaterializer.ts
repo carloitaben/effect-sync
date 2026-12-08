@@ -3,8 +3,8 @@ import * as SchemaBinary from "effect/encoding/SchemaBinary"
 import { EventRow } from "effect/eventlog"
 import type { EventJournal } from "effect/eventlog"
 import * as Schema from "effect/Schema"
-import type { AccountProjection } from "../replication/AccountProjection.ts"
-import type { AccountProjectionVersion } from "../replication/AccountProjectionSchema.ts"
+import type { AccountProjection } from "../replication/browser/AccountProjection.ts"
+import * as Projection from "../replication/projection/Projection.ts"
 import {
   ProjectionError,
   makeProjectionMaterializer,
@@ -12,7 +12,8 @@ import {
   type ProjectionDomain,
   type ProjectionMaterializer,
   type ProjectionRowOp,
-} from "../replication/ProjectionMaterializer.ts"
+} from "../replication/projection/ProjectionMaterializer.ts"
+import { ProjectionControls } from "../replication/projection/ProjectionSchema.ts"
 import {
   CharacterRow,
   OutfitRow,
@@ -22,6 +23,7 @@ import {
 import {
   CharacterProjectionKey,
   CharacterProjectionTable,
+  CharacterProjectionVersion,
   applyCharacterPresence,
   type CharacterPresence,
   type CharacterProjectionPayload,
@@ -65,7 +67,10 @@ const outfitRow = (
   payload,
 })
 
-type CharacterDomain = ProjectionDomain<CharacterProjectionRow>
+type CharacterDomain = ProjectionDomain<
+  typeof CharacterProjectionVersion,
+  CharacterProjectionRow
+>
 
 /**
  * Native EventRow adapter for one character journal. Character presence folds
@@ -74,9 +79,10 @@ type CharacterDomain = ProjectionDomain<CharacterProjectionRow>
  * Outfits use their declared native key, `OutfitRow.keyOf`, as the physical row
  * key. A patch never creates a row.
  */
-export const CharacterProjectionDomain: CharacterDomain = {
+export const CharacterProjectionDomain: CharacterDomain = Projection.make({
+  version: CharacterProjectionVersion,
   schemaVersion: 1,
-  table: CharacterProjectionTable.tableName,
+  table: CharacterProjectionTable,
   isRelevant: (entry) =>
     entry.event === CharacterRow.tag || entry.event === OutfitRow.tag,
   keyOf: (row) => row.rowKey,
@@ -193,55 +199,7 @@ export const CharacterProjectionDomain: CharacterDomain = {
       }
       return ops
     }),
-  readRows: (qb, namespace) =>
-    qb
-      .from(CharacterProjectionTable.tableName)
-      .select("byNamespace")
-      .equals(namespace)
-      .pipe(
-        Effect.mapError(
-          (cause) => new ProjectionError({ operation: "read", cause }),
-        ),
-      ),
-  readRow: (qb, namespace, key) =>
-    qb
-      .from(CharacterProjectionTable.tableName)
-      .select()
-      .equals([namespace, key])
-      .pipe(
-        Effect.mapBoth({
-          onSuccess: (rows) => rows[0],
-          onFailure: (cause) =>
-            new ProjectionError({ operation: "read", cause }),
-        }),
-      ),
-  clearRows: (qb, namespace) =>
-    qb
-      .from(CharacterProjectionTable.tableName)
-      .delete("byNamespace")
-      .equals(namespace)
-      .pipe(
-        Effect.mapError(
-          (cause) => new ProjectionError({ operation: "rebuild", cause }),
-        ),
-      ),
-  writeRows: (qb, namespace, changes) =>
-    Effect.forEach(
-      changes,
-      (change) =>
-        change._tag === "upsert"
-          ? qb.from(CharacterProjectionTable.tableName).upsert(change.row)
-          : qb
-              .from(CharacterProjectionTable.tableName)
-              .delete()
-              .equals([namespace, change.key]),
-      { discard: true },
-    ).pipe(
-      Effect.mapError(
-        (cause) => new ProjectionError({ operation: "apply", cause }),
-      ),
-    ),
-}
+})
 
 /**
  * The character vertical on top of the account-scoped materialization seam.
@@ -250,7 +208,7 @@ export const CharacterProjectionDomain: CharacterDomain = {
  * projection database, so this seam never needs an ambient account token.
  */
 export const makeCharacterProjection = (options: {
-  readonly owner: AccountProjection<typeof AccountProjectionVersion>
+  readonly owner: AccountProjection<typeof CharacterProjectionVersion>
   readonly journal: EventJournal.EventJournal["Service"]
   readonly characterId: string
 }): Effect.Effect<
@@ -265,5 +223,6 @@ export const makeCharacterProjection = (options: {
       parse: characterIdFromStoreId,
       resourceKey: options.characterId,
     },
+    controls: ProjectionControls,
     domain: CharacterProjectionDomain,
   })

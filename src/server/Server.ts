@@ -4,9 +4,9 @@ import { SqlEventLogServerUnencrypted } from "effect/eventlog"
 import { HttpRouter } from "effect/http"
 import * as Layer from "effect/Layer"
 import { RpcSerialization } from "effect/rpc"
+import * as AppServer from "../app/AppServer.ts"
 import * as Auth from "../auth/Auth.ts"
-import * as SyncServer from "../replication/SyncServer.ts"
-import * as ApplicationReplicaServer from "./ApplicationReplicaServer.ts"
+import * as SyncServer from "../replication/server/SyncServer.ts"
 import * as Database from "./db/Database.ts"
 import { corsLayer, HttpRoutes, SYNC_PATH } from "./Http.ts"
 import * as SessionRpc from "./SessionRpc.ts"
@@ -23,7 +23,7 @@ export const layer = (options: {
     Layer.provideMerge(Database.layerFile(options.filename)),
   )
   const sessionRpc = SessionRpc.layer.pipe(Layer.provideMerge(shared))
-  const eventLogRpc = ApplicationReplicaServer.layer.pipe(
+  const eventLogRpc = AppServer.layer.pipe(
     Layer.provide([
       EventLogStorage,
       SyncServer.layerProtocolWebSocket({ path: SYNC_PATH }).pipe(

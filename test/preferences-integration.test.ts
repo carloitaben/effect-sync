@@ -11,10 +11,10 @@ import {
   userPreferenceDefaults,
   WritePreference,
 } from "../src/preferences/Preferences.ts"
+import * as PreferencesReplica from "../src/preferences/PreferencesReplica.ts"
 import * as BrowserReplica from "../src/replication/BrowserReplica.ts"
 import * as ReplicaAtom from "../src/replication/ReplicaAtom.ts"
 import type { ReplicaPlatform } from "../src/replication/ReplicaPlatform.ts"
-import * as PreferencesReplica from "../src/sync/PreferencesReplica.ts"
 import {
   check,
   eventually,

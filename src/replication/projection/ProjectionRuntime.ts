@@ -6,9 +6,9 @@ import * as Layer from "effect/Layer"
 import * as PubSub from "effect/PubSub"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
-import { makeJournalHintStream } from "../sync/JournalHints.ts"
-import type { AccountProjection } from "./AccountProjection.ts"
-import type { AccountProjectionVersion } from "./AccountProjectionSchema.ts"
+import type { ProjectionSession } from "../browser/AccountProjection.ts"
+import { makeJournalHintStream } from "../browser/JournalHints.ts"
+import type { ReplicaPlatform } from "../ReplicaPlatform.ts"
 import {
   ProjectionBindingError,
   ProjectionError,
@@ -16,7 +16,6 @@ import {
   type ProjectionFailure,
   type ProjectionMaterializer,
 } from "./ProjectionMaterializer.ts"
-import type { ReplicaPlatform } from "./ReplicaPlatform.ts"
 
 export type ProjectionRuntimeFailure =
   | ProjectionFailure
@@ -59,19 +58,19 @@ const asProjectionFailure = (
  * coarse change stream. Vertical-specific adapters supply only the relation
  * between the logical journal and their materializer.
  */
-export const makeProjectionRuntime = <Row>(options: {
+export const makeProjectionRuntime = <Row, R = never>(options: {
   /** Failure log label; no behavior depends on it. */
   readonly label: string
-  readonly owner: AccountProjection<typeof AccountProjectionVersion>
+  readonly owner: ProjectionSession
   readonly platform: ReplicaPlatform
   readonly journalDatabase: string
   readonly makeMaterializer: (
     journal: EventJournal.EventJournal["Service"],
-  ) => Effect.Effect<ProjectionMaterializer<Row>, ProjectionBindingError>
+  ) => Effect.Effect<ProjectionMaterializer<Row>, ProjectionBindingError, R>
 }): Effect.Effect<
   ProjectionRuntimeShape<Row>,
   ProjectionRuntimeFailure,
-  Scope.Scope
+  Scope.Scope | R
 > =>
   Effect.gen(function* () {
     const scope = yield* Effect.scope
@@ -97,7 +96,13 @@ export const makeProjectionRuntime = <Row>(options: {
       const journal = Context.get(context, EventJournal.EventJournal)
       return yield* options.makeMaterializer(journal)
     }).pipe(Effect.mapError(asProjectionFailure))
-    const getMaterializer = yield* Effect.cached(acquireMaterializer)
+    // Resolve the materializer's environment once, at construction. The cached
+    // acquisition is environment-free, so reads and rebuilds never re-require
+    // a service the composition already supplied.
+    const environment = yield* Effect.context<R>()
+    const getMaterializer = yield* Effect.cached(
+      acquireMaterializer.pipe(Effect.provide(environment)),
+    )
 
     // Warm the owner before the materializer takes the journal lock, so a slow
     // first IndexedDB open is not held under the cross-tab journal lock.

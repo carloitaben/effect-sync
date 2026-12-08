@@ -1,5 +1,6 @@
 import { IndexedDbTable } from "@effect/platform-browser"
 import * as Schema from "effect/Schema"
+import { projectionVersion } from "../replication/projection/ProjectionSchema.ts"
 import {
   UserPreferenceSetting,
   userPreferenceDefaults,
@@ -29,6 +30,15 @@ export const PreferenceProjectionTable = IndexedDbTable.make({
 export type PreferenceProjectionRow = Schema.Schema.Type<
   typeof PreferenceProjectionTable.tableSchema
 >
+
+/**
+ * The native version this resource materializes into: its own table plus the
+ * shared projection control tables. The application composes the physical
+ * database from these tables; the domain never imports that composition.
+ */
+export const PreferenceProjectionVersion = projectionVersion(
+  PreferenceProjectionTable,
+)
 
 /**
  * Merge the persisted explicit assignments over the *current* defaults on every

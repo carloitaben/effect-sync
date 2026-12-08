@@ -3,9 +3,9 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Queue from "effect/Queue"
 import * as SubscriptionRef from "effect/SubscriptionRef"
+import type { SyncState } from "../src/character/CharacterReplica.ts"
 import { makeClientDirectory } from "../src/directory/Client.ts"
 import * as DirectoryRuntime from "../src/directory/Runtime.ts"
-import type { SyncState } from "../src/sync/CharacterReplica.ts"
 import {
   makeTestCache,
   snapshotOf,

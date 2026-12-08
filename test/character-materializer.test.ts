@@ -16,6 +16,7 @@ import {
   makeCharacterProjection,
 } from "../src/character/CharacterMaterializer.ts"
 import {
+  CharacterProjectionVersion,
   characterPresenceOf,
   outfitsOf,
   resolveCharacter,
@@ -28,7 +29,8 @@ import {
   makeProjectionMaterializer,
   type ProjectionDomain,
   type ProjectionMaterializer,
-} from "../src/replication/ProjectionMaterializer.ts"
+} from "../src/replication/projection/ProjectionMaterializer.ts"
+import { ProjectionControls } from "../src/replication/projection/ProjectionSchema.ts"
 import {
   type CharacterOracle,
   type OraclePresence,
@@ -111,7 +113,10 @@ const sortedIds = (entries: ReadonlyArray<{ readonly idString: string }>) =>
 const gatedDomain = (
   entered: Deferred.Deferred<void>,
   release: Deferred.Deferred<void>,
-): ProjectionDomain<CharacterProjectionRow> => {
+): ProjectionDomain<
+  typeof CharacterProjectionVersion,
+  CharacterProjectionRow
+> => {
   let first = true
   return {
     ...CharacterProjectionDomain,
@@ -628,6 +633,7 @@ describe("character projection materializer", () => {
               parse: characterIdFromStoreId,
               resourceKey: characterId,
             },
+            controls: ProjectionControls,
             domain: CharacterProjectionDomain,
           }),
         )
@@ -663,6 +669,7 @@ describe("character projection materializer", () => {
           journal: journalA,
           storeId,
           binding: { parse: characterIdFromStoreId, resourceKey: characterId },
+          controls: ProjectionControls,
           domain: CharacterProjectionDomain,
         })
         const b = yield* makeProjectionMaterializer({
@@ -670,6 +677,7 @@ describe("character projection materializer", () => {
           journal: journalB,
           storeId,
           binding: { parse: characterIdFromStoreId, resourceKey: characterId },
+          controls: ProjectionControls,
           domain: gatedDomain(entered, release),
         })
 
@@ -729,6 +737,7 @@ describe("character projection materializer", () => {
               parse: characterIdFromStoreId,
               resourceKey: characterId,
             },
+            controls: ProjectionControls,
             domain: CharacterProjectionDomain,
           })
           const b = yield* makeProjectionMaterializer({
@@ -739,6 +748,7 @@ describe("character projection materializer", () => {
               parse: characterIdFromStoreId,
               resourceKey: characterId,
             },
+            controls: ProjectionControls,
             domain: gatedDomain(entered, release),
           })
 

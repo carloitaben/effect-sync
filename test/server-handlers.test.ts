@@ -5,12 +5,12 @@ import * as Layer from "effect/Layer"
 import * as Result from "effect/Result"
 import * as Schema from "effect/Schema"
 import { expectTypeOf } from "vitest"
+import { layer, layerStore } from "../src/app/AppServer.ts"
 import { CharacterPersistenceError } from "../src/character/Character.ts"
 import {
   CharacterServerHandlers,
   mapPersistenceError,
 } from "../src/character/CharacterServer.ts"
-import { layer, layerStore } from "../src/server/ApplicationReplicaServer.ts"
 import { Database } from "../src/server/db/Database.ts"
 
 it("keeps Database an input to the projection and server layers", () => {

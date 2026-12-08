@@ -1,11 +1,15 @@
-import * as Context from "effect/Context"
-import * as Data from "effect/Data"
 import * as Effect from "effect/Effect"
 import { EventLogMessage } from "effect/eventlog"
 import * as Layer from "effect/Layer"
 import type * as KeyValueStore from "effect/persistence/KeyValueStore"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
+import { DirectoryCacheService } from "../directory/CacheService.ts"
+import * as BrowserReplica from "../replication/BrowserReplica.ts"
+import { replayAll, replayOnly } from "../replication/JournalReplay.ts"
+import * as Mutation from "../replication/Mutation.ts"
+import * as ReplicaRuntime from "../replication/Replica.ts"
+import * as SyncStatus from "../replication/SyncStatus.ts"
 import {
   CharacterCompaction,
   CharacterDefinition,
@@ -13,23 +17,17 @@ import {
   UpdateCharacterDocument,
   WriteCharacter,
   WriteOutfit,
-} from "../character/Character.ts"
-import { CharacterDescriptor } from "../character/CharacterDescriptor.ts"
-import * as Handlers from "../character/CharacterHandlers.ts"
-import { Local, makeLocal } from "../character/CharacterLocal.ts"
-import { characterPresenceOf } from "../character/CharacterProjection.ts"
+} from "./Character.ts"
+import { CharacterDescriptor } from "./CharacterDescriptor.ts"
+import * as Handlers from "./CharacterHandlers.ts"
+import { Local, makeLocal } from "./CharacterLocal.ts"
+import { characterPresenceOf } from "./CharacterProjection.ts"
 import {
   CharacterProjectionRuntime,
   make as makeCharacterProjectionRuntime,
-} from "../character/CharacterProjectionRuntime.ts"
-import { DirectoryCacheService } from "../directory/CacheService.ts"
-import * as BrowserReplica from "../replication/BrowserReplica.ts"
-import { replayAll, replayOnly } from "../replication/JournalReplay.ts"
-import * as Mutation from "../replication/Mutation.ts"
-import * as ReplicaRuntime from "../replication/Replica.ts"
-import * as SyncStatus from "../replication/SyncStatus.ts"
+} from "./CharacterProjectionRuntime.ts"
 
-export { Local } from "../character/CharacterLocal.ts"
+export { Local } from "./CharacterLocal.ts"
 
 export interface ReplicaConfig {
   readonly userId: string
@@ -80,30 +78,6 @@ const memoryLocals = (characterId: string) =>
     }),
   ).pipe(Layer.provideMerge(Handlers.projectionLayer))
 
-/** The account runtime did not supply its shared projection owner. */
-class CharacterProjectionUnavailable extends Data.TaggedError(
-  "CharacterProjectionUnavailable",
-)<{}> {
-  override readonly message =
-    "persistent characters require the account projection owner from the account runtime"
-}
-
-const persistentRuntime = (characterId: string) =>
-  Layer.effect(
-    CharacterProjectionRuntime,
-    Effect.gen(function* () {
-      const bound = yield* BrowserReplica.BoundOwner
-      const projection = bound.account.projection
-      if (projection === undefined)
-        return yield* new CharacterProjectionUnavailable()
-      return yield* makeCharacterProjectionRuntime({
-        characterId,
-        owner: projection,
-        platform: bound.account.platform,
-      })
-    }),
-  )
-
 /**
  * Only structured character/outfit commits await projection materialization.
  * A text-only Yjs document write never scans the structured journal on write.
@@ -111,9 +85,8 @@ const persistentRuntime = (characterId: string) =>
 export const awaitsStructuredMaterialization = (operation: string) =>
   operation === WriteCharacter.name || operation === WriteOutfit.name
 
-const persistentLocals = (characterId: string) => {
-  const runtime = persistentRuntime(characterId)
-  return Layer.effect(
+const persistentLocals = (characterId: string) =>
+  Layer.effect(
     Local,
     Effect.gen(function* () {
       const writer = yield* Mutation.ClientWriter
@@ -156,25 +129,19 @@ const persistentLocals = (characterId: string) => {
             : projection.afterWrite,
       })
     }),
-  ).pipe(
-    Layer.provideMerge(runtime),
-    Layer.flatMap((context) => {
-      const local = Context.get(context, Local)
-      return Layer.merge(
-        Layer.succeedContext(context),
-        Mutation.clientLifecycleLayer({
-          afterApply: () => Effect.void,
-          // Only structured writes await materialization; a text-only
-          // document update never scans the structured journal on write.
-          afterWrite: (operation) =>
-            awaitsStructuredMaterialization(operation)
-              ? local.afterStructuredWrite(operation)
-              : Effect.void,
-        }),
-      )
-    }),
   )
-}
+
+/** Only structured writes await materialization; text updates never scan. */
+const persistentLifecycle = Layer.effect(
+  Mutation.ClientLifecycle,
+  Effect.map(Local, (local) => ({
+    afterApply: () => Effect.void,
+    afterWrite: (operation) =>
+      awaitsStructuredMaterialization(operation)
+        ? local.afterStructuredWrite(operation)
+        : Effect.void,
+  })),
+)
 
 export const owner = <E, R>(
   account: Layer.Layer<BrowserReplica.Owner, E, R>,
@@ -233,14 +200,24 @@ export const layer = <E, R>(
   owner: Layer.Layer<BrowserReplica.BoundOwner, E, R>,
   characterId: string,
 ) =>
-  BrowserReplica.layer(owner, {
+  BrowserReplica.persistent(owner, {
     name: "character",
     definition: CharacterDefinition,
-    locals: persistentLocals(characterId),
+    runtime: {
+      service: CharacterProjectionRuntime,
+      make: ({ owner, platform }) =>
+        makeCharacterProjectionRuntime({
+          characterId,
+          owner,
+          platform,
+        }),
+    },
     handlers: Layer.merge(
       Handlers.persistentMutationLayer,
       Handlers.persistentQueryLayer,
     ),
+    locals: persistentLocals(characterId),
+    lifecycle: persistentLifecycle,
     changes: Handlers.persistentChanges,
     // Structured rows and outfits live in the durable projection; only Yjs
     // document updates are volatile per tab.

@@ -1,5 +1,6 @@
 import { IndexedDbTable } from "@effect/platform-browser"
 import * as Schema from "effect/Schema"
+import { projectionVersion } from "../replication/projection/ProjectionSchema.ts"
 import { Character } from "./Character.ts"
 import { Outfit } from "./Outfit.ts"
 
@@ -147,6 +148,15 @@ export const CharacterProjectionTable = IndexedDbTable.make({
 export type CharacterProjectionRow = Schema.Schema.Type<
   typeof CharacterProjectionTable.tableSchema
 >
+
+/**
+ * The native version this resource materializes into: its own table plus the
+ * shared projection control tables. The application composes the physical
+ * database from these tables; the domain never imports that composition.
+ */
+export const CharacterProjectionVersion = projectionVersion(
+  CharacterProjectionTable,
+)
 
 /** The journal-derived presence among a namespace's rows, if any. */
 export const characterPresenceOf = (
