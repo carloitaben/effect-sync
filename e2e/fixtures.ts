@@ -1,5 +1,11 @@
 import { type ChildProcess, execFileSync, spawn } from "node:child_process"
-import { appendFileSync, closeSync, mkdtempSync, openSync } from "node:fs"
+import {
+  appendFileSync,
+  closeSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+} from "node:fs"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -337,7 +343,9 @@ export const openInContext = async (
     await page.getByRole("button", { name: "Sign in" }).click()
   }
   await expect(page.getByTestId("name")).toHaveValue(/.+/)
-  await expect(page.getByTestId("sync-label")).toHaveText("synchronized")
+  await expect(page.getByTestId("sync-label")).toHaveText(
+    "connected, no pending uploads",
+  )
   return page
 }
 
@@ -350,16 +358,33 @@ export const test = base.extend<{ server: SyncServer }>({
     // Each worker has its own Browser and runs one test at a time. Preserve
     // contexts owned by worker fixtures or earlier tests.
     const existingContexts = new Set(browser.contexts())
-    const server = await SyncServer.create(
-      process.env.E2E_CAPTURE_SERVER_LOGS === "1"
-        ? testInfo.outputPath("sync-server.log")
-        : undefined,
-      {
+    const serverLogPath = testInfo.outputPath("sync-server.log")
+    const startupLogPath = `${serverLogPath}.startup.jsonl`
+    const attachDiagnostics = async () => {
+      for (const [name, path, contentType] of [
+        ["sync-server.log", serverLogPath, "text/plain"],
+        ["sync-server-startup.jsonl", startupLogPath, "application/jsonl"],
+      ] as const) {
+        try {
+          const bytes = readFileSync(path)
+          const tail = bytes.subarray(Math.max(0, bytes.length - 64 * 1024))
+          await testInfo.attach(name, { body: tail, contentType })
+        } catch (error) {
+          if (errorCode(error) !== "ENOENT") throw error
+        }
+      }
+    }
+    let server: SyncServer
+    try {
+      server = await SyncServer.create(serverLogPath, {
         testTitle: testInfo.title,
         workerIndex: testInfo.workerIndex,
         retry: testInfo.retry,
-      },
-    )
+      })
+    } catch (error) {
+      await attachDiagnostics()
+      throw error
+    }
     try {
       await use(server)
     } finally {
@@ -376,6 +401,8 @@ export const test = base.extend<{ server: SyncServer }>({
         )
       } finally {
         await server.stop()
+        if (testInfo.status !== testInfo.expectedStatus)
+          await attachDiagnostics()
       }
     }
   },

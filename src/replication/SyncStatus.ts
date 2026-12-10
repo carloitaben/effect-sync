@@ -20,7 +20,6 @@ export interface SyncState {
   readonly wantsOnline: boolean
   readonly connection: Connection
   readonly pending: number | undefined
-  readonly lastSyncAt: number | undefined
   readonly lastProgressAt: number | undefined
 }
 
@@ -84,7 +83,6 @@ export const make = Effect.fn("SyncStatus.make")(function* (
     wantsOnline: true,
     connection: "disconnected",
     pending: undefined,
-    lastSyncAt: undefined,
     lastProgressAt: undefined,
   })
   const diagnostics = options.diagnostics
@@ -245,15 +243,13 @@ export const make = Effect.fn("SyncStatus.make")(function* (
     if (pending === undefined || seenRevision !== revision) return
     const now = Date.now()
     yield* SubscriptionRef.update(sync, (value) => {
-      const synced = value.connection === "connected" && pending === 0
       const progressed =
-        value.pending === undefined || pending < value.pending || pending === 0
-      if (value.pending === pending && !synced && !progressed) return value
+        pending > 0 && (value.pending === undefined || pending < value.pending)
+      if (value.pending === pending) return value
       return {
         ...value,
         pending,
         lastProgressAt: progressed ? now : value.lastProgressAt,
-        lastSyncAt: synced ? now : value.lastSyncAt,
       }
     })
   }).pipe(

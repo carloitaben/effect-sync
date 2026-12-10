@@ -19,7 +19,7 @@ import {
  * explicit preference assignments. This is a fresh local demo, so there is one
  * initial schema with no previous version to upgrade from.
  */
-export const AppProjectionVersion = IndexedDbVersion.make(
+const initialAppProjectionVersion = IndexedDbVersion.make(
   BookmarkProjectionTable,
   ProjectionProgressTable,
   ProjectionMetaTable,
@@ -28,15 +28,8 @@ export const AppProjectionVersion = IndexedDbVersion.make(
   PreferenceProjectionTable,
 )
 
-/**
- * All stores and indexes are created explicitly in the initial migration.
- * IndexedDB declares nothing by itself, so every table must be mirrored here.
- * A derived database left over from an older local schema is not migrated,
- * upgraded, or auto-cleared: a developer deletes it manually and the fresh
- * schema recreates the stores on the next open (see `PLAN.md`).
- */
-export const AppProjectionSchema = IndexedDbDatabase.make(
-  AppProjectionVersion,
+const initialAppProjectionSchema = IndexedDbDatabase.make(
+  initialAppProjectionVersion,
   (api) =>
     Effect.gen(function* () {
       yield* api.createObjectStore(BookmarkProjectionTable.tableName)
@@ -50,6 +43,23 @@ export const AppProjectionSchema = IndexedDbDatabase.make(
       yield* api.createObjectStore(PreferenceProjectionTable.tableName)
       yield* api.createIndex(PreferenceProjectionTable.tableName, "byNamespace")
     }),
+)
+
+// Physical version 2 fences binaries that predate automatic schema upgrades.
+// The migration intentionally preserves all stores, including the directory
+// cache, which is not derived from the account journal.
+export const AppProjectionVersion = IndexedDbVersion.make(
+  BookmarkProjectionTable,
+  ProjectionProgressTable,
+  ProjectionMetaTable,
+  CharacterProjectionTable,
+  DirectoryCacheTable,
+  PreferenceProjectionTable,
+)
+
+export const AppProjectionSchema = initialAppProjectionSchema.add(
+  AppProjectionVersion,
+  () => Effect.void,
 )
 
 /**

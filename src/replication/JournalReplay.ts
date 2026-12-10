@@ -11,6 +11,33 @@ export const decodeRemoteId = Schema.decodeEffect(
   Schema.Uint8ArrayFromBase64.pipe(Schema.decodeTo(EventJournal.RemoteId)),
 )
 
+/**
+ * Snapshot-local lookup for the later entries sharing an event and primary
+ * key. Buckets retain source order; native Entry.Order remains authoritative.
+ */
+export const makeConflictIndex = (
+  entries: ReadonlyArray<EventJournal.Entry>,
+) => {
+  const byEvent = new Map<string, Map<string, Array<EventJournal.Entry>>>()
+  for (const entry of entries) {
+    let byPrimaryKey = byEvent.get(entry.event)
+    if (byPrimaryKey === undefined) {
+      byPrimaryKey = new Map()
+      byEvent.set(entry.event, byPrimaryKey)
+    }
+    let bucket = byPrimaryKey.get(entry.primaryKey)
+    if (bucket === undefined) {
+      bucket = []
+      byPrimaryKey.set(entry.primaryKey, bucket)
+    }
+    bucket.push(entry)
+  }
+  return (entry: EventJournal.Entry) =>
+    (byEvent.get(entry.event)?.get(entry.primaryKey) ?? []).filter(
+      (candidate) => EventJournal.Entry.Order(candidate, entry) > 0,
+    )
+}
+
 export const conflictsFor = (
   entries: ReadonlyArray<EventJournal.Entry>,
   entry: EventJournal.Entry,
@@ -129,27 +156,40 @@ export const makeJournalReplay = <ReplayError>(
       const all = yield* journal.entries
       const entries = ordered(all)
       const missing = entries.filter((entry) => !applied.has(entry))
-      yield* Effect.forEach(
-        missing,
-        (entry) =>
-          replay(entry, conflictsFor(entries, entry)).pipe(
-            Effect.andThen(applied.mark(entry)),
-          ),
-        { discard: true },
-      )
+      if (missing.length > 0) {
+        const conflicts =
+          missing.length === 1
+            ? (entry: EventJournal.Entry) => conflictsFor(entries, entry)
+            : makeConflictIndex(entries)
+        yield* Effect.forEach(
+          missing,
+          (entry) =>
+            replay(entry, conflicts(entry)).pipe(
+              Effect.andThen(applied.mark(entry)),
+            ),
+          { discard: true },
+        )
+      }
       if (onRefresh !== undefined) yield* onRefresh(all)
     }).pipe(serialize)
 
     const initialSelected = ordered(allEntries)
+    let conflicts: ReturnType<typeof makeConflictIndex> | undefined
     const coldEntries = yield* compactForColdReplay(initialSelected, compactors)
+    const coldConflictLookups = coldEntries.filter((entry) =>
+      compactors?.has(entry.event),
+    )
+    const coldConflicts =
+      coldConflictLookups.length === 1
+        ? (entry: EventJournal.Entry) => conflictsFor(initialSelected, entry)
+        : (entry: EventJournal.Entry) =>
+            (conflicts ??= makeConflictIndex(initialSelected))(entry)
     yield* Effect.forEach(
       coldEntries,
       (entry) =>
         replay(
           entry,
-          compactors?.has(entry.event)
-            ? conflictsFor(initialSelected, entry)
-            : [],
+          compactors?.has(entry.event) ? coldConflicts(entry) : [],
           true,
         ),
       {

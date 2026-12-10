@@ -27,7 +27,9 @@ const openPreferences = async (
 ) => {
   const page = await openInContext(context, server, user)
   await expect(page.getByTestId("preferences-settings")).toBeVisible()
-  await expect(page.getByTestId("sync-label")).toHaveText("synchronized")
+  await expect(page.getByTestId("sync-label")).toHaveText(
+    "connected, no pending uploads",
+  )
   return page
 }
 
@@ -438,8 +440,12 @@ test("character and preferences remotes share one account WebSocket", async ({
       await expect(first.getByTestId("name")).toHaveValue("Offline fox")
       await expect(preference(first, "showMatureContent")).toBeChecked()
     })
-    await expect(first.getByTestId("sync-label")).toHaveText("synchronized")
-    await expect(peer.getByTestId("sync-label")).toHaveText("synchronized")
+    await expect(first.getByTestId("sync-label")).toHaveText(
+      "connected, no pending uploads",
+    )
+    await expect(peer.getByTestId("sync-label")).toHaveText(
+      "connected, no pending uploads",
+    )
     await expect
       .poll(async () => (await eventLogSocketStats(first)).active)
       .toBe(1)

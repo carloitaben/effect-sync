@@ -317,6 +317,92 @@ describe("CharacterCompaction", () => {
   )
 
   it.live(
+    "merges large histories in bounded batches without changing replay",
+    () =>
+      Effect.gen(function* () {
+        const doc = new Y.Doc()
+        const updates: Array<Uint8Array> = []
+        doc.on("update", (update: Uint8Array) => updates.push(update))
+        for (let index = 0; index < 4_097; index++) {
+          doc.getText("bio").insert(doc.getText("bio").length, "x")
+        }
+        const sourceUpdates = [...updates, updates[0]!, updates[1]!]
+        const source = sourceUpdates.map((update, index) =>
+          entry(
+            index + 100,
+            "CharacterDocumentUpdated.v1",
+            "fox",
+            encodeDocument({ characterId: "fox", update }),
+          ),
+        )
+        const { registry } = yield* compact(
+          CharacterDocumentCompaction,
+          [],
+          () => "",
+        )
+        const compactor = registry.compactors.get("CharacterDocumentUpdated.v1")
+        const kept: Array<EventJournal.Entry> = []
+        yield* compactor!.effect({
+          entries: source,
+          write: (item) => Effect.sync(() => kept.push(item)),
+        })
+        expect(kept).toHaveLength(1)
+        const decoded = yield* Schema.decodeUnknownEffect(
+          SchemaBinary.toCodec(CharacterDocumentUpdated),
+        )(kept[0]!.payload)
+        const rawReplay = new Y.Doc()
+        const mergedReplay = new Y.Doc()
+        for (const update of sourceUpdates) Y.applyUpdate(rawReplay, update)
+        Y.applyUpdate(mergedReplay, decoded.update)
+        expect(mergedReplay.getText("bio").toJSON()).toBe(
+          rawReplay.getText("bio").toJSON(),
+        )
+        expect([...Y.encodeStateVector(mergedReplay)]).toEqual([
+          ...Y.encodeStateVector(rawReplay),
+        ])
+        expect(source).toHaveLength(4_099)
+        expect(kept[0]?.idString).not.toBe(source[0]?.idString)
+        doc.destroy()
+        rawReplay.destroy()
+        mergedReplay.destroy()
+      }),
+  )
+
+  it.live("forwards the full history when a later merge batch is invalid", () =>
+    Effect.gen(function* () {
+      const doc = new Y.Doc()
+      doc.getText("bio").insert(0, "valid")
+      const update = Y.encodeStateAsUpdate(doc)
+      const validPayload = encodeDocument({ characterId: "fox", update })
+      const invalidPayload = encodeDocument({
+        characterId: "fox",
+        update: new Uint8Array([0xff, 0x00]),
+      })
+      const source = Array.from({ length: 130 }, (_, index) =>
+        entry(
+          index + 10_000,
+          "CharacterDocumentUpdated.v1",
+          "fox",
+          index === 129 ? invalidPayload : validPayload,
+        ),
+      )
+      const { registry } = yield* compact(
+        CharacterDocumentCompaction,
+        [],
+        () => "",
+      )
+      const compactor = registry.compactors.get("CharacterDocumentUpdated.v1")
+      const kept: Array<EventJournal.Entry> = []
+      yield* compactor!.effect({
+        entries: source,
+        write: (item) => Effect.sync(() => kept.push(item)),
+      })
+      expect(kept).toEqual(source)
+      doc.destroy()
+    }),
+  )
+
+  it.live(
     "resolves missing Yjs dependencies and keeps character keys separate",
     () =>
       Effect.gen(function* () {

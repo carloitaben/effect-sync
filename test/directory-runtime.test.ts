@@ -115,9 +115,13 @@ describe("directory runtime lifecycle", () => {
             )
             yield* eventually(check(() => expect(fetchStub).toHaveBeenCalled()))
             expect(journalOpens).toBe(0)
-            expect(
-              (yield* SubscriptionRef.get(runtime.service.state)).rows,
-            ).toEqual([fox])
+            yield* eventually(
+              SubscriptionRef.get(runtime.service.state).pipe(
+                Effect.flatMap((state) =>
+                  check(() => expect(state.rows).toEqual([fox])),
+                ),
+              ),
+            )
 
             visibility = "hidden"
             document.dispatchEvent(new Event("visibilitychange"))
