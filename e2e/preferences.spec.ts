@@ -1,12 +1,12 @@
 import type { BrowserContext, Page } from "@playwright/test"
 import * as SchemaBinary from "effect/encoding/SchemaBinary"
 import * as Schema from "effect/Schema"
+import { accountJournalDatabase } from "../src/app/AppRuntime.ts"
 import {
   type UserPreferenceSetting,
   UserPreferenceAssignment,
   preferencesJournalDatabaseFor,
 } from "../src/preferences/Preferences.ts"
-import { accountJournalDatabase } from "../src/sync/ReplicaRuntime.ts"
 import { expect, openInContext, test, type SyncServer } from "./fixtures.ts"
 
 declare global {

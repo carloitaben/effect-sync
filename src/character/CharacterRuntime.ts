@@ -5,8 +5,15 @@ import * as AsyncResult from "effect/reactivity/AsyncResult"
 import * as Atom from "effect/reactivity/Atom"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
+import type { DirectoryCacheService } from "../directory/CacheService.ts"
+import { bootstrapCandidate } from "../directory/Client.ts"
+import * as DirectoryRuntime from "../directory/Runtime.ts"
+import { ProjectionDatabase } from "../replication/browser/AccountProjection.ts"
+import * as BrowserReplica from "../replication/BrowserReplica.ts"
+import * as ReplicaAtom from "../replication/ReplicaAtom.ts"
 import {
   type Character,
+  CharacterDefinition,
   ListOutfits,
   OutfitRow,
   ReadCharacter,
@@ -15,27 +22,23 @@ import {
   storeIdFor,
   WriteCharacter,
   WriteOutfit,
-} from "../character/Character.ts"
-import { CharacterProjectionRuntime } from "../character/CharacterProjectionRuntime.ts"
-import type { Outfit } from "../character/Outfit.ts"
-import type { DirectoryCacheService } from "../directory/CacheService.ts"
-import { bootstrapCandidate } from "../directory/Client.ts"
-import * as DirectoryRuntime from "../directory/Runtime.ts"
-import * as BrowserReplica from "../replication/BrowserReplica.ts"
-import * as ReplicaAtom from "../replication/ReplicaAtom.ts"
+} from "./Character.ts"
+import { CharacterProjection } from "./CharacterProjection.ts"
 import * as CharacterReplica from "./CharacterReplica.ts"
+import type { Outfit } from "./Outfit.ts"
 
 const makeGraph = <E, CE>(
   owner: Layer.Layer<BrowserReplica.Owner, E>,
   characterId: string,
   viewOwner: () => Atom.Atom<unknown>,
   cache: Layer.Layer<DirectoryCacheService, CE, never>,
+  capability: Layer.Layer<ProjectionDatabase, never, never>,
 ) =>
   ReplicaAtom.make(
     CharacterReplica.layer(
       CharacterReplica.owner(owner, characterId),
       characterId,
-    ).pipe(Layer.provide(cache)),
+    ).pipe(Layer.provide(cache), Layer.provide(capability)),
     { owner: viewOwner },
   )
 
@@ -43,19 +46,12 @@ const makeViews = <E, CE>(
   graph: ReturnType<typeof makeGraph<E, CE>>,
   characterId: string,
 ) => {
-  const space = storeIdFor(characterId)
-  const readOutfit = graph.query(space, ReadOutfit)
+  const bound = graph.bind(storeIdFor(characterId), CharacterDefinition)
   return {
-    character: graph.query(space, ReadCharacter)(undefined),
-    characterInitialized: graph.query(
-      space,
-      ReadCharacterInitialized,
-    )(undefined),
-    outfits: graph
-      .query(
-        space,
-        ListOutfits,
-      )(undefined)
+    character: bound.query(ReadCharacter)(undefined),
+    characterInitialized: bound.query(ReadCharacterInitialized)(undefined),
+    outfits: bound
+      .query(ListOutfits)(undefined)
       .pipe(
         Atom.map(
           AsyncResult.map(
@@ -63,7 +59,9 @@ const makeViews = <E, CE>(
           ),
         ),
       ),
-    outfit: Atom.family((id: Outfit["id"]) => readOutfit({ characterId, id })),
+    outfit: Atom.family((id: Outfit["id"]) =>
+      bound.query(ReadOutfit)({ characterId, id }),
+    ),
     docStats: graph.view(
       graph.runtime.atom(
         Stream.unwrap(
@@ -91,15 +89,13 @@ const makeViews = <E, CE>(
         ),
       ),
     ),
-    writeCharacter: graph.mutation(space, WriteCharacter, () =>
+    writeCharacter: bound.mutation(WriteCharacter, () =>
       CharacterReplica.Local.use((local) => local.recordScalarCommit),
     ),
-    writeOutfit: graph.mutation(space, WriteOutfit),
+    writeOutfit: bound.mutation(WriteOutfit),
     /** Local derived-row rebuild; never a journal mutation or document reset. */
     rebuildProjection: graph.runtime.fn<void>()(() =>
-      CharacterProjectionRuntime.use((runtime) => runtime.rebuild).pipe(
-        Effect.asVoid,
-      ),
+      CharacterProjection.rebuild.pipe(Effect.asVoid),
     ),
   }
 }
@@ -131,6 +127,7 @@ export const makeAtom = <E, DE, CE>(
   options: {
     readonly owner: Layer.Layer<BrowserReplica.Owner, E>
     readonly cache: Layer.Layer<DirectoryCacheService, CE, never>
+    readonly capability: Layer.Layer<ProjectionDatabase, never, never>
     readonly directory: Atom.Atom<
       AsyncResult.AsyncResult<DirectoryRuntime.DirectoryRuntime, DE>
     >
@@ -145,6 +142,7 @@ export const makeAtom = <E, DE, CE>(
     characterId,
     (): Atom.Atom<unknown> => replica,
     options.cache,
+    options.capability,
   )
   const views = makeViews(graph, characterId)
   const replica = graph.runtime

@@ -17,14 +17,14 @@ import * as RpcGroup from "effect/rpc/RpcGroup"
 import * as RpcSerialization from "effect/rpc/RpcSerialization"
 import * as Stream from "effect/Stream"
 import * as AuthClient from "../auth/Client.ts"
+import { ServerApiFailure, request } from "../auth/serverApi.ts"
 import * as SessionRpc from "../auth/SessionRpc.ts"
+import { makeJournalHintPoster } from "../replication/browser/JournalHints.ts"
 import {
   IdentityLockUnavailable,
   replicaAddressForDatabase,
 } from "../replication/ReplicaPlatform.ts"
 import type { AccountReplicaPlatform } from "../replication/ReplicaPlatform.ts"
-import { makeJournalHintPoster } from "./JournalHints.ts"
-import { ServerApiFailure, request } from "./serverApi.ts"
 
 const toRpcClientError = (cause: unknown) =>
   cause instanceof RpcClientError
@@ -332,17 +332,11 @@ const decorateJournal = (
     }),
   ).pipe(Layer.provide(EventJournal.layerIndexedDb({ database })))
 
-/** Read-only directory access uses the same native stores without replica startup side effects. */
-export const localProjection = {
-  persistent: BrowserKeyValueStore.layerLocalStorage,
-  journal: (database: string) => EventJournal.layerIndexedDb({ database }),
-}
-
 export const make = (serverUrl: string): AccountReplicaPlatform => ({
   resolveAddress: replicaAddressForDatabase,
   recoveryHints,
   withIdentityLock,
-  directoryJournal: localProjection.journal,
+  directoryJournal: (database) => EventJournal.layerIndexedDb({ database }),
   journal: (database) => decorateJournal(database),
   protocol: (hooks) =>
     RpcClient.layerProtocolSocket({ retryTransientErrors: true }).pipe(

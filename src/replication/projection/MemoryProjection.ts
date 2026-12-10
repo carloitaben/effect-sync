@@ -1,27 +1,6 @@
 import * as Effect from "effect/Effect"
-import { EventRow } from "effect/eventlog"
-import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
-
-/**
- * Native EventRow handler for journal-only replicas. EventRow still decodes
- * and resolves operations; accepted operations intentionally have no projection.
- */
-export const journalOnlyHandler = <
-  Tag extends string,
-  Fields extends Schema.Struct.Fields,
-  Key extends keyof Fields & string,
-  Error extends Schema.Top,
-  KeySchema extends Schema.Constraint,
->(
-  row: EventRow.EventRow<Tag, Fields, Key, Error, KeySchema>,
-) =>
-  EventRow.handler(row, {
-    set: () => Effect.void,
-    patch: () => Effect.void,
-    remove: () => Effect.void,
-  })
 
 export interface RowProjectionView<Row, Key> {
   readonly get: (key: Key) => Effect.Effect<Row | undefined>

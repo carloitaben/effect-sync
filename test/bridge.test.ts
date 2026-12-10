@@ -5,7 +5,7 @@ import * as Scope from "effect/Scope"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import * as fc from "fast-check"
 import * as Y from "yjs"
-import * as Bridge from "../src/sync/YjsEventLogBridge.ts"
+import * as Bridge from "../src/character/YjsEventLogBridge.ts"
 import { check, eventually } from "./harness.ts"
 
 describe("YjsEventLogBridge", () => {

@@ -119,6 +119,26 @@ const checkGraphTypes = () => {
   expectTypeOf<Parameters<typeof write.write>[1]>().toEqualTypeOf<
     typeof BookmarkRow.payload.Type | typeof Atom.Reset | typeof Atom.Interrupt
   >()
+  // The native write returns `EventJournal.EventJournalError`; the command atom
+  // must expose it instead of narrowing it away.
+  expectTypeOf<
+    ReplicaAtom.CommandError<typeof WriteBookmark, BuildError>
+  >().toEqualTypeOf<
+    | BuildError
+    | BrowserReplica.UnknownSpace
+    | BrowserReplica.UnknownOperation
+    | Mutation.Rejection<typeof WriteBookmark>
+    | EventJournal.EventJournalError
+  >()
+  expectTypeOf<typeof write>().toEqualTypeOf<
+    Atom.Writable<
+      AsyncResult.AsyncResult<
+        Mutation.Success<typeof WriteBookmark>,
+        ReplicaAtom.CommandError<typeof WriteBookmark, BuildError>
+      >,
+      Mutation.Payload<typeof WriteBookmark> | Atom.Reset | Atom.Interrupt
+    >
+  >()
 }
 void checkGraphTypes
 

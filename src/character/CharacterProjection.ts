@@ -1,6 +1,10 @@
 import { IndexedDbTable } from "@effect/platform-browser"
+import * as Effect from "effect/Effect"
+import * as SchemaBinary from "effect/encoding/SchemaBinary"
+import { EventRow } from "effect/eventlog"
 import * as Schema from "effect/Schema"
-import { Character } from "./Character.ts"
+import * as Projection from "../replication/projection/Projection.ts"
+import { Character, CharacterRow, OutfitRow } from "./Character.ts"
 import { Outfit } from "./Outfit.ts"
 
 /** Non-key scalar fields a journal patch can write. */
@@ -109,7 +113,7 @@ export const resolveCharacter = (
 }
 
 /** Reserved physical row key for the one character presence row per namespace. */
-export const CharacterProjectionKey = "character"
+const CharacterProjectionKey = "character"
 
 /**
  * Physical row payload for the character journal resource: either the
@@ -117,12 +121,12 @@ export const CharacterProjectionKey = "character"
  * primary key as `rowKey`, so the reserved character key and JSON outfit keys
  * cannot collide.
  */
-export const CharacterProjectionPayload = Schema.Union([
+const CharacterProjectionPayload = Schema.Union([
   Schema.TaggedStruct("character", { presence: CharacterPresence }),
   Schema.TaggedStruct("outfit", Outfit.fields),
 ])
 
-export type CharacterProjectionPayload = typeof CharacterProjectionPayload.Type
+type CharacterProjectionPayload = typeof CharacterProjectionPayload.Type
 
 /**
  * Journal-derived character and outfit rows for the account projection.
@@ -147,6 +151,179 @@ export const CharacterProjectionTable = IndexedDbTable.make({
 export type CharacterProjectionRow = Schema.Schema.Type<
   typeof CharacterProjectionTable.tableSchema
 >
+
+/**
+ * The native version this resource materializes into: its own table plus the
+ * shared projection control tables. The application composes the physical
+ * database from these tables; the domain never imports that composition.
+ */
+export const CharacterProjectionVersion = Projection.version(
+  CharacterProjectionTable,
+)
+
+/** Decode before the native handler so malformed payloads stay typed. */
+const prepareError = (cause: unknown) =>
+  new Projection.ProjectionError({ operation: "prepare", cause })
+
+const decodeCharacterPayload = Schema.decodeUnknownEffect(
+  SchemaBinary.toCodec(CharacterRow.payload),
+)
+const decodeOutfitPayload = Schema.decodeUnknownEffect(
+  SchemaBinary.toCodec(OutfitRow.payload),
+)
+
+const presenceOf = (
+  current: CharacterProjectionRow | undefined,
+): CharacterPresence | undefined =>
+  current?.payload._tag === "character" ? current.payload.presence : undefined
+
+const presenceRow = (
+  namespace: string,
+  presence: CharacterPresence,
+): CharacterProjectionRow => ({
+  namespace,
+  rowKey: CharacterProjectionKey,
+  payload: { _tag: "character", presence },
+})
+
+const outfitRow = (
+  namespace: string,
+  payload: Extract<CharacterProjectionPayload, { readonly _tag: "outfit" }>,
+): CharacterProjectionRow => ({
+  namespace,
+  rowKey: OutfitRow.keyOf({
+    characterId: payload.characterId,
+    id: payload.id,
+  }),
+  payload,
+})
+
+/**
+ * The settled character/outfit projection for one character journal. Character
+ * presence folds through a `modify` prepared operation so pre-base patches and
+ * removals keep their domain meaning; the native handler still resolves
+ * per-field conflicts. Outfits use their declared native key,
+ * `OutfitRow.keyOf`, as the physical row key. A patch never creates a row.
+ *
+ * The persistent resource provides its service; handlers and locals only use
+ * the apply-first consumption surface. Only structured rows are materialized:
+ * Yjs document updates are never scanned by this projection.
+ */
+export const CharacterProjection = Projection.make({
+  version: CharacterProjectionVersion,
+  schemaVersion: 1,
+  table: CharacterProjectionTable,
+  isRelevant: (entry) =>
+    entry.event === CharacterRow.tag || entry.event === OutfitRow.tag,
+  keyOf: (row) => row.rowKey,
+  prepare: ({ storeId, entry, conflicts }) =>
+    Effect.gen(function* () {
+      const namespace = String(storeId)
+      const ops: Array<Projection.ProjectionRowOp<CharacterProjectionRow>> = []
+      const decodedConflictsFor = <A>(
+        decode: (
+          payload: Uint8Array,
+        ) => Effect.Effect<A, Projection.ProjectionError>,
+      ) =>
+        Effect.forEach(conflicts, (conflict) =>
+          Effect.map(decode(conflict.payload), (payload) => ({
+            entry: conflict,
+            payload,
+          })),
+        )
+      if (entry.event === CharacterRow.tag) {
+        const decode = (payload: Uint8Array) =>
+          decodeCharacterPayload(payload).pipe(Effect.mapError(prepareError))
+        const payload = yield* decode(entry.payload)
+        const decodedConflicts = yield* decodedConflictsFor(decode)
+        yield* EventRow.handler(CharacterRow, {
+          set: (row) =>
+            Effect.sync(() => {
+              ops.push({
+                _tag: "modify",
+                key: CharacterProjectionKey,
+                reduce: () => presenceRow(namespace, { _tag: "base", row }),
+              })
+            }),
+          patch: (_id, fields) =>
+            Effect.sync(() => {
+              ops.push({
+                _tag: "modify",
+                key: CharacterProjectionKey,
+                reduce: (current) =>
+                  presenceRow(
+                    namespace,
+                    applyCharacterPresence(presenceOf(current), {
+                      _tag: "patch",
+                      fields,
+                    }),
+                  ),
+              })
+            }),
+          remove: () =>
+            Effect.sync(() => {
+              ops.push({
+                _tag: "modify",
+                key: CharacterProjectionKey,
+                reduce: (current) =>
+                  presenceRow(
+                    namespace,
+                    applyCharacterPresence(presenceOf(current), {
+                      _tag: "remove",
+                    }),
+                  ),
+              })
+            }),
+        })({
+          storeId,
+          entry,
+          // The handler re-decodes the stored entry itself; these pre-decoded
+          // values only carry its typed payload and full-journal conflicts.
+          payload,
+          conflicts: decodedConflicts,
+        }).pipe(Effect.mapError(prepareError))
+      } else if (entry.event === OutfitRow.tag) {
+        const decode = (payload: Uint8Array) =>
+          decodeOutfitPayload(payload).pipe(Effect.mapError(prepareError))
+        const payload = yield* decode(entry.payload)
+        const decodedConflicts = yield* decodedConflictsFor(decode)
+        yield* EventRow.handler(OutfitRow, {
+          set: (row) =>
+            Effect.sync(() => {
+              ops.push({
+                _tag: "set",
+                row: outfitRow(namespace, { _tag: "outfit", ...row }),
+              })
+            }),
+          patch: (key, fields) =>
+            Effect.sync(() => {
+              ops.push({
+                _tag: "modify",
+                key: OutfitRow.keyOf(key),
+                reduce: (current) => {
+                  if (current === undefined) return current
+                  if (current.payload._tag !== "outfit") return current
+                  return {
+                    ...current,
+                    payload: { ...current.payload, ...fields },
+                  }
+                },
+              })
+            }),
+          remove: (key) =>
+            Effect.sync(() => {
+              ops.push({ _tag: "remove", key: OutfitRow.keyOf(key) })
+            }),
+        })({
+          storeId,
+          entry,
+          payload,
+          conflicts: decodedConflicts,
+        }).pipe(Effect.mapError(prepareError))
+      }
+      return ops
+    }),
+})
 
 /** The journal-derived presence among a namespace's rows, if any. */
 export const characterPresenceOf = (

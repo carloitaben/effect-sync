@@ -1,11 +1,11 @@
 import type { EventGroup } from "effect/eventlog"
 import * as Schema from "effect/Schema"
 import { describe, expect, it } from "vitest"
+import { ApplicationReplicaContracts } from "../src/app/AppReplicas.ts"
 import { BookmarksDescriptor } from "../src/bookmarks/BookmarksDescriptor.ts"
 import { CharacterDescriptor } from "../src/character/CharacterDescriptor.ts"
 import { ApplicationLog } from "../src/EventLog.ts"
 import { PreferencesDescriptor } from "../src/preferences/PreferencesDescriptor.ts"
-import { ApplicationReplicaContracts } from "../src/replication/ApplicationReplicaContract.ts"
 import type { ReplicaDescriptor } from "../src/replication/ReplicaDescriptor.ts"
 
 type Equal<A, B> =

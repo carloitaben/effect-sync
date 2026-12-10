@@ -3,15 +3,34 @@ import * as SchemaBinary from "effect/encoding/SchemaBinary"
 import { EventJournal, EventLogMessage, EventRow } from "effect/eventlog"
 import * as Ref from "effect/Ref"
 import * as Schema from "effect/Schema"
+import type { AppProjectionVersion } from "../src/app/AppDatabase.ts"
 import {
   CharacterRow,
   CharacterDocumentUpdated,
   OutfitRow,
+  characterIdFromStoreId,
+  storeIdFor,
   type Character,
 } from "../src/character/Character.ts"
-import { CharacterProjectionTable } from "../src/character/CharacterProjection.ts"
+import {
+  CharacterProjection,
+  CharacterProjectionTable,
+  CharacterProjectionVersion,
+  type CharacterProjectionRow,
+} from "../src/character/CharacterProjection.ts"
 import { OutfitId, type Outfit } from "../src/character/Outfit.ts"
+import {
+  makeProjectionDatabase,
+  type AccountProjection,
+  type ProjectionAccess,
+} from "../src/replication/browser/AccountProjection.ts"
 import { conflictsFor } from "../src/replication/JournalReplay.ts"
+import {
+  makeProjectionMaterializer,
+  type ProjectionBindingError,
+  type ProjectionMaterializer,
+} from "../src/replication/projection/ProjectionMaterializer.ts"
+import { ProjectionControls } from "../src/replication/projection/ProjectionSchema.ts"
 import { withSchema } from "./bookmark-materializer-harness.ts"
 
 export {
@@ -38,6 +57,37 @@ const encodeDocument = Schema.encodeSync(
   SchemaBinary.toCodec(CharacterDocumentUpdated),
 )
 const makeOutfitId = Schema.decodeSync(OutfitId)
+
+/**
+ * The checked access a character projection asks of the account database.
+ * Test-only: production gets it from the persistent replica constructor.
+ */
+export const characterAccess = (
+  owner: AccountProjection<typeof AppProjectionVersion>,
+): ProjectionAccess<typeof CharacterProjectionVersion> => ({
+  use: (f) => makeProjectionDatabase(owner).use(CharacterProjectionVersion)(f),
+})
+
+/** Test-only low-level materializer for one character journal; drives apply/rebuild directly. */
+export const characterMaterializer = (options: {
+  readonly owner: AccountProjection<typeof AppProjectionVersion>
+  readonly journal: EventJournal.EventJournal["Service"]
+  readonly characterId: string
+}): Effect.Effect<
+  ProjectionMaterializer<CharacterProjectionRow>,
+  ProjectionBindingError
+> =>
+  makeProjectionMaterializer({
+    owner: characterAccess(options.owner),
+    journal: options.journal,
+    storeId: storeIdFor(options.characterId),
+    binding: {
+      parse: characterIdFromStoreId,
+      resourceKey: options.characterId,
+    },
+    controls: ProjectionControls,
+    domain: CharacterProjection,
+  })
 
 export const character = (overrides: Partial<Character> = {}): Character => ({
   id: "fox",
@@ -162,7 +212,7 @@ export interface CharacterOracle {
 /**
  * Independent in-memory cold replay with the native EventRow handler. It is an
  * oracle for the materializer, not a shared prepare implementation: the folding
- * is written separately from `CharacterProjectionDomain`.
+ * is written separately from `CharacterProjection`.
  */
 export const coldReplay = (
   journal: EventJournal.EventJournal["Service"],

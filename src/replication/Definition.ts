@@ -1,5 +1,6 @@
+import * as Effect from "effect/Effect"
 import { EventLog } from "effect/eventlog"
-import type { EventGroup } from "effect/eventlog"
+import type { Event, EventGroup } from "effect/eventlog"
 import * as Layer from "effect/Layer"
 import type * as Model from "./Model.ts"
 import * as Mutation from "./Mutation.ts"
@@ -68,6 +69,60 @@ export const eventLogSchema = <
       (mutation): M["eventGroup"] => mutation.eventGroup,
     ),
   )
+
+/** Descriptor event groups must agree with the handlers derived at startup. */
+export const checkResourceEventContracts = (
+  contracts: Readonly<
+    Record<
+      string,
+      {
+        readonly definition: {
+          readonly mutations: ReadonlyArray<{
+            readonly eventGroup: EventGroup.AnyWithProps
+          }>
+        }
+        readonly descriptor: { readonly events: EventGroup.AnyWithProps }
+      }
+    >
+  >,
+) =>
+  Effect.sync(() => {
+    for (const [resource, { definition, descriptor }] of Object.entries(
+      contracts,
+    )) {
+      const defined = new Map<string, Event.Any>()
+      for (const group of eventLogSchema(definition).groups) {
+        for (const [tag, event] of Object.entries(group.events)) {
+          if (defined.has(tag))
+            throw new Error(
+              `Invalid replica contract ${resource}: duplicate mutation event ${tag}`,
+            )
+          defined.set(tag, event)
+        }
+      }
+      for (const [tag, event] of Object.entries(descriptor.events.events)) {
+        const mutation = defined.get(tag)
+        if (mutation === undefined)
+          throw new Error(
+            `Invalid replica contract ${resource}: descriptor event ${tag} has no mutation`,
+          )
+        if (
+          mutation.payload !== event.payload ||
+          mutation.primaryKey !== event.primaryKey ||
+          mutation.success !== event.success ||
+          mutation.error !== event.error
+        )
+          throw new Error(
+            `Invalid replica contract ${resource}: event ${tag} does not match the mutation schema or primary key`,
+          )
+        defined.delete(tag)
+      }
+      for (const tag of defined.keys())
+        throw new Error(
+          `Invalid replica contract ${resource}: mutation event ${tag} is absent from the descriptor`,
+        )
+    }
+  })
 
 /** Install the native groups. The resulting layer requires every mutation handler. */
 export const eventLogHandlers = <

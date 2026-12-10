@@ -11,10 +11,10 @@ import {
   resolveCharacter,
 } from "../character/CharacterProjection.ts"
 import type {
-  AccountProjection,
   Handle,
-} from "../replication/AccountProjection.ts"
-import type { AccountProjectionVersion } from "../replication/AccountProjectionSchema.ts"
+  ProjectionDatabaseService,
+} from "../replication/browser/AccountProjection.ts"
+import { projectionVersion } from "../replication/projection/ProjectionSchema.ts"
 import { DirectoryRow, type DirectorySnapshot } from "./Directory.ts"
 
 /** The account database is already server/user partitioned, so one fixed key. */
@@ -71,6 +71,13 @@ export const DirectoryCacheTable = IndexedDbTable.make({
 })
 
 export type DirectoryCacheModel = typeof DirectoryCacheTable.tableSchema.Type
+
+/**
+ * The native version the directory cache writes into: its own table plus the
+ * shared projection control tables. The application composes the physical
+ * database from these tables; the domain never imports that composition.
+ */
+export const DirectoryCacheVersion = projectionVersion(DirectoryCacheTable)
 
 /** A fresh database is an empty, never-loaded directory, not a fallback. */
 export const emptyDirectoryCache: DirectoryCacheModel = {
@@ -157,14 +164,14 @@ const toCacheError = (error: unknown): DirectoryCacheError => {
   return { _tag: "CacheUnavailable", cause: error }
 }
 
-type AccountVersion = typeof AccountProjectionVersion
-type AccountQueryBuilder =
-  IndexedDbQueryBuilder.IndexedDbQueryBuilder<AccountVersion>
+type CacheVersion = typeof DirectoryCacheVersion
+type CacheQueryBuilder =
+  IndexedDbQueryBuilder.IndexedDbQueryBuilder<CacheVersion>
 
 const cacheTables = [DirectoryCacheTable.tableName] as const
 
 const readModel = (
-  qb: AccountQueryBuilder,
+  qb: CacheQueryBuilder,
 ): Effect.Effect<
   DirectoryCacheModel,
   IndexedDbQueryBuilder.IndexedDbQueryError
@@ -176,13 +183,13 @@ const readModel = (
     .pipe(Effect.map((rows) => rows[0] ?? emptyDirectoryCache))
 
 const writeModel = (
-  qb: AccountQueryBuilder,
+  qb: CacheQueryBuilder,
   model: DirectoryCacheModel,
 ): Effect.Effect<unknown, IndexedDbQueryBuilder.IndexedDbQueryError> =>
   qb.from(DirectoryCacheTable.tableName).upsert(model)
 
 const writeTransaction = <A, E, R>(
-  handle: Handle<AccountVersion>,
+  handle: Handle<CacheVersion>,
   effect: Effect.Effect<A, E, R>,
 ) =>
   handle.qb.withTransaction({ tables: cacheTables, mode: "readwrite" })(effect)
@@ -278,7 +285,7 @@ const transitionOverlay = (
 }
 
 /**
- * Durable directory cache for one account projection owner.
+ * Durable directory cache over the checked account projection database.
  *
  * Every write runs in one native readwrite transaction that re-reads the
  * current durable model, applies the domain transition, and upserts the whole
@@ -287,15 +294,15 @@ const transitionOverlay = (
  * KV store, Yjs document, or network request is opened here.
  */
 export const makeDirectoryCache = (
-  owner: AccountProjection<AccountVersion>,
+  database: ProjectionDatabaseService,
   options: { readonly userId: string },
 ): DirectoryCache => ({
-  load: owner
-    .use((handle) => readModel(handle.qb))
+  load: database
+    .use(DirectoryCacheVersion)((handle) => readModel(handle.qb))
     .pipe(Effect.mapError(toCacheError)),
 
-  beginSnapshot: owner
-    .use((handle) =>
+  beginSnapshot: database
+    .use(DirectoryCacheVersion)((handle) =>
       writeTransaction(
         handle,
         Effect.gen(function* () {
@@ -315,8 +322,8 @@ export const makeDirectoryCache = (
 
   commitSnapshot: (request, snapshot) =>
     snapshot.userId === options.userId
-      ? owner
-          .use((handle) =>
+      ? database
+          .use(DirectoryCacheVersion)((handle) =>
             writeTransaction(
               handle,
               Effect.gen(function* () {
@@ -348,8 +355,8 @@ export const makeDirectoryCache = (
       : Effect.fail({ _tag: "AccountMismatch" } as const),
 
   recordLocalProjection: (characterId, presence, pendingScalar) =>
-    owner
-      .use((handle) =>
+    database
+      .use(DirectoryCacheVersion)((handle) =>
         writeTransaction(
           handle,
           Effect.gen(function* () {

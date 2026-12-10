@@ -23,18 +23,18 @@ import {
   storeIdFor,
   WriteCharacter,
 } from "../src/character/Character.ts"
+import * as CharacterReplica from "../src/character/CharacterReplica.ts"
 import {
   preferenceStoreIdFor,
   ReadPreferences,
   UserPreferenceAssignment,
   WritePreference,
 } from "../src/preferences/Preferences.ts"
+import * as PreferencesReplica from "../src/preferences/PreferencesReplica.ts"
 import * as BrowserReplica from "../src/replication/BrowserReplica.ts"
 import * as Definition from "../src/replication/Definition.ts"
 import * as ReplicaDescriptor from "../src/replication/ReplicaDescriptor.ts"
 import type { ReplicaPlatform } from "../src/replication/ReplicaPlatform.ts"
-import * as CharacterReplica from "../src/sync/CharacterReplica.ts"
-import * as PreferencesReplica from "../src/sync/PreferencesReplica.ts"
 import {
   makeDevice,
   check,

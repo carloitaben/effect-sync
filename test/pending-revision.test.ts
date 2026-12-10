@@ -10,8 +10,8 @@ import * as Option from "effect/Option"
 import * as KeyValueStore from "effect/persistence/KeyValueStore"
 import * as Stream from "effect/Stream"
 import { TestClock } from "effect/testing"
+import * as CharacterReplica from "../src/character/CharacterReplica.ts"
 import { replicaAddressForDatabase } from "../src/replication/ReplicaPlatform.ts"
-import * as CharacterReplica from "../src/sync/CharacterReplica.ts"
 import { openReplica } from "./harness.ts"
 
 it.effect("discards a pending count read before a local edit", () =>

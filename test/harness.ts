@@ -23,6 +23,7 @@ import * as Schedule from "effect/Schedule"
 import * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import * as Stream from "effect/Stream"
+import { layerStore } from "../src/app/AppServer.ts"
 import * as Auth from "../src/auth/Auth.ts"
 import {
   CharacterRow,
@@ -36,15 +37,14 @@ import {
   WriteOutfit,
   type Character,
 } from "../src/character/Character.ts"
+import * as CharacterReplica from "../src/character/CharacterReplica.ts"
 import type { Outfit } from "../src/character/Outfit.ts"
 import * as BrowserReplica from "../src/replication/BrowserReplica.ts"
 import { replicaAddressForDatabase } from "../src/replication/ReplicaPlatform.ts"
-import { layerStore } from "../src/server/ApplicationReplicaServer.ts"
 import * as Database from "../src/server/db/Database.ts"
 import { identities } from "../src/server/db/schema.ts"
 import { runSeed } from "../src/server/seed.ts"
 import { EventLogStorage } from "../src/server/Server.ts"
-import * as CharacterReplica from "../src/sync/CharacterReplica.ts"
 
 export const tempDbFile = () =>
   join(mkdtempSync(join(tmpdir(), "sync-spike-")), "server.db")

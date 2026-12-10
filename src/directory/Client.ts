@@ -3,9 +3,9 @@ import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import type { AccessRole } from "../auth/AccessRole.ts"
+import { request } from "../auth/serverApi.ts"
 import type { Character as CharacterType } from "../character/Character.ts"
 import type { CharacterPresence } from "../character/CharacterProjection.ts"
-import { request } from "../sync/serverApi.ts"
 import type { DirectoryCacheError, DirectoryCacheModel } from "./Cache.ts"
 import {
   directoryCacheView,

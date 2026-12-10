@@ -1,106 +1,133 @@
 # Composable replication refactor
 
-## 1. Scope and comparison points
+Status: implementation complete in the working tree on `refactor/composable-primitives`, over baseline `b846a74` (PR 29); source is frozen and independently reviewed. This report replaces the earlier one; it describes the final API rather than the migration history. A correctness review found and fixed one layer-memoization regression (see "Layer scope and memoization"). Unit, typecheck, lint, format, diff, and build checks pass, and post-fix Chromium single-worker browser validation is complete with one known fixture-readiness caveat recorded under Verification. This is not a production-readiness, cross-browser, storage-eviction, power-loss, or new-performance claim. HEAD is still `b846a74`; the implementation is uncommitted, and no commit or push was made.
 
-The original comparison base is `706a432d15e3ec37eebcd3d727eb537f287be8fa`. Character and preferences each owned journal startup, replay and sync lifecycle; the account runtime shared activation, and central server dispatch knew the store types. Outfits were added as a child model within the character store, and private bookmarks as a separate account store.
+Native `effect/eventlog` still owns journaling, validation, conflict handling, and remote sync. The iteration removed the per-vertical projection runtime/materializer boilerplate: an ordinary vertical now declares its table, one projection, journal-only write handlers, projection reads, and one constructor call, and the app root supplies storage and transport once.
 
-The Layer API migration starts from `a5e603c` (Yjs backlog and cold-replay compaction). Character, preferences, and bookmarks now all use the operation/Layer API; none needs the old feature activation bridge. The app remains a fresh-state local demo. Existing-client compatibility, old local journal migration, and preservation of old pending events are not promised.
+## Public API
 
-## 2. Prior art and engine boundary
+- **`Projection.eventRow(row, { version, table, schemaVersion })`** is the ordinary path. `Projection.version(table)` builds the narrow native version (the table plus `projection-progress` and `projection-meta`). The factory owns relevance, key parsing, payload and conflict decoding, the native `EventRow` resolver, and namespaced storage.
+- **`Projection.make({ version, table, schemaVersion, isRelevant, keyOf, prepare })`** is the custom path (character presence/outfits). `prepare` returns `set | patch | modify | remove` row ops; the factory still owns the namespaced read/write/clear half against the exact native table.
+- **The returned `ProjectionDefinition` is the feature surface:** `all` (apply-first), `persisted` (durable rows, no apply), `changes`, `rebuild`, `get` (validated runtime), `build` (provisioning). It is identified by the native table literal plus its row, and its frozen contract rejects a provider from a same-named table with a different definition (`ProjectionProviderMismatch`). `service` is `@internal`; ordinary handlers never take the raw tag.
+- **`BrowserReplica.persistent(definition, { name, descriptor, projection, handlers, compaction })`** binds one account resource and derives the projection service, the journal-first lifecycle, the change stream, and an empty replay default. It requires the generic `BrowserReplica.Owner` and the one checked `ProjectionDatabase`, and returns `Layer.fresh(persistentResource(...))` so the feature's own services rebuild per build while the provided owner, protocol, and database stay shared per account.
+- **`BrowserReplica.persistentResource(boundOwner, definition, { name, projection, handlers, locals, lifecycle?, changes?, replay? })`** is the specialized seam the character uses with its own bound owner (controlled identity/sync policy, cold document compaction), plus locals (live Y.Doc and directory-cache mirror), a structured-only `afterWrite` lifecycle, and document-only replay.
+- **`ReplicaAtom.register(definition, { key, layer, spaceId })`** returns `{ at(key) }`, one stable `BoundGraph` (runtime, query atoms, command surface) per canonical encoded key. The key codec is the identity; the layer closes its own requirements.
 
-- **Effect RPC / HttpApi:** Borrowed typed contracts, handler `.toLayer` implementations, and native Layer composition.
-- **effect-local (`4ad70672`):** Borrowed `Model`/`Mutation`/`Query`/`Definition`, owner-supplied runtime resources, and the separation between feature declarations and app lifecycle. Here `Mutation.make(name, { version, event })` wraps a native event to preserve tag, payload, primary key, success, and error semantics. The browser owner supplies a native journal and protocol through the platform, not browser SQL. Each Layer and Atom graph binds one resource; several graphs sharing transport do not form a multi-resource graph.
-- **LiveStore / Replicache:** Materialized projections and pending/reconciliation semantics informed the design, but neither engine was adopted. There is no logical optimistic mutation queue, replay/rebase engine, or canonical accepted-state model from those systems.
+## Before and after
 
-Native Effect 4.1.5 EventLog and `EventJournal` still own replication and durable history. `EventRow` keeps field-level LWW; Yjs owns document merging. The definition version is metadata, not a promise of schema evolution, encrypted synchronization, or ephemeral replicas.
+Line counts from `git show b846a74:<path>` for the "before" column.
 
-## 3. Implemented architecture
+| Surface                                     | PR 29 (`b846a74`)                                                                        | Now                                                                                                  |
+| ------------------------------------------- | ---------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| Bookmark modules                            | 8 files                                                                                  | 6 files                                                                                              |
+| Bookmark materializer + runtime             | `BookmarkMaterializer.ts` 46 + `BookmarksRuntime.ts` 58, separate modules                | deleted; `BookmarkProjection.ts` 46 and `BookmarkHandlers.ts` 77 hold table/definition and handlers  |
+| Preference modules                          | 8 files                                                                                  | 6 files                                                                                              |
+| Preference materializer + runtime           | `PreferenceMaterializer.ts` 52 + `PreferenceRuntime.ts` 53                               | deleted; `PreferenceProjection.ts` 73 and `PreferencesHandlers.ts` 80                                |
+| Character materializer + projection runtime | `CharacterMaterializer.ts` 228 + `CharacterProjectionRuntime.ts` 53                      | deleted; `CharacterProjection.ts` 352 holds the `Projection.make` domain and presence/outfit logic   |
+| Note fixture                                | `test/persistent/fixture.ts` 195 lines incl. native schema, controls, typed runtime      | 115-line feature + 157-line test harness (`test/persistent/harness.ts`)                              |
+| Persistent constructor                      | `persistent(ownerLayer, { definition, runtime: { service, make }, handlers, locals })`   | `persistent(definition, { name, descriptor, projection, handlers, compaction })`                     |
+| Atom registration                           | `accountReplica({ layer, spaceId, definition })` per vertical                            | `ReplicaAtom.register(definition, { key, layer, spaceId }).at(key)`                                  |
+| Projection database                         | `ProjectionDatabase<Version>()` typed by a phantom version, same key, tables not checked | non-generic `ProjectionDatabase`; `use(version)` checks exact table declarations before the callback |
 
-```text
-typed models, native events, queries ──▶ Definition
-                                         │
-account Owner + resource config ───────▶ BrowserReplica.layer
-                                         └─ ReplicaAtom.make ─▶ read-only queries / commands
+Six dedicated modules are gone: the two bookmark, two preference, and two character materializer/runtime files. The line-count drop is not all deletion, and it is not a total line reduction: the feature shrank, but the Note example as a whole grew from 195 lines to a 115-line feature plus a 157-line harness. Some code moved rather than vanished: the note's native schema, control-store creation, owner build, replica build, and row inspection moved into `test/persistent/harness.ts`, and the character materializer's storage half moved into `Projection.make`. The genuinely deleted part is the per-vertical construction: an ordinary feature no longer resolves the journal, binds the account owner, declares the control tables, or names a runtime service tag. What remains in the feature is the declaration (model, EventRow, mutation, query, table, one projection), the handlers, the permissions, and one composition call.
 
-browser-safe contract map ─────────────▶ ApplicationDefinition ─▶ native wire schema
-resource policies + mutation handlers ─▶ ServerStore.layer / SyncServer.layer
-storage + WebSocket protocol ──────────▶ server root
+## Ordinary vertical recipe
+
+The complete ordinary feature is [`test/persistent/fixture.ts`](test/persistent/fixture.ts); the shipped reference is [`src/bookmarks`](src/bookmarks).
+
+```ts
+// native table + narrow version
+export const NoteProjectionTable = IndexedDbTable.make({
+  name: "persistent-note-resource",
+  schema: Schema.Struct({
+    namespace: Schema.String,
+    ...Note.fields,
+  }),
+  keyPath: ["namespace", "id"],
+  indexes: { byNamespace: "namespace" },
+})
+// the settled projection
+export const NoteProjection = Projection.eventRow(NoteRow, {
+  version: Projection.version(NoteProjectionTable),
+  table: NoteProjectionTable,
+  schemaVersion: 1,
+})
+// journal-only write, apply-first read
+export const NoteHandlers = Layer.merge(
+  WriteNote.toLayer(Mutation.journalOnlyHandler(NoteRow)),
+  ReadNotes.toLayer(() =>
+    NoteProjection.all.pipe(Effect.orDie, Effect.map(toNotes)),
+  ),
+)
+// one constructor call
+export const NoteReplica = BrowserReplica.persistent(NoteDefinition, {
+  name: "persistent-notes",
+  descriptor: NoteDescriptor,
+  projection: NoteProjection,
+  handlers: NoteHandlers,
+  compaction: NoteCompaction,
+})
 ```
 
-- **Declarations and implementations:** `Definition.make` groups typed models, event-backed mutations, and queries. Feature `.toLayer` implementations use ordinary Effect and native EventRow handlers. `RowProjection` is only a keyed in-memory projection. The implementation Layers infer typed errors and requirements; callers close requirements with `Layer.provide`, not hand-written service inventories.
-- **Browser and account:** `ReplicaRuntime.ts` supplies the account `BrowserReplica.Owner` Layer with platform, identity scope, and shared transport state. A feature binds its resource, store key, and compaction/sync policy; `BrowserReplica.layer` invokes the internal `Replica.openLog` lifecycle with native handlers. Browser identity startup requires Web Locks. Physical journal addresses are scoped by server/account and are distinct from native store IDs. The directory's read-only journal path does not run replica startup side effects.
-- **Atoms:** `ReplicaAtom.make` builds one scoped runtime for one bound store. Query Atoms read typed projection operations on invalidation. Concurrent command fibers hold that runtime until their native write finishes, including when activation is still in progress. The account graph family retains the graph while its runtime is reachable; the character graph also retains the root for directory binding. There are no writable query copies or per-query forwarding fibers. Character, preferences, and bookmarks use the graph directly or through their app adapters.
-- **Character scope and lock order:** Typed scalar and outfit queries expose projected data. The live Y.Doc, bridge diagnostics, and one-time bootstrap stay local to the character adapter, not in the replicated operation API. The scalar handler enters replay serialization before taking the initialization permit (`test/character-replay-deadlock.test.ts`). Only the trusted directory binding can seed an uninitialized projection from a known snapshot or durable overlay; a replayed remove is not bootstrap permission. Directory scalar commit observation happens after durable write success, not on dispatch or remote/replayed writes.
-- **Replay and pending:** `JournalReplay` restores and catches up using the journal, with an applied-entry set. Cross-tab messages are invalidation hints, not event payloads. Pending inspection uses `withRemoteUncommited` plus a private failure sentinel so it does not advance upload acknowledgment.
-- **Server composition:** `ApplicationReplicaContracts` is the browser-safe map of definitions and descriptors. `ApplicationDefinition` derives the mutation inventory and `src/EventLog.ts` derives the native application wire schema. `ApplicationReplicaServer.ts` binds resource policy and compaction, then provides `ServerHandlers` to the direct `ServerStore.layer` and WebSocket `SyncServer.layer` compositions. `Server.ts` provides storage and `SyncServer.layerProtocolWebSocket`, and serves the HTTP root used by `main.ts`.
-- **Server checks and policy:** Startup checks that descriptor events agree with declared mutation events on tags, payloads, native keys, success, and error, and that the native registry contains each declared event's matching handler. Routing denies unknown or ambiguous stores. `ReplicaDescriptor.make` derives decoding and native key validation from native event metadata; the optional `{ entry, event, resourceKey }` callback handles resource-specific membership. `SyncAuthorization.ts` resolves the principal and records rejections; feature policy owns access decisions. Character/outfit SQL handlers share the log transaction. Preferences and bookmarks are journal-only, and bookmark policy checks account ownership without looking up the referenced character.
+The feature imports no projection owner, materializer, runtime tag, control table, or journal binding. The app adds the table to `AppDatabase`, the contract to `AppReplicas`, a `ReplicaAtom.register` entry to `AppRuntime`, and the policy/handler to `AppServer`. Storage and transport come from the account root once; a vertical never wires its own.
 
-## 4. Adding a feature
+The specialized path differs only where the feature has a real extra concern. [`src/character/CharacterReplica.ts`](src/character/CharacterReplica.ts) uses `persistentResource` with a bound owner, `locals` that hold the live Y.Doc and mirror presence into the directory cache after a structured write, a lifecycle that awaits materialization only for `WriteCharacter`/`WriteOutfit`, and replay of only `CharacterDocumentUpdated.v1`. Presence reduction, composite outfit identity, Yjs behavior, and per-tab semantics stay in feature code.
 
-Use the [README bookmarks recipe](README.md#add-a-replicated-vertical) for exact call sites. Declare the model (`Model.make`), native `EventRow`, mutation (`Mutation.make(BookmarkRow.tag, { version: 1, event: BookmarkRow })`), query (`Query.make`), and definition (`Definition.make`). Implement `.toLayer` handlers, bind the browser owner and provide the client Layers, create the Atom graph, and add the app contract, resource policy, and server handler Layer. The actual examples are [`Bookmarks.ts`](src/bookmarks/Bookmarks.ts), [`BookmarkHandlers.ts`](src/bookmarks/BookmarkHandlers.ts), [`BookmarksReplica.ts`](src/bookmarks/BookmarksReplica.ts), [`ReplicaRuntime.ts`](src/sync/ReplicaRuntime.ts), [`BookmarksServer.ts`](src/bookmarks/BookmarksServer.ts), and [`ApplicationReplicaServer.ts`](src/server/ApplicationReplicaServer.ts).
+## Checked projection database
 
-For a model that belongs to a character, follow `OutfitRow` instead. Its composite key `{ characterId, id }` is immutable row identity. Declare the model/native event/operation, update the character descriptor's membership check, implement client handlers and queries, register native row compaction, and extend the server handler. `CharacterRuntime` exposes typed scalar and outfit query Atoms plus `writeCharacter`/`writeOutfit`; callers pass native `CharacterRow` or `OutfitRow` payloads. If a feature needs a SQL projection, add the Drizzle schema/migration and `SqlSchema` handlers explicitly: event schemas do not mirror themselves into SQL.
+`AccountProjection` still owns one lazily opened account-scoped database per account runtime. It is exposed as one `ProjectionDatabase` capability with no version parameter, because a version-parameterized service key would imply one provider per version while a single owner serves them all.
 
-The same approach gives a small server root: `ServerHandlers.ts` merges feature `.toLayer` implementations, and the application server provides them to native store/RPC Layers. Handler construction and schema codec dependencies remain visible in Layer `E`/`R`. [`test/replica-server.test.ts`](test/replica-server.test.ts) checks missing handler requirements, server provision of a serviceful payload decoder, and native key authorization. Startup validation is separate from type inference: a declaration's tags and descriptors must also match the registry actually built.
+Each projection calls `use(requestedVersion)`; before the callback runs, the capability compares every table in the requested version with the exact table declaration object on the opened query builder. A narrower request against an owner that declares more tables is accepted. Missing tables and same-name different-schema tables fail as typed `ProjectionDatabaseMismatch` (`missing-table`, `table-schema`) and write no row, progress, or meta, so a partial owner serves nothing corrupt. Merging two capability layers follows Context's normal last-provider-wins rule; the winner is still checked, so an incompatible winner fails visibly instead of serving rows. The stored-table check is not an object-store integrity audit and not authorization: the composition root must open the correct account, and the same schema under the wrong account is a composition bug the check cannot see.
 
-## 5. Before and after
+Only after that subset check does the code narrow the shared query builder with a cast. Inside the factory, one localized `StorageView` cast names the validated `["namespace", key]` path and `byNamespace` index because the generic native table cannot resolve its own index/key generics. The native key AST inspection stays for the same reason: the native `EventRow` metadata has no convenient public key-kind API, so identity-string keys, encoded unions, and declared/composite keys are checked directly against the schema AST.
 
-The original baseline counts are historical `wc -l` results from the comparison commit. The current column describes ownership, not a claim that the migration reduced total lines or eliminated work.
+## Layer scope and memoization
 
-| Concern               | Original base                                              | Current ownership                                                                                                             |
-| --------------------- | ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| Character lifecycle   | `src/sync/CharacterReplica.ts`: 765 lines                  | Shared Layer/lifecycle; character-specific handlers, bootstrap, Yjs and runtime adapter remain.                               |
-| Preferences           | `src/sync/PreferencesReplica.ts`: 258 lines                | Definition and scoped projection handlers, a small browser Layer, and account-graph queries and commands.                     |
-| Account activation    | `src/sync/ReplicaRuntime.ts`: 298 lines                    | One account owner/transport; separate active resource graphs and read-only directory wiring.                                  |
-| Replay and status     | Per-replica concerns                                       | Shared journal restore/catch-up, platform addressing, status, and pending inspection.                                         |
-| Server routing        | `src/server/SyncAuthorization.ts`: 354-line closed routing | Native schema derived from app contracts; strict descriptor/registry checks and typed handlers; domain policy stays separate. |
-| SQL projection        | `src/server/ServerHandlers.ts`: 115 lines                  | Character/outfit handlers materialize within the EventLog transaction; bookmarks and preferences need no SQL projection.      |
-| Outfits and bookmarks | Absent                                                     | A child model in an existing store and an independent account store, respectively.                                            |
+`BrowserReplica.persistent` returns `Layer.fresh(persistentResource(...))`. A module-level ordinary layer has the same identity for every account, and a shared memo map keys layers by identity, so without a freshness boundary the first account's bound owner, projection service, and journal were served to every later account in the same registry. The fix puts the boundary inside the constructor, before the caller provides `Owner` and `ProjectionDatabase`: the feature's bound-owner derivation, projection service, lifecycle, locals, and handlers rebuild per build, while the externally provided owner, socket/protocol, and checked database remain memoized per account. No app caller needs a `Layer.fresh` workaround.
 
-Separate source files account for relocated concerns, not free complexity: `BrowserReplica`, `ReplicaAtom`, `ServerStore` and `SyncServer` add shared orchestration; domain projections, operation handlers, feature policies and UI still need to exist.
+This was a real regression found by review. Real-root tests now mount Alice and Bob bookmarks and preferences in one registry and assert distinct control store IDs, distinct journals, distinct projection namespaces, and one protocol per account with one remote per vertical (2 protocol starts/stops, 4 remote starts/stops). A memo-map Note test proves a second build for Alice rebuilds the feature while the external owner and capability build once each, and that Bob's build gets its own. The pre-fix behaviour was observed directly: the old layer served the first account's bound store for the second (RED), while the fixed tree passes (GREEN). The shipped UI opened one account per registry, which masked the bug, so the tests exercise the generic root instead of the UI's current shape.
 
-## 6. Correctness, compatibility and known limits
+`persistentResource` and `BrowserReplica.layer` do not freshen the whole bound-owner subgraph, because that would duplicate externally provided dependencies. The scope contract is explicit: a caller that shares one bound-owner layer across resources or accounts adds its own freshness boundary or constructs a layer per bound resource, and the character family constructs per-character layers. Native Layer memo-map identity still applies to raw layers. Two independent ordinary builds for one account each build the feature's own services; the app's registered graph remains the single canonical graph, and external account dependencies stay shared.
 
-- The native EventLog journal is the durable browser record; replay builds the in-memory projection. The server's complete directory snapshot is membership authority, not a filtered query or the local overlay. Offline clients cannot learn remote revocation until refresh.
-- Rejected uploads stay locally applied and pending and can block subsequent writes in their store. There is no rollback or rebase. Connection/pending status is diagnostic, not a pull-freshness guarantee.
-- Native EventRow compaction filters shadowed edits from incoming batches and subscriber backlogs. The separate Yjs policy merges contiguous document updates in the ordinary unencrypted SQL server subscriber backlog and in a temporary local cold-replay view, not in remote-history compaction. Cold replay marks original IDs only after successful replay. Both leave stored history intact; the cold view does not change pending entries. Neither reduces journal reads/scans or promises lower payload bytes for all workloads.
-- The bridge retries typed storage failures in order with capped backoff (maximum delay 10 seconds); defects stay observable. The two-second shutdown budget depends on an interruptible writer. Forced process/tab closure may lose work that is not yet durable.
-- The physical local journal namespace changed during the original refactor; no migration of old local journals, pending writes, or persistence formats was implemented or validated. Versioned native tags alone do not establish compatibility.
-- Missed cross-tab hints recover on a later hint or wake. This is not exhaustive proof for arbitrary schedules, out-of-order histories or combinations with compaction. Unsupported Web Locks behavior fails explicitly but has not been verified in a real browser.
+## What stays low-level, and why
 
-## 7. Feature implementation cost
+- `ProjectionMaterializer` and `ProjectionRuntime` remain the core implementation behind `ProjectionDefinition.build`. Their apply/read/rebuild protocol, revision CAS, progress table, and change stream are the part that must not be re-expressed per vertical.
+- `BrowserReplica.layer` and `accountResource`/`bindOwner` remain the lower-level graph seam. The explicit `layerMemory` adapters use them with `replayAll`; they are test/oracle adapters, never a storage fallback.
+- `test/persistent/harness.ts` owns the test-only native schema, fake IndexedDB seam, owner, replica build, and row inspection. That is boilerplate by nature: it exists so the feature file can stay feature-only.
+- Specialized features still write their own `prepare`, bound-owner config, locals, and post-commit Yjs/directory behavior. That is domain logic, not shared machinery.
+- `Mutation.journalOnlyHandler` is the feature-facing native write handler (it moved out of the in-memory projection module); the in-memory projection stays an adapter for tests and the cold oracle.
 
-**Outfits:** model schema, composite-key EventRow/mutation, character projection and query, membership check, SQL projection and migration, UI, and tests. The character Layer already owns identity, transport, replay and Yjs; a child model does not need another owner, journal, or app server registration. Outfit-specific behavior is mixed into character files, so file sizes cannot isolate its exact implementation cost.
+## Unchanged
 
-**Bookmarks:** declarations and descriptor, typed projection/handler Layers, owner binding, journal-only server handler, and UI/tests. Root integration adds the contract pair, the policy binding, a handler to the merged Layer and the account graph's views/commands. No browser database engine, SQL projection, or server migration is needed. A separate store still requires policy, identity/journal configuration, UI, and tests; it is not just a new table.
+Persisted journal, event, checkpoint, identity, and projection formats are unchanged, as are the native version 1 schema and its addresses. Native conflict resolution, CAS fencing, rebuild scope, and resource lifetimes are unchanged. No storage or sync dependency was added. The apply protocol is still full-journal: every apply reads and sorts the durable journal, reads the full progress set, and resolves conflicts against the full journal, so cold apply and rebuild remain quadratic in journal size in the worst case. The prior Chromium measurement in [`docs/persistent-projections.md`](docs/persistent-projections.md) §10 is prior provenance only; it was not re-run and supports no new performance claim.
 
-The features and framework originally evolved together. The meaningful distinction is where a similar feature now needs changes: domain files and explicit application composition, not shared replay, transport, status, or decoder internals.
+## Verification
 
-## 8. Tests and validation evidence
+Post-fix worker logs are retained in the session temp directory under `opencode/ergonomics-final-validation/20261208T184613-postfix/`, including the first failure trace and its error context.
 
-These are separate epochs. Historical test results do not establish full-suite verification of the Layer migration.
+Baseline `b846a74` (PR 29) recorded 325 unit tests across 51 files, typecheck, gating lint, and build passing, `format:check` clean across 196 files, and Chromium single-worker E2E of 57 passed plus 1 production-only skip, 1 production offline shell, and 2 isolated pending-upload.
 
-- **Original comparison base (`706a432d`):** typecheck; 91 unit tests / 18 files; lint with existing warnings; format check (92 files); build with existing bundle-size, module-level `use client`, and `debugName` warnings. No E2E run.
-- **Earlier refactor:** 133 unit tests / 31 files, typecheck, lint (317 warnings), formatting, and build passed; development E2E passed 34 and skipped 1 production-only case, and isolated production offline-shell passed 1. A later pre-completion run passed typecheck and 138 unit tests; its focused runs passed 19 core, 45 and 36 frontend, 26 server, and 41 core harness tests.
-- **Compaction baseline (`a5e603c`, before the Layer migration):** 153 unit tests / 35 files; focused compaction 21 tests / 5 files; 39 focused server/startup/security tests in the preceding composition work. Typecheck, lint with advisory warnings, format check, `git diff --check`, and build passed (chunk-size, bundler-directive and debug-name warnings).
-- **Historical browser caveat:** the original parallel dev run passed 33 tests, skipped 1, and had 1 unexplained identity-lock login timeout. A focused identity-lock run passed. A diagnostic full dev run passed 34 and skipped 1 production-only offline-shell case; isolated production offline-shell passed 1. The timeout was not reproduced or shown fixed. The full browser suite exercised the read-only journal probe; these runs did not exercise the Layer migration.
-- **Historical independent review and regression evidence:** the deadlock, platform-address, and journal-only handler fixes were reviewed clear. A native journal gate reproduced the deadlock with the old ordering and passed with the fix; it does not prove all histories or schedules. Journal-only handling preserved native validation, separate from authorization and resource checks.
-- **Final app verification:** `NODE_OPTIONS=--expose-gc pnpm test` passed 194 tests / 39 files. `pnpm typecheck`, `pnpm lint`, `pnpm format:check`, `git diff --check`, and `pnpm build` passed; lint/build had advisory warnings.
-- **Final browser verification:** after the lifecycle and replay fixes, the default parallel development run passed 34 and skipped 1 production-only case; isolated production offline-shell passed 1. Earlier Layer-migration browser verification had an unexplained fixture-server readiness timeout in the collaboration test; a focused run passed, and concurrent startup probes succeeded 10/10 in under three seconds. A separate earlier compaction run had an unexplained identity-lock login timeout. Neither timeout was shown fixed. Opt-in fixture diagnostics preserve startup evidence without changing the readiness deadline. Artifacts for the latest runs are `astra-fixes-dev` and `astra-fixes-prod` in the approved temporary artifact directory.
-- **Review follow-up:** all PR 13 review threads are resolved. Service shapes are inferred where appropriate, the character persistence mapper handles database and schema failures without a generic type guard, and the replica layer type is inferred. The descriptor's localized assertions remain intentionally.
-- **Post-review verification:** `pnpm test` passed 194 tests / 39 files and `pnpm typecheck` passed after the review fixes. Build and E2E have not been rerun since those fixes.
-- **Test boundaries:** Vitest uses the real native log with substituted platform storage/transport where configured. Playwright uses isolated SQLite files and independent contexts. A synthetic DOM focus event checks the actual listener/replay path, not OS-level focus/visibility dispatch. Tests do not guarantee durability after forced process closure.
+Final unit evidence on this tree: 342 tests across 54 files pass; `pnpm typecheck` exits 0; `pnpm lint` exits 0 with 490 warnings (23 in `src`, unchanged); `pnpm format:check` is clean across 194 files; `git diff --check` is clean; and `pnpm build` exits 0. An explicit `NODE_OPTIONS=--expose-gc` run of the account-runtime canonical-atom test reported 1 passed and 39 skipped. `pnpm lint:effect` is non-gating and exits 1 at exactly the `b846a74` baseline: 11 deliberate test errors, 18 warnings, and 48 messages — 77 diagnostics in both trees — with zero deltas and no new registration diagnostics.
 
-## 9. Remaining technical debt and upstream opportunities
+Post-fix browser validation, Chromium single-worker only, ran twice with no code, timeout, or retry configuration changes. The full development run (APP_PORT 43811, workers 1, retries 0) reported 56 passed, 1 failed, and 1 production-only skip. The failure was a 15-second readiness timeout in the native per-test sync server fixture in `e2e/bookmarks-persistent.spec.ts` and its fixture, before the page or any product assertion; that run did not capture server logs, so whether the server crashed, never listened, or started slowly is unknown. A focused diagnostic run with capture passed in 5.6 seconds, and a full fresh rerun (APP_PORT 43822, workers 1, retries 0) passed 57 plus 1 production-only skip, 0 failed, in 7.7 minutes. The production offline reload (E2E_PROD=1, APP_PORT 43823) passed in 18.5 seconds with the server ready in 903 ms over 4 polls. No server was left running. Only the fixture-start classification is proven; the failure is not established as a product bug, a pre-existing flake, or environment-only. One intermittent unit failure also occurred before the memoization fix in a cross-tab-hint assertion; a focused five-run pass, per-file pass, and full repass followed, and the test body was unchanged, so it is recorded as undiagnosed rather than baseline.
 
-- **Authorization infrastructure failures:** SQL and codec failures in authorization queries become defects rather than permission denials. The native authorization interface reports authorization errors separately.
-- **Pinned decoder types:** native heterogeneous event lookup and `EventGroup.ServicesServer` do not express the tag-to-payload relationship or prove its decoder requirements internally. `ReplicaDescriptor.ts` retains localized assertions; the private existing `R`/tagged-payload assertions still expose a pinned native alias gap. Contextual validation guards remain; schema-only semantics were not substituted.
-- **Replay and pending:** full journal reads/sorts, lifetime applied-entry tracking, and the checkpoint sentinel remain. Useful native seams would be bounded replay/catch-up and read-only pending inspection.
-- **Rejection and freshness:** permanent rejections need a product rollback or explicit discard strategy; diagnostics do not prove a full remote pull.
-- **Retention and selective sync:** no physical pruning, global retention, persistent local SQL projection, or selective sync. The directory can inspect cached journals without opening every replica.
-- **Account lifecycle:** multi-tab race coverage is not exhaustive. A possible initiating/current-account mutation race in `src/auth/State.ts` remains unconfirmed and was not changed by this migration.
-- **Upstream stability:** `effect/eventlog` is unstable; app-level adapters isolate some use, not the upstream risk.
+The ordinary feature and its coverage are split across [`test/persistent/fixture.ts`](test/persistent/fixture.ts), [`harness.ts`](test/persistent/harness.ts), [`vertical.test.ts`](test/persistent/vertical.test.ts), [`capability.test.ts`](test/persistent/capability.test.ts), [`projection.test.ts`](test/persistent/projection.test.ts), [`test/replica-atom-registration.test.ts`](test/replica-atom-registration.test.ts), [`test/browser-replica-persistent.test.ts`](test/browser-replica-persistent.test.ts), and the real-root same-registry two-account test in [`test/account-runtime.test.ts`](test/account-runtime.test.ts). The capability suite covers missing-table and same-name different-schema rejection before the callback with no control rows written, an app-sized owner accepting narrow bookmark/preference subsets, lazy open and release, and last-wins-but-checked providers. The projection suite covers service identity by table literal plus row (a same-row sibling table cannot close the note service), same-table different-contract rejection on `get` and every accessor, and the captured decoding service. The constructor suite adds one-memo-map rebinding with shared external dependencies, a typed rejection kept out of the journal, locals that consume the projection service, and pure Layer `E`/`R` assertions for a custom lifecycle. The default no-volatile-replay assertion lives in [`test/bookmarks-projection-integration.test.ts`](test/bookmarks-projection-integration.test.ts): its warm bookmark test boots with `no volatile replay` and hydrates only from the projection.
 
-## 10. Assessment
+Source was frozen across the browser runs; the core file hashes were identical before and after (`BrowserReplica.ts` `82f62048`, `Projection.ts` `ab738dd3`, `AccountProjection.ts` `d50eb572`, `ReplicaAtom.ts` `2cd183b3`, short hashes). Coverage remains Chromium single-worker only. Fresh-open `VersionTooNew` and `Blocked` are owner-unit evidence, not actual-UI evidence, and the parallel auth/identity-lock flakes remain known and unproven. There is no CI.
 
-The migration changes composition, not replication semantics. A new vertical has one declaration bundle and typed client/server implementations, with app-level policy and lifecycle supplied as Layers. All three current verticals use that path. The most useful simplification is compiler-visible handler and provider requirements without feature-specific activation machinery; model conflict behavior, authorization, projections and UI still belong to each feature. Final unit/static/build checks passed. Browser verification passed on diagnostic rerun and isolated production offline-shell, but the earlier unexplained parallel identity-lock timeout remains a caveat, not a resolved issue.
+## Known limits
+
+- Each replica still binds one resource; a vertical needs its own definition, descriptor, and policy, and the account root composes them.
+- `persistent` freshens only the feature subgraph; `persistentResource` and `BrowserReplica.layer` keep native memo-map semantics, so a caller reusing one bound-owner layer across accounts must build per-account (or fresh) layers and register one canonical graph per account.
+- The checked database proves declared tables; it does not prove the account scope or grant any access.
+- A projection failure after a commit is visible on read and in the change stream; it is never a mutation rejection and never a journal rollback.
+- There is no derived-schema migration, old-journal importer, automatic repair, or destructive discard. Reset is still a manual deletion of the derived `account-projection` database.
+- Native EventLog decoding types still erase some tag-to-payload relationships, so descriptors keep localized assertions; authorization infrastructure failures remain defects, not permission denials.
+
+## Where to read next
+
+- [`README.md`](README.md#add-a-replicated-vertical) is the recipe for a new ordinary vertical.
+- [`docs/persistent-projections.md`](docs/persistent-projections.md) is the architecture, persistence contract, recovery matrix, and prior measurement record.
+- [`test/persistent/fixture.ts`](test/persistent/fixture.ts) and [`test/persistent/harness.ts`](test/persistent/harness.ts) are the feature and its separate test composition.
+- [`src/character/CharacterReplica.ts`](src/character/CharacterReplica.ts) shows the specialized constructor over a custom-domain projection, with a lifecycle override, extra locals, and volatile replay.
+- [`notes/`](notes) holds dated checkpoint evidence, not current API; follow the sources above when they disagree.

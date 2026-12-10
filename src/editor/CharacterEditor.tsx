@@ -4,9 +4,13 @@ import * as Option from "effect/Option"
 import * as AsyncResult from "effect/reactivity/AsyncResult"
 import * as Schema from "effect/Schema"
 import { useEffect, useRef, useState } from "react"
+import {
+  describeCause as describeWriteFailure,
+  type AccountKey,
+} from "../app/AppRuntime.ts"
+import { useBookmarks } from "../app/bookmarks/useBookmarks.ts"
 import type { PermissionStatus } from "../auth/PermissionStatus.ts"
 import { BookmarkRow } from "../bookmarks/Bookmarks.ts"
-import { useBookmarks } from "../bookmarks/useBookmarks.ts"
 import {
   type Character,
   CharacterRow,
@@ -14,15 +18,11 @@ import {
   type DocumentField,
   OutfitRow,
 } from "../character/Character.ts"
+import type { CharacterRuntime } from "../character/CharacterRuntime.ts"
 import { OutfitId } from "../character/Outfit.ts"
-import { SessionError } from "../replication/AccountProjection.ts"
-import { ProjectionRepairRequired } from "../replication/ProjectionMaterializer.ts"
-import type { CharacterRuntime } from "../sync/CharacterRuntime.ts"
-import {
-  describeCause as describeWriteFailure,
-  type AccountKey,
-} from "../sync/ReplicaRuntime.ts"
-import { bindTextarea } from "../sync/textareaBinding.ts"
+import { bindTextarea } from "../character/textareaBinding.ts"
+import { SessionError } from "../replication/browser/AccountProjection.ts"
+import { ProjectionRepairRequired } from "../replication/projection/ProjectionMaterializer.ts"
 
 export function CharacterEditor({
   replica,

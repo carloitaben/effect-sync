@@ -8,12 +8,14 @@ import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import { Suspense, use, useEffect, useMemo, useRef, useState } from "react"
 import { browser } from "react-dom"
+import { accountKey, describeCause, useDirectory } from "../app/AppRuntime.ts"
+import { BookmarksPanel } from "../app/bookmarks/BookmarksPanel.tsx"
+import { useBookmarks } from "../app/bookmarks/useBookmarks.ts"
+import { useReplica } from "../app/CharacterHooks.ts"
 import { AccessManager } from "../auth/AccessManager.tsx"
 import type { PermissionStatus } from "../auth/PermissionStatus.ts"
 import * as AuthState from "../auth/State.ts"
 import { BookmarkRow } from "../bookmarks/Bookmarks.ts"
-import { BookmarksPanel } from "../bookmarks/BookmarksPanel.tsx"
-import { useBookmarks } from "../bookmarks/useBookmarks.ts"
 import { DirectoryQuery } from "../directory/Directory.ts"
 import { DirectoryPanel } from "../directory/DirectoryPanel.tsx"
 import { CharacterEditor } from "../editor/CharacterEditor.tsx"
@@ -23,13 +25,7 @@ import {
   SyncStatus,
   useNavigatorOnline,
 } from "../editor/SyncPanel.tsx"
-import {
-  accountKey,
-  describeCause,
-  useDirectory,
-  useReplica,
-  useSubscriptionRef,
-} from "../sync/ReplicaRuntime.ts"
+import { useSubscriptionRef } from "../replication/ReplicaReact.ts"
 
 const DEFAULT_SERVER_URL =
   import.meta.env.VITE_SYNC_URL ?? "http://localhost:3001"

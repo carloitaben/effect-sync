@@ -6,11 +6,8 @@ import * as Option from "effect/Option"
 import * as Semaphore from "effect/Semaphore"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
-import {
-  journalOnlyHandler,
-  makeMapProjection,
-} from "../replication/RowProjection.ts"
-import * as Bridge from "../sync/YjsEventLogBridge.ts"
+import * as Mutation from "../replication/Mutation.ts"
+import { makeMapProjection } from "../replication/projection/MemoryProjection.ts"
 import {
   type Character,
   CharacterRow,
@@ -25,14 +22,15 @@ import {
 } from "./Character.ts"
 import { Local } from "./CharacterLocal.ts"
 import {
+  CharacterProjection,
   applyCharacterPresence,
   characterPresenceOf,
   outfitsOf,
   resolveCharacter,
   type CharacterPresence,
 } from "./CharacterProjection.ts"
-import { CharacterProjectionRuntime } from "./CharacterProjectionRuntime.ts"
 import type { Outfit } from "./Outfit.ts"
+import * as Bridge from "./YjsEventLogBridge.ts"
 
 /**
  * Explicit in-memory projection for tests and the memory adapter. It owns only
@@ -187,11 +185,11 @@ export const memoryChanges = Effect.gen(function* () {
 /** Persistent structured reads always apply the durable journal first. */
 const readCharacterPersistent = ReadCharacter.toLayer(
   Effect.gen(function* () {
-    const runtime = yield* CharacterProjectionRuntime
+    const projection = yield* CharacterProjection.get
     const local = yield* Local
     return () =>
       Effect.gen(function* () {
-        const rows = yield* runtime.all.pipe(Effect.orDie)
+        const rows = yield* projection.all.pipe(Effect.orDie)
         const seed = yield* SubscriptionRef.get(local.seed)
         return characterFrom(characterPresenceOf(rows), seed)
       })
@@ -200,11 +198,11 @@ const readCharacterPersistent = ReadCharacter.toLayer(
 
 const readCharacterInitializedPersistent = ReadCharacterInitialized.toLayer(
   Effect.gen(function* () {
-    const runtime = yield* CharacterProjectionRuntime
+    const projection = yield* CharacterProjection.get
     const local = yield* Local
     return () =>
       Effect.gen(function* () {
-        const rows = yield* runtime.all.pipe(Effect.orDie)
+        const rows = yield* projection.all.pipe(Effect.orDie)
         const seed = yield* SubscriptionRef.get(local.seed)
         return (
           resolveCharacter(
@@ -218,9 +216,9 @@ const readCharacterInitializedPersistent = ReadCharacterInitialized.toLayer(
 
 const readOutfitPersistent = ReadOutfit.toLayer(
   Effect.gen(function* () {
-    const runtime = yield* CharacterProjectionRuntime
+    const projection = yield* CharacterProjection.get
     return ({ payload }) =>
-      runtime.all.pipe(
+      projection.all.pipe(
         Effect.orDie,
         Effect.map((rows) =>
           outfitsOf(rows).find(
@@ -233,9 +231,9 @@ const readOutfitPersistent = ReadOutfit.toLayer(
 
 const listOutfitsPersistent = ListOutfits.toLayer(
   Effect.gen(function* () {
-    const runtime = yield* CharacterProjectionRuntime
+    const projection = yield* CharacterProjection.get
     return () =>
-      runtime.all.pipe(
+      projection.all.pipe(
         Effect.orDie,
         Effect.map((rows) => outfitsOf(rows)),
       )
@@ -250,16 +248,16 @@ export const persistentQueryLayer = Layer.mergeAll(
 )
 
 export const persistentMutationLayer = Layer.mergeAll(
-  WriteCharacter.toLayer(journalOnlyHandler(CharacterRow)),
-  WriteOutfit.toLayer(journalOnlyHandler(OutfitRow)),
+  WriteCharacter.toLayer(Mutation.journalOnlyHandler(CharacterRow)),
+  WriteOutfit.toLayer(Mutation.journalOnlyHandler(OutfitRow)),
   documentLayer,
 )
 
 export const persistentChanges = Effect.gen(function* () {
-  const runtime = yield* CharacterProjectionRuntime
+  const projection = yield* CharacterProjection.get
   const local = yield* Local
   return Stream.mergeAll(
-    [runtime.changes, Stream.as(local.seedChanges, undefined)],
+    [projection.changes, Stream.as(local.seedChanges, undefined)],
     { concurrency: "unbounded", bufferSize: 1 },
   )
 })

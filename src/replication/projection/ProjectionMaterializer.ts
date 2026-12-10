@@ -11,30 +11,30 @@ import * as Ref from "effect/Ref"
 import * as Semaphore from "effect/Semaphore"
 import * as Stream from "effect/Stream"
 import type {
-  AccountProjection,
   Handle,
+  ProjectionAccess,
+  ProjectionDatabaseMismatch,
   SessionError,
-} from "./AccountProjection.ts"
+} from "../browser/AccountProjection.ts"
+import { conflictsFor } from "../JournalReplay.ts"
 import {
-  type AccountProjectionVersion,
+  type ProjectionControlNames,
+  type ProjectionControlVersion,
   ProjectionMetaTable,
   ProjectionProgressTable,
   type ProjectionMetaRow,
   type ProjectionProgressRow,
-} from "./AccountProjectionSchema.ts"
-import { conflictsFor } from "./JournalReplay.ts"
+} from "./ProjectionSchema.ts"
 
 /**
- * Materialization is bound to the whole account projection version, which is
- * the single place additive tables are declared. A caller cannot supply a
- * version without the control tables, so no runtime table lookup can miss.
+ * Materialization is generic over the caller's resource table; the native
+ * version is always that table plus the shared control tables, so every store a
+ * transaction names is declared by construction.
  */
-type AccountVersion = typeof AccountProjectionVersion
-type AccountTable = IndexedDbTable.TableName<
-  IndexedDbVersion.Tables<AccountVersion>
->
-type AccountQueryBuilder =
-  IndexedDbQueryBuilder.IndexedDbQueryBuilder<AccountVersion>
+type ProjectionTables<Version extends IndexedDbVersion.AnyWithProps> =
+  IndexedDbVersion.Tables<Version>
+type ProjectionQueryBuilder<Version extends IndexedDbVersion.AnyWithProps> =
+  IndexedDbQueryBuilder.IndexedDbQueryBuilder<Version>
 
 /** The durable work a materializer can fail while doing. */
 export type ProjectionOperation =
@@ -86,6 +86,7 @@ export class ProjectionBindingError extends Data.TaggedError(
 export type ProjectionFailure =
   | ProjectionError
   | ProjectionRepairRequired
+  | ProjectionDatabaseMismatch
   | SessionError
 
 class CasConflict extends Data.TaggedError("ProjectionCasConflict")<{}> {}
@@ -125,31 +126,35 @@ export type ProjectionRowChange<Row> =
  * row operations; it never opens an IndexedDB transaction. Reads and writes stay
  * namespace-scoped so sibling resources can share one physical table.
  */
-export interface ProjectionDomain<Row> {
+export interface ProjectionDomain<
+  Version extends IndexedDbVersion.AnyWithProps,
+  Row,
+  R = never,
+> {
   readonly schemaVersion: number
-  readonly table: AccountTable
+  readonly table: IndexedDbTable.TableName<ProjectionTables<Version>>
   readonly isRelevant: (entry: EventJournal.Entry) => boolean
   readonly keyOf: (row: Row) => string
   readonly prepare: (options: {
     readonly storeId: EventLogMessage.StoreId
     readonly entry: EventJournal.Entry
     readonly conflicts: ReadonlyArray<EventJournal.Entry>
-  }) => Effect.Effect<ReadonlyArray<ProjectionRowOp<Row>>, ProjectionError>
+  }) => Effect.Effect<ReadonlyArray<ProjectionRowOp<Row>>, ProjectionError, R>
   readonly readRows: (
-    qb: AccountQueryBuilder,
+    qb: ProjectionQueryBuilder<Version>,
     namespace: string,
   ) => Effect.Effect<ReadonlyArray<Row>, ProjectionError>
   readonly readRow: (
-    qb: AccountQueryBuilder,
+    qb: ProjectionQueryBuilder<Version>,
     namespace: string,
     key: string,
   ) => Effect.Effect<Row | undefined, ProjectionError>
   readonly clearRows: (
-    qb: AccountQueryBuilder,
+    qb: ProjectionQueryBuilder<Version>,
     namespace: string,
   ) => Effect.Effect<void, ProjectionError>
   readonly writeRows: (
-    qb: AccountQueryBuilder,
+    qb: ProjectionQueryBuilder<Version>,
     namespace: string,
     changes: ReadonlyArray<ProjectionRowChange<Row>>,
   ) => Effect.Effect<void, ProjectionError>
@@ -199,10 +204,21 @@ const projectionError = (
   cause: unknown,
 ): ProjectionError => new ProjectionError({ operation, cause })
 
-const metaTableOf = (qb: AccountQueryBuilder) =>
+/**
+ * Control rows are read through the control-only native version. It is a
+ * subset of every projection version, so the same open query builder satisfies
+ * it; the transaction table list still comes from the caller's version.
+ */
+type ControlQueryBuilder = ProjectionQueryBuilder<ProjectionControlVersion>
+
+const controlQueryBuilder = <Version extends IndexedDbVersion.AnyWithProps>(
+  qb: ProjectionQueryBuilder<Version>,
+): ControlQueryBuilder => qb as unknown as ControlQueryBuilder
+
+const metaTableOf = (qb: ControlQueryBuilder) =>
   qb.from(ProjectionMetaTable.tableName)
 
-const progressTableOf = (qb: AccountQueryBuilder) =>
+const progressTableOf = (qb: ControlQueryBuilder) =>
   qb.from(ProjectionProgressTable.tableName)
 
 /** Wrap only native query-builder failures; every other typed error passes through. */
@@ -215,7 +231,7 @@ const mapQueryFailure = <A, E, R>(
   )
 
 const readMeta = (
-  qb: AccountQueryBuilder,
+  qb: ControlQueryBuilder,
   namespace: string,
 ): Effect.Effect<
   ProjectionMetaRow | undefined,
@@ -227,7 +243,7 @@ const readMeta = (
     .pipe(Effect.map((rows) => rows[0]))
 
 const readProgress = (
-  qb: AccountQueryBuilder,
+  qb: ControlQueryBuilder,
   namespace: string,
 ): Effect.Effect<
   ReadonlyArray<ProjectionProgressRow>,
@@ -235,7 +251,7 @@ const readProgress = (
 > => progressTableOf(qb).select("byNamespace").equals(namespace)
 
 const readProgressCount = (
-  qb: AccountQueryBuilder,
+  qb: ControlQueryBuilder,
   namespace: string,
 ): Effect.Effect<number, IndexedDbQueryBuilder.IndexedDbQueryError> =>
   progressTableOf(qb).count("byNamespace").equals(namespace)
@@ -264,8 +280,17 @@ const progressRows = (
  * The journal is only read here; it is never deleted, and a commit writes rows,
  * progress, and the monotonic revision in one native transaction.
  */
-export const makeProjectionMaterializer = <Row>(options: {
-  readonly owner: AccountProjection<AccountVersion>
+export const makeProjectionMaterializer = <
+  Row,
+  Version extends IndexedDbVersion.AnyWithProps,
+  R = never,
+>(options: {
+  /**
+   * The explicit typed owner seam. Ordinary composition supplies the checked
+   * capability's `use` (which validates the real tables first); specialized
+   * and infrastructure tests may pass an `AccountProjection` directly.
+   */
+  readonly owner: ProjectionAccess<Version>
   readonly journal: EventJournal.EventJournal["Service"]
   readonly storeId: EventLogMessage.StoreId
   /**
@@ -278,9 +303,14 @@ export const makeProjectionMaterializer = <Row>(options: {
     readonly parse: (storeId: string) => string | undefined
     readonly resourceKey: string
   }
-  readonly domain: ProjectionDomain<Row>
-}): Effect.Effect<ProjectionMaterializer<Row>, ProjectionBindingError> =>
+  /** The shared control-table names of the caller's native version. */
+  readonly controls: ProjectionControlNames<Version>
+  readonly domain: ProjectionDomain<Version, Row, R>
+}): Effect.Effect<ProjectionMaterializer<Row>, ProjectionBindingError, R> =>
   Effect.gen(function* () {
+    // Capture the domain's environment once: `prepare` is the only hook that
+    // may need services, and every later apply/rebuild call is environment-free.
+    const domainContext = yield* Effect.context<R>()
     const namespace = String(options.storeId)
     if (options.binding.parse(namespace) !== options.binding.resourceKey)
       return yield* new ProjectionBindingError({
@@ -288,30 +318,32 @@ export const makeProjectionMaterializer = <Row>(options: {
         resourceKey: options.binding.resourceKey,
       })
 
-    const { owner, journal, domain, storeId } = options
+    const { owner, journal, domain, storeId, controls } = options
     const permit = yield* Semaphore.make(1)
     const knownRevision = yield* Ref.make(0)
     const health = yield* Ref.make<Health>({ _tag: "Healthy" })
     const committed = yield* PubSub.unbounded<void>()
-    const tables = [
-      domain.table,
-      ProjectionMetaTable.tableName,
-      ProjectionProgressTable.tableName,
-    ] as const
+    const tables = [domain.table, controls.meta, controls.progress] as const
 
     const readJournal = journal.entries.pipe(
       Effect.mapError((cause) => projectionError("journal-read", cause)),
     )
 
     const readControl = (
-      handle: Handle<AccountVersion>,
+      handle: Handle<Version>,
     ): Effect.Effect<ControlSnapshot<Row>, ProjectionFailure> =>
       mapQueryFailure(
         "read",
         handle.qb.withTransaction({ tables, mode: "readonly" })(
           Effect.gen(function* () {
-            const meta = yield* readMeta(handle.qb, namespace)
-            const progress = yield* readProgress(handle.qb, namespace)
+            const meta = yield* readMeta(
+              controlQueryBuilder(handle.qb),
+              namespace,
+            )
+            const progress = yield* readProgress(
+              controlQueryBuilder(handle.qb),
+              namespace,
+            )
             if (meta !== undefined)
               return { meta, progress, revision: meta.revision }
             const orphanRows = yield* domain.readRows(handle.qb, namespace)
@@ -336,7 +368,7 @@ export const makeProjectionMaterializer = <Row>(options: {
       })
 
     const prepareChanges = (
-      handle: Handle<AccountVersion>,
+      handle: Handle<Version>,
       entries: ReadonlyArray<EventJournal.Entry>,
       journalEntries: ReadonlyArray<EventJournal.Entry>,
       mode: "persisted" | "empty",
@@ -357,11 +389,13 @@ export const makeProjectionMaterializer = <Row>(options: {
             return yield* domain.readRow(handle.qb, namespace, key)
           })
         for (const entry of entries) {
-          const ops = yield* domain.prepare({
-            storeId,
-            entry,
-            conflicts: conflictsFor(journalEntries, entry),
-          })
+          const ops = yield* domain
+            .prepare({
+              storeId,
+              entry,
+              conflicts: conflictsFor(journalEntries, entry),
+            })
+            .pipe(Effect.provide(domainContext))
           for (const op of ops) {
             switch (op._tag) {
               case "set": {
@@ -399,7 +433,7 @@ export const makeProjectionMaterializer = <Row>(options: {
       })
 
     const commit = (
-      handle: Handle<AccountVersion>,
+      handle: Handle<Version>,
       snapshot: ControlSnapshot<Row>,
       entries: ReadonlyArray<EventJournal.Entry>,
       changes: ReadonlyArray<ProjectionRowChange<Row>>,
@@ -410,7 +444,10 @@ export const makeProjectionMaterializer = <Row>(options: {
         rebuilt ? "rebuild" : "apply",
         handle.qb.withTransaction({ tables, mode: "readwrite" })(
           Effect.gen(function* () {
-            const meta = yield* readMeta(handle.qb, namespace)
+            const meta = yield* readMeta(
+              controlQueryBuilder(handle.qb),
+              namespace,
+            )
             // An explicit rebuild is the repair for a content-schema mismatch.
             if (!rebuilt) yield* requireSchema(meta, domain.schemaVersion)
             // Revision CAS alone fences apply and rebuild against a newer peer.
@@ -419,18 +456,18 @@ export const makeProjectionMaterializer = <Row>(options: {
 
             if (rebuilt) {
               yield* domain.clearRows(handle.qb, namespace)
-              yield* progressTableOf(handle.qb)
+              yield* progressTableOf(controlQueryBuilder(handle.qb))
                 .delete("byNamespace")
                 .equals(namespace)
             }
             if (changes.length > 0)
               yield* domain.writeRows(handle.qb, namespace, changes)
             if (entries.length > 0)
-              yield* progressTableOf(handle.qb).upsertAll([
+              yield* progressTableOf(controlQueryBuilder(handle.qb)).upsertAll([
                 ...progressRows(namespace, entries),
               ])
             const nextRevision = baseRevision + 1
-            yield* metaTableOf(handle.qb).upsert({
+            yield* metaTableOf(controlQueryBuilder(handle.qb)).upsert({
               namespace,
               schemaVersion: domain.schemaVersion,
               revision: nextRevision,
@@ -457,7 +494,7 @@ export const makeProjectionMaterializer = <Row>(options: {
         ),
       )
 
-    const applyAttempt = (handle: Handle<AccountVersion>) =>
+    const applyAttempt = (handle: Handle<Version>) =>
       Effect.gen(function* () {
         const snapshot = yield* readControl(handle)
         const entries = yield* readJournal
@@ -504,7 +541,7 @@ export const makeProjectionMaterializer = <Row>(options: {
         }
       })
 
-    const rebuildAttempt = (handle: Handle<AccountVersion>) =>
+    const rebuildAttempt = (handle: Handle<Version>) =>
       Effect.gen(function* () {
         const snapshot = yield* readControl(handle)
         const entries = yield* readJournal
@@ -535,9 +572,9 @@ export const makeProjectionMaterializer = <Row>(options: {
         }
       })
 
-    const noteFailure = <A, E extends ProjectionFailure, R>(
-      effect: Effect.Effect<A, E, R>,
-    ): Effect.Effect<A, E, R> =>
+    const noteFailure = <A, E extends ProjectionFailure, R2>(
+      effect: Effect.Effect<A, E, R2>,
+    ): Effect.Effect<A, E, R2> =>
       effect.pipe(
         Effect.tapError((error) =>
           error instanceof ProjectionRepairRequired
@@ -562,7 +599,7 @@ export const makeProjectionMaterializer = <Row>(options: {
     const materialize = (
       operation: "apply" | "rebuild",
       attempt: (
-        handle: Handle<AccountVersion>,
+        handle: Handle<Version>,
       ) => Effect.Effect<
         MaterializationResult,
         ProjectionFailure | CasConflict
@@ -583,7 +620,7 @@ export const makeProjectionMaterializer = <Row>(options: {
 
     const readValidated = <A>(
       read: (
-        handle: Handle<AccountVersion>,
+        handle: Handle<Version>,
       ) => Effect.Effect<
         A,
         ProjectionError | IndexedDbQueryBuilder.IndexedDbQueryError
@@ -602,7 +639,10 @@ export const makeProjectionMaterializer = <Row>(options: {
                     return yield* new ProjectionRepairRequired({
                       reason: current.reason,
                     })
-                  const meta = yield* readMeta(handle.qb, namespace)
+                  const meta = yield* readMeta(
+                    controlQueryBuilder(handle.qb),
+                    namespace,
+                  )
                   yield* requireSchema(meta, domain.schemaVersion)
                   const known = yield* Ref.get(knownRevision)
                   if (meta === undefined && known > 0)
@@ -614,7 +654,7 @@ export const makeProjectionMaterializer = <Row>(options: {
                       reason: "materialization",
                     })
                   const progressCount = yield* readProgressCount(
-                    handle.qb,
+                    controlQueryBuilder(handle.qb),
                     namespace,
                   )
                   if (meta === undefined && progressCount > 0)

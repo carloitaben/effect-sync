@@ -26,13 +26,13 @@ Scalars live in `CharacterRow.v1` events. Text edits are binary Yjs updates insi
 
 ### Browser lifecycle
 
-[`ReplicaRuntime.ts`](src/sync/ReplicaRuntime.ts) shares one WebSocket protocol per active server/account runtime. Each character, preferences, and private bookmarks graph binds **one** store and projection; graphs share transport, not data. [`BrowserReplica.layer`](src/replication/BrowserReplica.ts) builds that bound graph. Internally, [`Replica.openLog`](src/replication/Replica.ts) resolves the address, initializes identity, installs native handlers, attaches journal hint consumers before the first journal read when the replica replays anything, replays only the event tags that replica requests, and starts sync and status observation. It is infrastructure, not the feature opening API. See [Persistent projections](docs/persistent-projections.md) for the full lifecycle.
+[`AppRuntime.ts`](src/app/AppRuntime.ts) shares one WebSocket protocol per active server/account runtime. Each character, preferences, and private bookmarks graph binds **one** store and projection; graphs share transport, not data. [`BrowserReplica.persistent`](src/replication/BrowserReplica.ts) composes a projection-backed vertical from its definition, descriptor, projection, handlers, and compaction: one account binding, the journal-first lifecycle, and the default change stream and replay selection. [`BrowserReplica.layer`](src/replication/BrowserReplica.ts) remains the lower-level bound-graph seam. Internally, [`Replica.openLog`](src/replication/Replica.ts) resolves the address, initializes identity, installs native handlers, attaches journal hint consumers before the first journal read when the replica replays anything, replays only the event tags that replica requests, and starts sync and status observation. It is infrastructure, not the feature opening API. See [Persistent projections](docs/persistent-projections.md) for the full lifecycle.
 
-[`ReplicaPlatform.ts`](src/replication/ReplicaPlatform.ts) defines the platform and address helpers; [`BrowserPlatform.ts`](src/sync/BrowserPlatform.ts) supplies browser storage and transport. The account resolver scopes physical journal addresses and related remote-ID, offline, and hint keys by server and account. A physical address is not a native EventLog store ID. Browser identity startup requires Web Locks and fails explicitly when they are unavailable; there is no lockless identity path.
+[`ReplicaPlatform.ts`](src/replication/ReplicaPlatform.ts) defines the platform and address helpers; [`BrowserPlatform.ts`](src/app/BrowserPlatform.ts) supplies browser storage and transport. The account resolver scopes physical journal addresses and related remote-ID, offline, and hint keys by server and account. A physical address is not a native EventLog store ID. Browser identity startup requires Web Locks and fails explicitly when they are unavailable; there is no lockless identity path.
 
 ### Persistent projections
 
-The persistent browser projection is the default for bookmarks, characters/outfits, preferences, and the directory cache. [`AccountProjection.ts`](src/replication/AccountProjection.ts) lazily opens one account-scoped `account-projection` IndexedDB database; [`AccountProjectionSchema.ts`](src/replication/AccountProjectionSchema.ts) creates every current store in one native version 1. Derived rows are namespaced by resource and rebuilt from the durable journal by [`ProjectionMaterializer.ts`](src/replication/ProjectionMaterializer.ts).
+The persistent browser projection is the default for bookmarks, characters/outfits, preferences, and the directory cache. [`AccountProjection.ts`](src/replication/browser/AccountProjection.ts) lazily opens one account-scoped `account-projection` IndexedDB database as one non-version-parameterized `ProjectionDatabase` capability. Each projection calls `use(version)` and the acquired database must declare the exact requested tables before a query builder is handed out; a missing or same-name different-schema table fails visibly before any write. [`AppDatabase.ts`](src/app/AppDatabase.ts) composes every resource table and the two control tables into one native version and creates each store and index in the initial migration. A resource declares only its own table and `Projection.version(table)`; derived rows are namespaced by resource and rebuilt from the durable journal by [`ProjectionMaterializer.ts`](src/replication/projection/ProjectionMaterializer.ts). An ordinary row projection is one explicit table plus `Projection.eventRow`; a custom row shape uses `Projection.make`, which keeps namespaced storage in the factory and the domain-specific reduce in the feature. The recipe below is the complete path.
 
 A completed local write commits the journal first, then awaits materialization; a structured content read (bookmarks, characters, preferences) reconciles the journal before serving rows, while directory reads serve the cache table only. It does not wait for the network. Rebuilding a projection touches only that resource's derived rows and applied progress. It never deletes journal entries, pending uploads, remote checkpoints, markers, a sibling resource, or the live Yjs document. If derived storage fails, the UI shows an explicit reload/rebuild recovery path; it never reports a rolled-back journal commit or retries the mutation as a duplicate.
 
@@ -65,18 +65,22 @@ The directory refreshes on open, manual refresh, reconnect, visible tab resume, 
 Follow bookmarks when a feature has an independent access, journal, or lifecycle boundary. If the data belongs to a character, extend the character vertical instead. A new table alone is not a reason to create a replica.
 
 ```text
-Model + event-backed Mutation + Query ─▶ Definition
-                                          ├─ BrowserReplica.layer(bound owner, …)
-                                          │   └─ ReplicaAtom.make ─▶ UI
-                                          └─ app contract + server policy/handlers
-                                              └─ ServerStore.layer / SyncServer.layer
+Definition ◀── Model, EventRow, event-backed Mutation, Query
+    │
+    ├── explicit IndexedDbTable + Projection.version
+    │       └── Projection.eventRow / Projection.make ─▶ ProjectionDefinition
+    ├── ordinary handler layer ─▶ journalOnlyHandler + projection.all
+    └── BrowserReplica.persistent(Definition, options)
+            └── AppReplicas · AppDatabase · AppRuntime (ReplicaAtom.register) · AppServer
 ```
+
+The replication core is domain-free: `src/replication` imports no feature and no app module, enforced by a TypeScript source-closure check in [`test/replication-import-boundary.test.ts`](test/replication-import-boundary.test.ts) (literal dynamic and type-only forms included; a computed runtime import expression is outside what a static check can prove). A new ordinary vertical adds feature files, one table to the app schema, one replica entry, and one server policy/handler registration; it needs no changes inside `src/replication`.
 
 This API follows the composition shape of `effect-local` at `4ad70672`, not its engine. `Mutation.make(name, { version, event })` wraps a native event to keep its wire tag, payload, key, success, and error semantics. The app supplies native journaling and protocol through a browser owner, not browser SQL. Each graph targets one bound resource, even when several share account transport. There is no SQL-backed optimistic mutation or rebase engine, and this API does not promise schema evolution, encrypted sync, or ephemeral replicas.
 
 ### Replication module relationships
 
-The arrows show what is supplied to or composed into another module, not a sequence of network calls. These modules live in [`src/replication`](src/replication).
+The arrows show what is supplied to or composed into another module, not a sequence of network calls. These modules live in [`src/replication`](src/replication), except the app inventory and schema roots.
 
 ```mermaid
 flowchart TD
@@ -85,11 +89,13 @@ flowchart TD
   Query["Query<br/>read operation"]
   Definition["Definition<br/>models + mutations + queries"]
   Descriptor["ReplicaDescriptor<br/>event decoding + resource metadata"]
-  Contracts["ApplicationReplicaContract<br/>feature definitions + descriptors"]
+  Projection["Projection.eventRow / make<br/>explicit table → definition"]
+  Schema["AppDatabase<br/>native version + stores"]
+  Contracts["AppReplicas<br/>feature definitions + descriptors"]
   Policy["ResourcePolicy<br/>store routing + validation"]
-  Browser["BrowserReplica<br/>bound resource + handlers"]
+  Browser["BrowserReplica.persistent<br/>bound resource + projection"]
   Replica["Replica<br/>journal, replay + sync lifecycle"]
-  Atom["ReplicaAtom<br/>query + mutation atoms"]
+  Atom["ReplicaAtom<br/>registered query + command atoms"]
   Store["ServerStore<br/>native handlers + authorization"]
   Server["SyncServer<br/>RPC server layer"]
   Native["Effect EventLog<br/>journal + replication"]
@@ -97,14 +103,16 @@ flowchart TD
   Model --> Definition
   Mutation --> Definition
   Query --> Definition
+  Mutation -->|"EventRow"| Projection
   Mutation -->|"native event group"| Descriptor
+  Projection -->|"definition"| Browser
+  Definition --> Browser
+  Schema -->|"account database capability"| Browser
   Definition --> Contracts
   Descriptor --> Contracts
   Contracts --> Policy
   Contracts -->|"application mutations"| Store
   Policy -->|"authorization"| Store
-  Definition --> Browser
-  Descriptor -->|"resource metadata"| Browser
   Browser --> Replica
   Browser --> Atom
   Replica --> Native
@@ -112,7 +120,27 @@ flowchart TD
   Store --> Server
 ```
 
-Feature code supplies the descriptors, definitions, handlers, and access policies. `ApplicationReplicaContract` checks that each descriptor's events match its definition; `ResourcePolicy` combines descriptor validation with feature authorization. `BrowserReplica` binds one resource, while `Replica` and `ServerStore` compose the native EventLog machinery on their respective sides.
+Feature code supplies the model/EventRow/mutation/query, the explicit table, the projection definition, the handlers, and the access policy. `AppReplicas` lists the contracts; `Definition.checkResourceEventContracts` checks that each descriptor's events match its definition; `ResourcePolicy` combines descriptor validation with feature authorization. `BrowserReplica.persistent` binds one resource and provides the projection service to its handlers, `ReplicaAtom.register` exposes that bound graph to React, and the server-side `ServerStore` composes the native EventLog machinery on its own side.
+
+### File set for one ordinary vertical
+
+Bookmarks is the reference implementation:
+
+```text
+src/bookmarks/
+├── Bookmarks.ts              # Model, EventRow, Mutation, Query, Definition, store, compaction
+├── BookmarksDescriptor.ts    # descriptor: events + resource + optional validateEntry
+├── BookmarkProjection.ts     # IndexedDbTable + Projection.version + Projection.eventRow
+├── BookmarkHandlers.ts       # journal-only write handler + projection-read query handler
+├── BookmarksReplica.ts       # BrowserReplica.persistent composition + memory adapter
+└── BookmarksServer.ts        # journal-only server mutation handler
+
+src/app/bookmarks/
+├── useBookmarks.ts           # bound query + command through AppRuntime
+└── BookmarksPanel.tsx        # UI
+```
+
+[`test/persistent/fixture.ts`](test/persistent/fixture.ts) is the smallest complete feature; [`test/persistent/harness.ts`](test/persistent/harness.ts) holds its test-only native schema, owner, fake IndexedDB seam, and row inspection.
 
 ### 1. Declare the feature
 
@@ -162,65 +190,122 @@ export const BookmarksDefinition = Definition.make({
 
 Define store metadata with `ReplicaDescriptor.make`; [`BookmarksDescriptor.ts`](src/bookmarks/BookmarksDescriptor.ts) uses `BookmarkEvents = WriteBookmark.eventGroup`, `bookmarks:<userId>`, a non-empty account key, and a logical journal name. Native metadata supplies payload decoding and key derivation. If a domain needs extra membership checks, `validateEntry` takes `{ entry, event, resourceKey }`; see [`CharacterDescriptor.ts`](src/character/CharacterDescriptor.ts) for checking decoded outfit/character association. It does not duplicate payload codecs.
 
-### 2. Implement handlers and supply the browser owner
+### 2. Declare the native table and the projection
 
-[`BookmarkHandlers.ts`](src/bookmarks/BookmarkHandlers.ts) implements the declared operations against a scoped in-memory `Projection` service. `.toLayer` takes a handler or a typed Effect that builds one:
+Storage is explicit. Declare an `IndexedDbTable` whose key path is `["namespace", <key>]`, whose schema has a string `namespace` field, and which has a `byNamespace` index on that field. Both the namespace and key fields must be identity-encoded strings: `String`, a string `Literal`, a `TemplateLiteral`, or a union of those, with no transform, so the value written is the value looked up. A numeric or transformed key must be stored in an explicit string column; a custom domain maps its original numeric or composite event key to a string `rowKey`. Build the narrow version from the table; `Projection.version` adds the shared `projection-progress` and `projection-meta` tables. From [`BookmarkProjection.ts`](src/bookmarks/BookmarkProjection.ts):
 
 ```ts
-const readBookmarks = ReadBookmarks.toLayer(
-  Effect.map(
-    Projection,
-    (projection) => () => SubscriptionRef.get(projection.ref),
-  ),
-)
+export const BookmarkProjectionTable = IndexedDbTable.make({
+  name: "bookmark-resource",
+  schema: Schema.Struct({
+    namespace: Schema.String,
+    ...Bookmark.fields,
+  }),
+  keyPath: ["namespace", "characterId"],
+  indexes: { byNamespace: "namespace" },
+})
 
-const writeBookmark = WriteBookmark.toLayer(
-  Effect.map(Projection, (projection) =>
-    EventRow.handler(BookmarkRow, projection),
-  ),
+export const BookmarkProjectionVersion = Projection.version(
+  BookmarkProjectionTable,
 )
-
-export const layer = Layer.merge(writeBookmark, readBookmarks)
 ```
 
-That memory handler layer is what `layerMemory` wires into `BrowserReplica` with `replayAll`. The app's `browserOwner` Layer supplies the account ID, platform, shared transport state, and the account projection owner. [`BookmarksReplica.ts`](src/bookmarks/BookmarksReplica.ts) binds that owner to its account resource, builds a per-replica projection runtime, and provides the persistent handlers:
+An ordinary EventRow whose single string key is also a stored field uses `Projection.eventRow`. Import the factory namespace and pass the native version value, its table, and the content schema version; there is no `<Version>` type currying. The table must be the exact value that version declares.
 
 ```ts
-const resource = {
+import * as Projection from "../replication/projection/Projection.ts"
+
+export const BookmarkProjection = Projection.eventRow(BookmarkRow, {
+  version: BookmarkProjectionVersion,
+  table: BookmarkProjectionTable,
+  schemaVersion: 1,
+})
+```
+
+The factory owns relevance, key parsing, payload and conflict decoding, the native `EventRow` conflict resolver, and namespaced read/write/clear. It rejects a table without the namespaced key path or index, a reserved projection control table, a table the version does not declare (including a same-name lookalike), a row that declares `namespace`, a declared or composite key, a non-string key, or EventRow field names that do not match the table row. Those are `ProjectionConfigError`s at construction. A malformed stored key is an absent read and a delete no-op.
+
+The returned `ProjectionDefinition` is the feature's read surface: `all` (apply-first), `persisted` (durable rows, no apply), `changes`, `rebuild`, and `get` (the validated runtime, for `afterWrite` or a custom local). Its service key is the native table literal and it captures a frozen contract, so a provider from a same-named table with a different definition is rejected as `ProjectionProviderMismatch`. The `service` field is `@internal` provisioning for the persistent constructor; feature handlers use the accessors, not the raw tag.
+
+Use `Projection.make` for a custom domain. It takes the same `version`, `table`, and `schemaVersion` plus `isRelevant`, `keyOf`, and `prepare`; its row type is the native table's decoded row, so the domain cannot claim stripped or extra fields. Character presence/outfits in [`CharacterProjection.ts`](src/character/CharacterProjection.ts) is the custom example.
+
+A payload decoder that needs services keeps those requirements on the projection definition. The materializer captures that environment once at construction, so applies and rebuilds are environment-free afterwards; the replica layer requires the services and callers supply them with `Layer.provide`.
+
+The explicit table is the only native storage truth; neither factory entry point derives or rewrites it. `AppDatabase` composes every resource table into the physical schema; a domain never imports that composition.
+
+### 3. Write the ordinary handler layer
+
+The native write handler stays journal-only: `Mutation.journalOnlyHandler` validates the payload and resolves set/patch/remove without writing rows. The query handler reads through the projection service, which the persistent constructor provides. `.toLayer` accepts a handler or an Effect that builds one; construction errors and requirements stay in the Layer's `E`/`R`. From [`BookmarkHandlers.ts`](src/bookmarks/BookmarkHandlers.ts):
+
+```ts
+export const layer = Layer.merge(
+  WriteBookmark.toLayer(Mutation.journalOnlyHandler(BookmarkRow)),
+  ReadBookmarks.toLayer(
+    Effect.map(
+      BookmarkProjection.get,
+      (projection) => () =>
+        projection.all.pipe(Effect.orDie, Effect.map(toBookmarks)),
+    ),
+  ),
+)
+```
+
+`projection.all` applies any missing journal entries before reading persisted rows, so a query never serves stale rows. A query without an error channel turns a projection storage failure into a defect carrying the explicit `ProjectionError`, so the Atom shows a visible failure instead of empty healthy data. Handlers import no materializer, runtime module, or provisioning tag. An explicit memory adapter can still implement the same declarations with the keyed in-memory projection; it is a test/oracle adapter, never a storage fallback.
+
+### 4. Compose the replica with BrowserReplica.persistent
+
+`BrowserReplica.persistent(definition, { name, descriptor, projection, handlers, compaction })` derives the account binding, the projection service over the descriptor's journal database and store ID, the journal-first lifecycle, the change stream, and the replay default. From [`BookmarksReplica.ts`](src/bookmarks/BookmarksReplica.ts):
+
+```ts
+export const layer = BrowserReplica.persistent(BookmarksDefinition, {
   name: "bookmarks",
-  resource: BookmarksDescriptor.resource,
+  descriptor: BookmarksDescriptor,
+  projection: BookmarkProjection,
+  handlers: BookmarkHandlers.layer,
   compaction: BookmarkCompaction,
-}
-
-export const layer = <E, R>(
-  layerOwner: Layer.Layer<BrowserReplica.Owner, E, R>,
-) =>
-  BrowserReplica.layer(BrowserReplica.accountResource(layerOwner, resource), {
-    name: resource.name,
-    definition: BookmarksDefinition,
-    locals: persistentLocals, // materialization lifecycle for this replica
-    handlers: BookmarkHandlers.persistentLayer,
-    changes: BookmarkHandlers.persistentChanges,
-    replay: replayNothing, // rows come from the durable projection
-  })
+})
 ```
 
-The persistent native write handler validates and resolves set/patch/remove without writing rows. `afterWrite` materializes after the journal commit, and `changes` invalidates queries when the materialized state or a journal/resume hint changes. Replay selection defaults to all entries for generic replicas; a persistent vertical opts out of replaying rows it no longer keeps in memory.
+`name` is also the exact identity key `${name}-eventlog-identity:${userId}`. The resulting layer requires the generic `BrowserReplica.Owner` and the one checked `ProjectionDatabase`, which the app root supplies once per account; the projection's decoding services and the handler/compaction channels pass through untouched.
 
-### 3. Wire read-only queries and concurrent commands
+`afterApply` runs inside the native handler before the journal commit, so the default is a no-op; `afterWrite` runs after the commit and awaits the projection refresh. A failed materialization cannot reject the committed mutation. A projection-backed vertical should not replay structured entries into memory; only genuinely volatile tags are replayed.
 
-[`ReplicaRuntime.ts`](src/sync/ReplicaRuntime.ts) builds one layer and one `ReplicaAtom` graph per account key. [`useBookmarks.ts`](src/bookmarks/useBookmarks.ts) derives the store ID from the same account and exposes a read-only query plus concurrent commands:
+A specialized vertical uses `BrowserReplica.persistentResource(boundOwner, definition, { name, projection, handlers, locals, lifecycle?, changes?, replay? })`. [`CharacterReplica.ts`](src/character/CharacterReplica.ts) supplies its own bound owner for controlled identity/sync policy and cold document compaction, `locals` for the live Y.Doc and the directory cache mirror, a lifecycle that awaits materialization only for structured writes, and replay of only `CharacterDocumentUpdated.v1`. `locals` is always explicit there; pass `Layer.empty` when there is none.
+
+`persistent` wraps its own subgraph in `Layer.fresh` before the provided dependencies are resolved: the feature's bound owner, projection service, lifecycle, locals, and handlers rebuild for each build, while the externally provided `BrowserReplica.Owner` (and with it the account protocol) and the checked `ProjectionDatabase` stay memoized per account. No app caller needs a `Layer.fresh` workaround. Two independent ordinary builds for the same account each build the feature's own services; the app registers one canonical graph per account with `ReplicaAtom.register`, so selectors and commands still share one runtime.
+
+`persistentResource` and `BrowserReplica.layer` are the lower-level seam and do **not** freshen the whole bound-owner subgraph, because that would duplicate externally provided dependencies. A caller that reuses one bound-owner layer value across resources or accounts must add its own freshness boundary or construct a layer per bound resource; the character does the latter through its per-character graph family. That is native Layer memo-map semantics, not a promise that every raw layer constant is fresh for each provided input.
+
+All three application verticals use one of those constructors. The explicit `layerMemory` adapters use `BrowserReplica.layer` with `replayAll` and remain test/oracle adapters, never a fallback. The test feature and its harness form an independent composition with their own owner, schema, and policy; it demonstrates the generic core without being registered in the real app schema, inventory, or server. The default lifecycle and the shipped character override catch the typed projection/cache failures after commit; a custom override can still defect or interrupt like any Effect.
+
+### 5. Consume the generic ReplicaAtom surface
+
+[`AppRuntime.ts`](src/app/AppRuntime.ts) registers one definition-bound graph per canonical account key with `ReplicaAtom.register(definition, { key, layer, spaceId })`. The key is a canonical codec: structurally equal keys must encode to the same string, because that string is the family key. The layer closes its own requirements — here the shared owner and checked capability — so nothing ambient leaks into the registration:
+
+```ts
+const preferences = ReplicaAtom.register(PreferencesDefinition, {
+  key: AccountKeyJson,
+  spaceId: (account) => preferenceStoreIdFor(account.userId),
+  layer: (account) =>
+    PreferencesReplica.layer.pipe(Layer.provide(accountDependencies(account))),
+})
+```
+
+`at(key)` returns the stable `BoundGraph` for that key: one runtime, one query atom per operation and payload, and a command surface limited to the definition's declared mutations. The family keeps the graph alive while a selector or command reaches it, so separate views cannot build a second runtime for the same account/store.
+
+Consumers use only the bound surface through the hooks in [`ReplicaReact.ts`](src/replication/ReplicaReact.ts). Bookmark consumption lives in [`src/app/bookmarks/useBookmarks.ts`](src/app/bookmarks/useBookmarks.ts) and the settings panel; character-specific hooks live in [`src/app/CharacterHooks.ts`](src/app/CharacterHooks.ts) because they read the app's character graph. From `useBookmarks.ts`:
 
 ```ts
 export function useBookmarks(account: AccountKey) {
-  const graph = replicaAtoms.bookmarks(account)
-  const spaceId = bookmarkStoreIdFor(account.userId)
-  const rows = useAtomValue(graph.query(spaceId, ReadBookmarks)(undefined))
-  const mutation = useMemo(
-    () => graph.mutation(spaceId, WriteBookmark),
-    [graph, spaceId],
-  )
-  const [writeResult, write] = useAtom(mutation)
+  const bound = replicaAtoms.bookmarks(account)
+  const rows = useReplicaQuery({
+    bound,
+    query: ReadBookmarks,
+    payload: undefined,
+  })
+  const [writeResult, write] = useReplicaCommand({
+    bound,
+    mutation: WriteBookmark,
+  })
   const [rebuildResult, rebuild] = useAtom(
     replicaAtoms.bookmarkRebuild(account),
   )
@@ -228,7 +313,7 @@ export function useBookmarks(account: AccountKey) {
 }
 ```
 
-Read and write Atoms share one resource scope. The account family keeps a graph reachable while a view or command holds its runtime, even across collection of weakly cached values. Concurrent command invocations each pin that runtime through startup and their write. There is no copied writable query state or per-query forwarding fiber.
+The account graph family keeps a graph reachable while a view or command holds its runtime, even across collection of weakly cached values. Concurrent command invocations each pin that runtime through startup and their write. There is no copied writable query state or per-query forwarding fiber.
 
 Components pass native EventRow payloads and render `AsyncResult` loading and failure separately from an empty list:
 
@@ -240,24 +325,83 @@ const setBookmark = (bookmark: Bookmark) =>
 const removeBookmark = (id: string) => write(BookmarkRow.remove(id).payload)
 ```
 
-### 4. Compose the app server
+### 6. Register the vertical explicitly
 
-Add the `{ definition, descriptor }` pair to [`ApplicationReplicaContracts`](src/replication/ApplicationReplicaContract.ts). It is browser-safe and derives the application's mutation set and native wire schema; do not add another event-tag inventory. Server startup checks matching descriptor event schemas and keys, rejects duplicate tags, and verifies that each declared native event has the matching registered handler. Store routing fails closed for unknown or ambiguous IDs; descriptor validation and authorization are separate from handler registration.
+There is no second event-tag inventory and no replication change. Four files name the vertical:
+
+- [`AppDatabase.ts`](src/app/AppDatabase.ts): add the table to `AppProjectionVersion` and create its object store and index in `AppProjectionSchema`. IndexedDB creates nothing unless the initial migration lists it.
+- [`AppReplicas.ts`](src/app/AppReplicas.ts): add the `{ definition, descriptor }` pair to `ApplicationReplicaContracts`. `ApplicationDefinition` derives the mutation inventory and rejects duplicate event tags at module load.
+- [`AppRuntime.ts`](src/app/AppRuntime.ts): add the `ReplicaAtom.register` entry. The shared owner and checked capability layers already reach it through `accountDependencies`, and the UI rebuild action reads the projection's `rebuild`.
+- [`AppServer.ts`](src/app/AppServer.ts): add the feature's `ResourcePolicy` to `makeResourcePolicy` and any compaction to the merged compaction layer; add the mutation handler layer to [`ServerHandlers.ts`](src/server/ServerHandlers.ts).
+
+The table addition is two coordinated declarations:
+
+```ts
+export const AppProjectionVersion = IndexedDbVersion.make(
+  BookmarkProjectionTable,
+  ProjectionProgressTable,
+  ProjectionMetaTable,
+  CharacterProjectionTable,
+  DirectoryCacheTable,
+  PreferenceProjectionTable,
+)
+
+// AppProjectionSchema must also create the store and index explicitly:
+// api.createObjectStore(BookmarkProjectionTable.tableName)
+// api.createIndex(BookmarkProjectionTable.tableName, "byNamespace")
+```
+
+The replica and policy entries follow the bookmark shape:
+
+```ts
+export const ApplicationReplicaContracts = {
+  character: {
+    definition: CharacterDefinition,
+    descriptor: CharacterDescriptor,
+  },
+  preferences: {
+    definition: PreferencesDefinition,
+    descriptor: PreferencesDescriptor,
+  },
+  bookmarks: {
+    definition: BookmarksDefinition,
+    descriptor: BookmarksDescriptor,
+  },
+} as const
+
+const policy = makeResourcePolicy(ApplicationReplicaContracts, {
+  character: bindPolicy(characterAuthorization),
+  preferences: account,
+  bookmarks: account,
+})
+```
+
+A `ResourcePolicy` has `exists`, `authorizeRead`, and `authorizeWrite`. [`src/replication/server/ResourcePolicy.ts`](src/replication/server/ResourcePolicy.ts) parses the store ID through the same resource keys as the wire contract, denies unknown or ambiguous IDs, and validates each entry with the descriptor before the feature's write decision. Bookmark authorization checks ownership of the bookmark store, not access to the target character. Character authorization checks SQL access roles.
 
 For bookmarks, [`BookmarksServer.ts`](src/bookmarks/BookmarksServer.ts) supplies the mutation handler with no SQL projection:
 
 ```ts
 export const BookmarksServerHandlers = WriteBookmark.toLayer(
-  journalOnlyHandler(BookmarkRow),
+  Mutation.journalOnlyHandler(BookmarkRow),
 )
 ```
 
-Add that Layer to [`ServerHandlers.ts`](src/server/ServerHandlers.ts) and bind the feature's resource policy in [`ApplicationReplicaServer.ts`](src/server/ApplicationReplicaServer.ts). The latter uses `SyncServer.layer(options).pipe(Layer.provide(storeMapping))` for RPC and `Layer.merge(ServerStore.layer(options), storeMapping)` for direct writes or in-process composition; both branches use `.pipe(Layer.provide(ServerHandlers))`. Handler construction errors and unsupplied services remain in the native Layer's `E` and `R`. Provide handlers, schema codec services, and handler dependencies with `Layer.provide`, not a separate list of type requirements. See [`test/replica-server.test.ts`](test/replica-server.test.ts) for serviceful decoding and handler provision.
+`AppServer` then builds both server shapes:
+
+```ts
+SyncServer.layer(authenticatedEventLogRpcs, options).pipe(
+  Layer.provide(storeMapping),
+)
+// and, for direct writes or in-process composition:
+Layer.merge(ServerStore.layer(options), storeMapping)
+```
+
+Both use `.pipe(Layer.provide(ServerHandlers))`. Handler construction errors and unsupplied services remain in the native Layer's `E` and `R`. Provide handlers, schema codec services, and handler dependencies with `Layer.provide`, not a separate list of type requirements. Startup also checks descriptor/definition agreement and that every declared native event has a matching registered handler; routing fails closed. See [`test/replica-server.test.ts`](test/replica-server.test.ts) for serviceful decoding and handler provision.
 
 [`Server.ts`](src/server/Server.ts) supplies storage and the native WebSocket RPC protocol:
 
 ```ts
-const eventLogRpc = ApplicationReplicaServer.layer.pipe(
+const eventLogRpc = AppServer.layer.pipe(
   Layer.provide([
     EventLogStorage,
     SyncServer.layerProtocolWebSocket({ path: SYNC_PATH }).pipe(
@@ -269,25 +413,27 @@ const eventLogRpc = ApplicationReplicaServer.layer.pipe(
 
 `HttpRouter.serve` composes that RPC Layer with HTTP, auth, and the database. [`src/server/main.ts`](src/server/main.ts) launches it with `Layer.launch(Server.layer({ filename, port, auth })).pipe(NodeRuntime.runMain)`.
 
+### 7. Check the feature
+
+Use focused Vitest integration tests with native EventLog and native IndexedDB: writes/readback, projected rows, rebuild preservation, resource/key validation, and server read/write authorization. [`test/persistent/fixture.ts`](test/persistent/fixture.ts) with [`test/persistent/harness.ts`](test/persistent/harness.ts) is the ordinary feature and its separate test composition; [`test/persistent/vertical.test.ts`](test/persistent/vertical.test.ts) is the end-to-end vertical; [`test/persistent/capability.test.ts`](test/persistent/capability.test.ts) covers the checked database; [`test/persistent/projection.test.ts`](test/persistent/projection.test.ts) covers service identity and provider mismatch; [`test/event-row-projection.test.ts`](test/event-row-projection.test.ts) covers both factory entry points; [`test/browser-replica-persistent.test.ts`](test/browser-replica-persistent.test.ts) covers both constructors; [`test/replica-atom-registration.test.ts`](test/replica-atom-registration.test.ts) covers `ReplicaAtom.register`; [`test/bookmarks-projection-integration.test.ts`](test/bookmarks-projection-integration.test.ts), [`test/bookmarks-server.test.ts`](test/bookmarks-server.test.ts), [`test/character-materializer.test.ts`](test/character-materializer.test.ts), and [`test/preference-materializer.test.ts`](test/preference-materializer.test.ts) cover the app verticals. Playwright exercises independent browser contexts in [`e2e/bookmarks-persistent.spec.ts`](e2e/bookmarks-persistent.spec.ts), [`e2e/character-persistent.spec.ts`](e2e/character-persistent.spec.ts), and [`e2e/directory-persistent.spec.ts`](e2e/directory-persistent.spec.ts).
+
 ### Extend the character vertical instead
 
-For a scalar, add the field to `Character` in [`Character.ts`](src/character/Character.ts), seed it as needed, and update consumers. For a child model, follow `OutfitRow`: its composite key `{ characterId, id }` makes character association part of row identity. Declare the native row and mutation, add any queries, include the row in native compaction, and extend the feature descriptor's membership check. [`CharacterHandlers.ts`](src/character/CharacterHandlers.ts) implements typed scalar/outfit reads and native mutation handlers. [`CharacterMaterializer.ts`](src/character/CharacterMaterializer.ts) derives one presence row plus outfit rows per character namespace. [`CharacterRuntime.ts`](src/sync/CharacterRuntime.ts) exposes `character`, `outfits`, and the keyed `outfit(id)` query plus `writeCharacter` and `writeOutfit` mutation Atoms. [`CharacterEditor.tsx`](src/editor/CharacterEditor.tsx) sends `CharacterRow` and `OutfitRow` payloads. If a SQL projection enumerates columns, update its `SqlSchema` handler, Drizzle schema, and migration too.
+For a scalar, add the field to `Character` in [`Character.ts`](src/character/Character.ts), seed it as needed, and update consumers. For a child model, follow `OutfitRow`: its composite key `{ characterId, id }` makes character association part of row identity. Declare the native row and mutation, add any queries, include the row in native compaction, and extend the feature descriptor's membership check. [`CharacterHandlers.ts`](src/character/CharacterHandlers.ts) implements typed scalar/outfit reads and native mutation handlers. [`CharacterProjection.ts`](src/character/CharacterProjection.ts) derives one presence row plus outfit rows per character namespace through a custom `Projection.make` domain; the factory owns namespaced storage, while presence reduction and outfit keys stay feature code. [`CharacterRuntime.ts`](src/character/CharacterRuntime.ts) binds `CharacterDefinition` on its `ReplicaAtom` graph and exposes `character`, `outfits`, and the keyed `outfit(id)` query plus `writeCharacter` and `writeOutfit` mutation Atoms through that bound surface; the Yjs document, diagnostics, and directory binding remain custom views beside it. [`src/app/CharacterHooks.ts`](src/app/CharacterHooks.ts) owns the character-specific React hooks. [`CharacterEditor.tsx`](src/editor/CharacterEditor.tsx) sends `CharacterRow` and `OutfitRow` payloads. If a SQL projection enumerates columns, update its `SqlSchema` handler, Drizzle schema, and migration too.
 
-The live Y.Doc, bridge diagnostics, and one-time trusted bootstrap are local to the character runtime, not replicated model queries or generic writes. Structured character/outfit rows are derived from the journal into the shared account projection; only document updates are replayed into the live Y.Doc. The scalar handler enters replay serialization before taking the initialization permit. Only the trusted directory binding can bootstrap an uninitialized projection from a known snapshot or durable local overlay; a journal base wins over the seed and a journal removal always rejects it, while a patch-only journal composes over the seed. A replayed removal is not permission to seed stale data. Directory scalar commit observation runs only after a successful durable native write.
+The live Y.Doc, bridge diagnostics, and one-time trusted bootstrap are local to the character runtime, not replicated model queries or generic writes. Structured character/outfit rows are derived from the journal into the shared account projection; only document updates are replayed into the live Y.Doc. The scalar handler enters replay serialization before taking the initialization permit. Only the trusted directory binding can bootstrap an uninitialized projection from a known snapshot or durable local overlay; a journal base wins over the seed and a journal removal always rejects it, while a patch-only journal composes over the seed. A replayed removal is not permission to seed stale data. Directory scalar commit observation runs only after a successful durable native write. Presence composition, composite outfit identity, the known-outfit set, and per-tab document behavior stay unchanged by the projection factory.
 
 `YjsEventLogBridge.ts` records local Yjs updates and ignores updates applied from the log; `textareaBinding.ts` translates textarea input and preserves the caret on remote edits. The bridge retries typed storage failures in order with capped backoff (maximum delay 10 seconds); defects terminate observably. Shutdown gives interruption and flush a total two-second deadline with an interruptible writer. Forced closure before persistence can lose queued work; uncancellable writes cannot be hard-bounded.
-
-### Check a feature
-
-Use focused Vitest integration tests with native EventLog: writes/readback, journal replay, peer sync where applicable, resource/key validation, and server read/write authorization. See [`test/bookmarks-projection-integration.test.ts`](test/bookmarks-projection-integration.test.ts), [`test/bookmarks-server.test.ts`](test/bookmarks-server.test.ts), [`test/character-materializer.test.ts`](test/character-materializer.test.ts), and [`test/preference-materializer.test.ts`](test/preference-materializer.test.ts). Playwright exercises independent browser contexts in [`e2e/bookmarks-persistent.spec.ts`](e2e/bookmarks-persistent.spec.ts), [`e2e/character-persistent.spec.ts`](e2e/character-persistent.spec.ts), and [`e2e/directory-persistent.spec.ts`](e2e/directory-persistent.spec.ts).
 
 ## Known limitations and production hardening
 
 - **Rejected writes:** a refused upload stays applied locally and pending; it may block later writes in that store. There is no rollback or rebase.
-- **Read and rebuild cost:** every apply re-reads and sorts the full durable journal, reads the full applied-ID progress set, and resolves conflicts against the full journal; cold apply and rebuild are therefore quadratic in journal size in the worst case. A doc-only character also re-reads and sorts the full journal for each replay hint. The status indicator still polls the full journal once per second. Native row compaction shapes remote delivery and cold replay, but does not prune stored history, shrink the progress set, or reduce these reads. The E2 probe measured roughly 112 ms for a warm apply-first read at 1000 entries, so this is not an instant cache.
+- **Read and rebuild cost:** every apply re-reads and sorts the full durable journal, reads the full applied-ID progress set, and resolves conflicts against the full journal; cold apply and rebuild are therefore quadratic in journal size in the worst case. A doc-only character also re-reads and sorts the full journal for each replay hint. The status indicator still polls the full journal once per second. Native row compaction shapes remote delivery and cold replay, but does not prune stored history, shrink the progress set, or reduce these reads. An earlier native-Chromium probe measured roughly 112 ms for a warm apply-first read at 1000 entries, so this is not an instant cache.
 - **Freshness:** connection and pending status are diagnostic, not a guarantee of pull freshness. Cross-tab hints trigger durable journal rereads rather than sharing live in-memory state; missed hints recover on a later hint, wake, or read.
 - **Compatibility:** versioned event tags do not imply upcasting, old-client support, migration of existing local journals, or migration of an older derived projection database. The account projection is a fresh version 1 schema; reset it manually during development.
 - **Native boundaries:** `effect/eventlog` is unstable. The pinned native decoder aliases erase types during heterogeneous lookup, so the checked descriptor keeps localized assertions. Authorization SQL/codec infrastructure failures become defects, not permission denials.
+- **Projection factory and database scope:** `Projection.eventRow` covers a single string key; a declared/composite key or a row reduction over current state needs `Projection.make`. The table must be the exact value its native version declares, the projection is identified by that table literal plus its row, and the domain row is that table's decoded row, so a custom domain cannot claim stripped or extra fields. A payload decoder that needs services is supported by supplying that service in the replica layer. One replica still binds one resource. The checked `ProjectionDatabase` proves the requested tables exist as the same declarations; it cannot know that the composition opened the correct account, and it is not authorization.
+- **Layer scope:** `persistent` freshens only the feature subgraph, so the account owner, protocol, and projection database stay shared per account. `persistentResource` and `BrowserReplica.layer` follow native memo-map semantics; a caller that reuses one bound-owner layer across accounts must construct a per-account (or fresh) layer, and the app must register one canonical graph per account.
 
 ## Getting started
 
@@ -344,20 +490,22 @@ pnpm test:e2e                                           # Playwright vs dev app
 E2E_PROD=1 APP_PORT=3300 pnpm test:e2e offline-shell    # production offline reload
 ```
 
-The latest recorded run is 284 unit tests across 47 files, with typecheck, build, touched-file format, and `git diff --check` clean and lint exiting 0 with pre-existing warning classes. Playwright was last run at identical production bytes: 58 passed plus 1 production-only skip in the full development matrix, then 1 passed for the production offline shell. Those were single-worker runs, not a parallel-suite claim. There is no CI. The performance probe is an external measurement harness, not a repo script. See [Persistent projections](docs/persistent-projections.md) for the acceptance matrix, exact measurement ranges, and evidence limits.
+Final unit evidence on this tree: 342 tests across 54 files pass; `pnpm typecheck` exits 0; `pnpm lint` exits 0 with 490 warnings (23 in `src`, unchanged); `pnpm format:check` is clean across 194 files; `git diff --check` is clean; and `pnpm build` exits 0. An explicit `NODE_OPTIONS=--expose-gc` run of the account-runtime canonical-atom test reported 1 passed and 39 skipped. The non-gating `pnpm lint:effect` audit exits 1 at exactly the `b846a74` baseline of 11 deliberate test errors, 18 warnings, and 48 messages — 77 diagnostics in both trees — with zero deltas and no new registration diagnostics.
+
+Post-fix Chromium single-worker browser validation is complete with one known fixture caveat. The full development run (APP_PORT 43811, workers 1, retries 0) reported 56 passed, 1 failed, and 1 production-only skip. The failure was a 15-second native sync-server fixture readiness timeout in `e2e/bookmarks-persistent.spec.ts` and its fixture, before the page or any product assertion; server logs were not captured for that run, so the cause (crash, never listening, or slow start) is unknown. A focused diagnostic with capture passed in 5.6 seconds, and a full fresh rerun (APP_PORT 43822, workers 1, retries 0) passed 57 plus the 1 production-only skip with 0 failures in 7.7 minutes. The production offline reload (E2E_PROD=1, APP_PORT 43823) passed in 18.5 seconds with the server ready in 903 ms across 4 polls. No code, timeout, or retry configuration changed and no server was left running. That is a fixture-readiness caveat, not an established product bug, baseline flake, or environment-only cause. Browser coverage remains Chromium single-worker only: no Firefox, WebKit, private mode, storage eviction, or power-loss guarantee, and no new performance claim is made; the earlier benchmarks were not rerun. For reference, `b846a74` (PR 29) recorded 325 unit tests across 51 files and `format:check` clean across 196 files.
 
 ## Layout
 
 ```text
-src/character/    character/outfit definitions, handlers, materializer, resource policy
-src/bookmarks/    private bookmark definition, handlers, materializer, replica, UI
-src/preferences/  preference definition, handlers, materializer, resource descriptor
-src/replication/  operation definitions, account projection + materializer, browser/server Layers, replay and status
-src/sync/         account activation, browser platform, character adapter, Yjs bridge
+src/app/          AppDatabase, AppReplicas, AppRuntime, AppServer, BrowserPlatform, CharacterHooks, bookmarks/ consumption + UI
+src/character/    character/outfit definitions, handlers, projection, replica, Yjs bridge
+src/bookmarks/    private bookmark definition, table/projection, handlers, replica
+src/preferences/  preference definition, table/projection, handlers, replica, descriptor
+src/replication/  operation definitions, projection/browser/server modules, atoms and React hooks, replay and status
 src/directory/    directory snapshot, durable cache, read-only projection, access binding
-src/server/       application composition, authorization, HTTP, SQLite
+src/server/       authorization, HTTP, SQLite
 src/editor/       editor, sync status, debug UI
-docs/             persistent-projection architecture, evidence, and acceptance matrix
-test/             Vitest integration and property tests
+docs/             persistent-projection architecture and limits
+test/             Vitest integration and property tests (test/persistent/ holds the ordinary fixture)
 e2e/              Playwright tests
 ```

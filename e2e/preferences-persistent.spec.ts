@@ -1,9 +1,9 @@
 import type { BrowserContext, Page } from "@playwright/test"
+import { accountJournalDatabase } from "../src/app/AppRuntime.ts"
 import {
   preferencesJournalDatabaseFor,
   type UserPreferenceSetting,
 } from "../src/preferences/Preferences.ts"
-import { accountJournalDatabase } from "../src/sync/ReplicaRuntime.ts"
 import {
   expect,
   goOffline,

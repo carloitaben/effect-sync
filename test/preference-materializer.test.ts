@@ -5,16 +5,15 @@ import { EventJournal, type EventLogMessage } from "effect/eventlog"
 import * as Exit from "effect/Exit"
 import * as Schema from "effect/Schema"
 import {
-  PreferenceProjectionDomain,
-  makePreferenceProjection,
-} from "../src/preferences/PreferenceMaterializer.ts"
-import { preferenceValuesOf } from "../src/preferences/PreferenceProjection.ts"
+  PreferenceProjection,
+  preferenceValuesOf,
+} from "../src/preferences/PreferenceProjection.ts"
 import {
   PreferenceStore,
   UserPreferenceAssignment,
   userPreferenceDefaults,
 } from "../src/preferences/Preferences.ts"
-import { ProjectionError } from "../src/replication/ProjectionMaterializer.ts"
+import { ProjectionError } from "../src/replication/projection/ProjectionMaterializer.ts"
 import {
   assignment,
   coldReplay,
@@ -24,6 +23,7 @@ import {
   installJournalGlobals,
   makeJournal,
   makeOwner,
+  preferenceMaterializer,
   readRawPreferenceRows,
   remoteEntry,
   uniqueDatabase,
@@ -44,12 +44,12 @@ const setup = (label: string) =>
     const journalDatabase = uniqueDatabase(`${label}-journal`)
     const owner = yield* makeOwner(projectionDatabase)
     const journal = yield* makeJournal(journalDatabase)
-    const materializer = yield* makePreferenceProjection({
+    const materializer = yield* preferenceMaterializer({
       account,
       owner,
       journal,
     })
-    const bob = yield* makePreferenceProjection({
+    const bob = yield* preferenceMaterializer({
       account: "bob",
       owner,
       journal,
@@ -284,7 +284,7 @@ describe("preference projection materializer", () => {
             (entry) => entry.idString,
           )
 
-          const reopened = yield* makePreferenceProjection({
+          const reopened = yield* preferenceMaterializer({
             account,
             owner,
             journal,
@@ -375,8 +375,8 @@ describe("preference projection materializer", () => {
   )
 
   it("declares the preference table schema without widening the event contract", () => {
-    expect(PreferenceProjectionDomain.schemaVersion).toBe(1)
-    expect(PreferenceProjectionDomain.table).toBe("preference-resource")
+    expect(PreferenceProjection.schemaVersion).toBe(1)
+    expect(PreferenceProjection.table).toBe("preference-resource")
     expect(UserPreferenceAssignment.tag).toBe("UserPreferenceAssignment.v1")
     expect(userPreferenceDefaults).toEqual({
       showMatureContent: false,

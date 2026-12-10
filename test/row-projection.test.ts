@@ -5,7 +5,7 @@ import { EventJournal, EventLogMessage, EventRow } from "effect/eventlog"
 import * as Schema from "effect/Schema"
 import { OutfitRow } from "../src/character/Character.ts"
 import { Outfit, OutfitId } from "../src/character/Outfit.ts"
-import { makeMapProjection } from "../src/replication/RowProjection.ts"
+import { makeMapProjection } from "../src/replication/projection/MemoryProjection.ts"
 
 const characterId = "fox"
 const outfitId = Schema.decodeSync(OutfitId)("formal")

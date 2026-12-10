@@ -2,8 +2,8 @@ import * as Effect from "effect/Effect"
 import { EventLog, EventLogServerUnencrypted as Native } from "effect/eventlog"
 import type { EventGroup } from "effect/eventlog"
 import * as Layer from "effect/Layer"
-import * as Definition from "./Definition.ts"
-import type * as Mutation from "./Mutation.ts"
+import * as Definition from "../Definition.ts"
+import type * as Mutation from "../Mutation.ts"
 
 type Authorization = Native.EventLogServerAuthorization["Service"]
 type Hook<K extends keyof Authorization, R> = (

@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import * as Schema from "effect/Schema"
 import * as SqlSchema from "effect/sql/SqlSchema"
+import { authenticatedEventLogRpcs } from "../auth/SessionRpc.ts"
 import { BookmarkCompaction } from "../bookmarks/Bookmarks.ts"
 import {
   CharacterCompaction,
@@ -11,22 +12,22 @@ import {
 } from "../character/Character.ts"
 import { characterAuthorization } from "../character/CharacterServer.ts"
 import { UserPreferenceCompaction } from "../preferences/Preferences.ts"
-import {
-  ApplicationDefinition,
-  ApplicationReplicaContracts,
-  checkResourceEventContracts,
-} from "../replication/ApplicationReplicaContract.ts"
-import * as ServerStore from "../replication/ServerStore.ts"
-import * as SyncServer from "../replication/SyncServer.ts"
-import { Database } from "./db/Database.ts"
-import { users } from "./db/schema.ts"
-import { makeResourcePolicy } from "./ResourcePolicy.ts"
-import { ServerHandlers } from "./ServerHandlers.ts"
+import * as Definition from "../replication/Definition.ts"
+import { makeResourcePolicy } from "../replication/server/ResourcePolicy.ts"
+import * as ServerStore from "../replication/server/ServerStore.ts"
+import * as SyncServer from "../replication/server/SyncServer.ts"
+import { Database } from "../server/db/Database.ts"
+import { users } from "../server/db/schema.ts"
+import { ServerHandlers } from "../server/ServerHandlers.ts"
 import {
   makeStoreMappingLayer,
   makeSyncAuthorization,
   userIdFor,
-} from "./SyncAuthorization.ts"
+} from "../server/SyncAuthorization.ts"
+import {
+  ApplicationDefinition,
+  ApplicationReplicaContracts,
+} from "./AppReplicas.ts"
 
 const compaction = Layer.mergeAll(
   CharacterCompaction,
@@ -68,7 +69,7 @@ const accountPolicy = {
 }
 
 const configuration = Effect.gen(function* () {
-  yield* checkResourceEventContracts(ApplicationReplicaContracts)
+  yield* Definition.checkResourceEventContracts(ApplicationReplicaContracts)
   const db = yield* Database
   // The resource router accepts policies with their services already supplied.
   const bindDatabase =
@@ -100,7 +101,9 @@ const configuration = Effect.gen(function* () {
 
 export const layer = Layer.unwrap(
   Effect.map(configuration, ({ options, storeMapping }) =>
-    SyncServer.layer(options).pipe(Layer.provide(storeMapping)),
+    SyncServer.layer(authenticatedEventLogRpcs, options).pipe(
+      Layer.provide(storeMapping),
+    ),
   ),
 ).pipe(Layer.provide(ServerHandlers))
 

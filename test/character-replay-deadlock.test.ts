@@ -7,7 +7,7 @@ import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as Queue from "effect/Queue"
 import * as Stream from "effect/Stream"
-import * as CharacterReplica from "../src/sync/CharacterReplica.ts"
+import * as CharacterReplica from "../src/character/CharacterReplica.ts"
 import {
   characterOf,
   makeDevice,

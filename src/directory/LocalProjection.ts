@@ -7,15 +7,14 @@ import * as KeyValueStore from "effect/persistence/KeyValueStore"
 import * as Scope from "effect/Scope"
 import { CharacterRow } from "../character/Character.ts"
 import {
+  journalDatabase,
+  readExistingIdentity,
+} from "../character/CharacterReplica.ts"
+import {
   decodeRemoteId,
   inspectPendingEntries,
 } from "../replication/JournalReplay.ts"
 import { resolveReplicaAddress } from "../replication/ReplicaPlatform.ts"
-import * as BrowserPlatform from "../sync/BrowserPlatform.ts"
-import {
-  journalDatabase,
-  readExistingIdentity,
-} from "../sync/CharacterReplica.ts"
 
 export type LocalProjectionPlatform = {
   readonly persistent: Layer.Layer<KeyValueStore.KeyValueStore>
@@ -98,7 +97,7 @@ const openJournal = (
  */
 export const makePendingScalarReader = (
   options: { readonly serverUrl: string; readonly userId: string },
-  platform: LocalProjectionPlatform = BrowserPlatform.localProjection,
+  platform: LocalProjectionPlatform,
 ) =>
   Effect.gen(function* () {
     const scope = yield* Scope.Scope

@@ -26,6 +26,7 @@ import {
   WriteCharacter,
 } from "../src/character/Character.ts"
 import * as CharacterHandlers from "../src/character/CharacterHandlers.ts"
+import * as CharacterReplica from "../src/character/CharacterReplica.ts"
 import * as BrowserReplica from "../src/replication/BrowserReplica.ts"
 import {
   inspectPendingEntries,
@@ -34,7 +35,6 @@ import {
   replayOnly,
 } from "../src/replication/JournalReplay.ts"
 import { replicaAddressForDatabase } from "../src/replication/ReplicaPlatform.ts"
-import * as CharacterReplica from "../src/sync/CharacterReplica.ts"
 
 const config = { userId: "cold-replay", characterId: "fox" }
 

@@ -13,7 +13,10 @@ import { RpcSerialization } from "effect/rpc"
 import * as Schema from "effect/Schema"
 import * as SchemaTransformation from "effect/SchemaTransformation"
 import { describe, expect, expectTypeOf, it } from "vitest"
-import { SessionRpcMiddleware } from "../src/auth/SessionRpc.ts"
+import {
+  SessionRpcMiddleware,
+  authenticatedEventLogRpcs,
+} from "../src/auth/SessionRpc.ts"
 import {
   BookmarkRow,
   BookmarksDefinition,
@@ -21,13 +24,12 @@ import {
 } from "../src/bookmarks/Bookmarks.ts"
 import { BookmarksDescriptor } from "../src/bookmarks/BookmarksDescriptor.ts"
 import { WriteCharacter } from "../src/character/Character.ts"
-import { checkResourceEventContracts } from "../src/replication/ApplicationReplicaContract.ts"
 import * as Definition from "../src/replication/Definition.ts"
 import * as Mutation from "../src/replication/Mutation.ts"
 import * as ReplicaDescriptor from "../src/replication/ReplicaDescriptor.ts"
-import * as ServerStore from "../src/replication/ServerStore.ts"
-import * as SyncServer from "../src/replication/SyncServer.ts"
-import { makeResourcePolicy } from "../src/server/ResourcePolicy.ts"
+import { makeResourcePolicy } from "../src/replication/server/ResourcePolicy.ts"
+import * as ServerStore from "../src/replication/server/ServerStore.ts"
+import * as SyncServer from "../src/replication/server/SyncServer.ts"
 
 const rpcDependencies = [
   Layer.succeed(SessionRpcMiddleware, (effect) => effect),
@@ -54,7 +56,9 @@ describe("public server layer contract", () => {
     ["ServerStore", ServerStore.layer(options)],
     [
       "SyncServer",
-      SyncServer.layer(options).pipe(Layer.provide([...rpcDependencies])),
+      SyncServer.layer(authenticatedEventLogRpcs, options).pipe(
+        Layer.provide([...rpcDependencies]),
+      ),
     ],
   ] as const)(
     "%s does not start with a declared event but no native handler",
@@ -87,7 +91,7 @@ export type ServerStoreRejectsRawNativeMutation = Assert<
     : true
 >
 export type SyncServerRejectsRawNativeMutation = Assert<
-  RawNativeMutationOptions extends Parameters<typeof SyncServer.layer>[0]
+  RawNativeMutationOptions extends Parameters<typeof SyncServer.layer>[1]
     ? false
     : true
 >
@@ -149,7 +153,7 @@ describe("server startup contract", () => {
         ]),
       )
       const layer = Layer.unwrap(
-        checkResourceEventContracts({
+        Definition.checkResourceEventContracts({
           bookmarks: { definition, descriptor: BookmarksDescriptor },
         }).pipe(Effect.as(store)),
       )
@@ -334,7 +338,7 @@ const checkRequirements = () => {
   // @ts-expect-error Handler service is required.
   void Effect.runPromise(Effect.scoped(missingHandler))
   const missingSyncHandler = Layer.build(
-    SyncServer.layer(options).pipe(
+    SyncServer.layer(authenticatedEventLogRpcs, options).pipe(
       Layer.provide([
         ...rpcDependencies,
         Native.layerStorageMemory,
@@ -359,16 +363,8 @@ const checkRequirements = () => {
 void checkRequirements
 
 type Assert<T extends true> = T
-type SyncRequirements = Layer.Services<
-  ReturnType<
-    typeof SyncServer.layer<
-      typeof definition,
-      PolicyDependency,
-      DecoderDependency,
-      never
-    >
-  >
->
+const syncServer = SyncServer.layer(authenticatedEventLogRpcs, options)
+type SyncRequirements = Layer.Services<typeof syncServer>
 export type SyncRequiresMutationHandler = Assert<
   typeof Serviceful.handler.Identifier extends SyncRequirements ? true : false
 >

@@ -8,23 +8,39 @@ import * as Schema from "effect/Schema"
 import * as Semaphore from "effect/Semaphore"
 import { IDBKeyRange, indexedDB } from "fake-indexeddb"
 import {
+  AppProjectionSchema as AccountProjectionSchema,
+  AppProjectionVersion as AccountProjectionVersion,
+} from "../src/app/AppDatabase.ts"
+import {
+  BookmarkProjection,
   BookmarkProjectionTable,
+  BookmarkProjectionVersion,
   type BookmarkProjectionRow,
 } from "../src/bookmarks/BookmarkProjection.ts"
-import { BookmarkRow, type Bookmark } from "../src/bookmarks/Bookmarks.ts"
+import {
+  BookmarkRow,
+  BookmarkStore,
+  type Bookmark,
+} from "../src/bookmarks/Bookmarks.ts"
 import {
   makeAccountProjection,
+  makeProjectionDatabase,
   type AccountProjection,
-} from "../src/replication/AccountProjection.ts"
+} from "../src/replication/browser/AccountProjection.ts"
+import { conflictsFor } from "../src/replication/JournalReplay.ts"
 import {
-  AccountProjectionSchema,
-  AccountProjectionVersion,
+  makeProjectionMaterializer,
+  type ProjectionBindingError,
+  type ProjectionDomain,
+  type ProjectionMaterializer,
+} from "../src/replication/projection/ProjectionMaterializer.ts"
+import {
+  ProjectionControls,
   ProjectionMetaTable,
   ProjectionProgressTable,
   type ProjectionMetaRow,
   type ProjectionProgressRow,
-} from "../src/replication/AccountProjectionSchema.ts"
-import { conflictsFor } from "../src/replication/JournalReplay.ts"
+} from "../src/replication/projection/ProjectionSchema.ts"
 
 export const fakeIndexedDb = Layer.succeed(
   IndexedDb.IndexedDb,
@@ -50,6 +66,36 @@ export const makeOwner = (
     database,
     schema: AccountProjectionSchema,
     indexedDb: fakeIndexedDb,
+  })
+
+/**
+ * Test-only low-level adapter. Production no longer owns a bookmark
+ * materializer factory: the ordinary persistent replica builds it from the
+ * settled `BookmarkProjection` declaration.
+ */
+export const bookmarkMaterializer = (options: {
+  readonly account: string
+  readonly owner: AccountProjection<typeof AccountProjectionVersion>
+  readonly journal: EventJournal.EventJournal["Service"]
+  /** Override the domain to gate or fail preparation in a test. */
+  readonly domain?: ProjectionDomain<
+    typeof BookmarkProjectionVersion,
+    BookmarkProjectionRow
+  >
+}): Effect.Effect<
+  ProjectionMaterializer<BookmarkProjectionRow>,
+  ProjectionBindingError
+> =>
+  makeProjectionMaterializer({
+    owner: {
+      use: (f) =>
+        makeProjectionDatabase(options.owner).use(BookmarkProjectionVersion)(f),
+    },
+    journal: options.journal,
+    storeId: BookmarkStore.make(options.account),
+    binding: { parse: BookmarkStore.parse, resourceKey: options.account },
+    controls: ProjectionControls,
+    domain: options.domain ?? BookmarkProjection,
   })
 
 export const makeJournal = (

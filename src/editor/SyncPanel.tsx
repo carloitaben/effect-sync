@@ -5,10 +5,10 @@ import * as AsyncResult from "effect/reactivity/AsyncResult"
 import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import { useCallback, useEffect, useState } from "react"
-import type { SyncState } from "../sync/CharacterReplica.ts"
-import type { CharacterRuntime as Replica } from "../sync/CharacterRuntime.ts"
-import { describeCause } from "../sync/ReplicaRuntime.ts"
-import { request } from "../sync/serverApi.ts"
+import { describeCause } from "../app/AppRuntime.ts"
+import { request } from "../auth/serverApi.ts"
+import type { SyncState } from "../character/CharacterReplica.ts"
+import type { CharacterRuntime as Replica } from "../character/CharacterRuntime.ts"
 
 const STUCK_AFTER_MS = 10_000
 

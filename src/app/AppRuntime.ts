@@ -1,4 +1,4 @@
-import { useAtomSet, useAtomSuspense, useAtomValue } from "@effect/atom-react"
+import { useAtomValue } from "@effect/atom-react"
 import { IndexedDb } from "@effect/platform-browser"
 import * as Cause from "effect/Cause"
 import * as Context from "effect/Context"
@@ -10,32 +10,41 @@ import * as AsyncResult from "effect/reactivity/AsyncResult"
 import { RpcClient } from "effect/rpc"
 import * as Schema from "effect/Schema"
 import * as SubscriptionRef from "effect/SubscriptionRef"
-import { use, useEffect, useMemo } from "react"
-import { browser } from "react-dom"
-import type { PermissionStatus } from "../auth/PermissionStatus.ts"
+import { BookmarkProjection } from "../bookmarks/BookmarkProjection.ts"
+import {
+  bookmarkStoreIdFor,
+  BookmarksDefinition,
+} from "../bookmarks/Bookmarks.ts"
 import * as BookmarksReplica from "../bookmarks/BookmarksReplica.ts"
-import * as BookmarksRuntime from "../bookmarks/BookmarksRuntime.ts"
+import * as CharacterRuntime from "../character/CharacterRuntime.ts"
 import { makeDirectoryCache } from "../directory/Cache.ts"
 import {
   DirectoryCacheService,
   makeDirectoryCacheService,
 } from "../directory/CacheService.ts"
 import * as DirectoryRuntime from "../directory/Runtime.ts"
-import { PreferenceProjectionRuntime } from "../preferences/PreferenceRuntime.ts"
-import { makeAccountProjection } from "../replication/AccountProjection.ts"
+import { PreferenceProjection } from "../preferences/PreferenceProjection.ts"
 import {
-  AccountProjectionSchema,
-  accountProjectionDatabase,
-} from "../replication/AccountProjectionSchema.ts"
+  preferenceStoreIdFor,
+  PreferencesDefinition,
+} from "../preferences/Preferences.ts"
+import * as PreferencesReplica from "../preferences/PreferencesReplica.ts"
+import {
+  ProjectionDatabase,
+  makeAccountProjection,
+  makeProjectionDatabase,
+} from "../replication/browser/AccountProjection.ts"
 import * as BrowserReplica from "../replication/BrowserReplica.ts"
 import * as ReplicaAtom from "../replication/ReplicaAtom.ts"
 import {
   resolveReplicaAddress,
   type AccountReplicaPlatform,
 } from "../replication/ReplicaPlatform.ts"
+import {
+  AppProjectionSchema,
+  accountProjectionDatabase,
+} from "./AppDatabase.ts"
 import * as BrowserPlatform from "./BrowserPlatform.ts"
-import * as CharacterRuntime from "./CharacterRuntime.ts"
-import * as PreferencesReplica from "./PreferencesReplica.ts"
 
 export const AccountKey = Schema.Struct({
   serverUrl: Schema.String,
@@ -89,14 +98,17 @@ const makeAccountRuntime = (
         serverUrl: account.serverUrl,
         userId: account.userId,
       }),
-      schema: AccountProjectionSchema,
+      schema: AppProjectionSchema,
       ...(indexedDb === undefined ? {} : { indexedDb }),
     })
+    // One checked capability over that owner. Every vertical requests its own
+    // native version at use; the actual tables are validated first.
+    const capability = makeProjectionDatabase(projection)
     // One durable directory cache repository per account runtime, sharing the
-    // account projection owner. The runtime wrapper publishes committed models
-    // and failures for the mounted directory view.
+    // account projection capability. The runtime wrapper publishes committed
+    // models and failures for the mounted directory view.
     const directoryCache = yield* makeDirectoryCacheService(
-      makeDirectoryCache(projection, { userId: account.userId }),
+      makeDirectoryCache(capability, { userId: account.userId }),
     )
     const memoMap = yield* Layer.makeMemoMap
     const protocol = Layer.buildWithMemoMap(
@@ -113,6 +125,7 @@ const makeAccountRuntime = (
       transport,
       protocol,
       projection,
+      capability,
       directoryCache,
       platform: {
         ...platform,
@@ -135,20 +148,7 @@ const makeAccountRuntime = (
 export class AccountRuntime extends Context.Service<
   AccountRuntime,
   Effect.Success<ReturnType<typeof makeAccountRuntime>>
->()("ReplicaRuntime/AccountRuntime") {}
-
-const accountGraphs = <Graph extends { readonly runtime: Atom.Atom<unknown> }>(
-  make: (key: string) => Graph,
-) => {
-  // Atom.family holds results weakly. A mounted selector or command holds the
-  // runtime, which must keep its graph available when another atom is requested.
-  const owners = new WeakMap<Atom.Atom<unknown>, Graph>()
-  return Atom.family((key: string) => {
-    const graph = make(key)
-    owners.set(graph.runtime, graph)
-    return graph
-  })
-}
+>()("AppRuntime/AccountRuntime") {}
 
 /**
  * The platform seam is a parameter so tests can construct account runtimes
@@ -176,7 +176,6 @@ export const makeReplicaAtoms = (
           userId: runtime.account.userId,
           platform: runtime.platform,
           options: { _tag: "AccountTransport", transport: runtime.transport },
-          projection: runtime.projection,
         }),
       ),
     ).pipe(Layer.provide(accountLayer(rawKey))),
@@ -189,6 +188,21 @@ export const makeReplicaAtoms = (
       Effect.map(AccountRuntime, (runtime) => runtime.directoryCache),
     ).pipe(Layer.provide(accountLayer(rawKey))),
   )
+  // One checked projection capability per account, derived once from the
+  // shared runtime. Every vertical receives this same layer, so they share one
+  // account owner, socket, and database; each feature still requests its own
+  // native version at use.
+  const accountCapability = Atom.family((rawKey: string) =>
+    Layer.effect(
+      ProjectionDatabase,
+      Effect.map(AccountRuntime, (runtime) => runtime.capability),
+    ).pipe(Layer.provide(accountLayer(rawKey))),
+  )
+  const accountDependencies = (account: AccountKey) =>
+    Layer.mergeAll(
+      browserOwner(accountKey(account)),
+      accountCapability(accountKey(account)),
+    )
 
   const directory = Atom.family((rawKey: string) =>
     accountRuntime(rawKey)
@@ -211,36 +225,34 @@ export const makeReplicaAtoms = (
     Atom.make<Option.Option<DirectoryRuntime.EditorAuthority>>(Option.none()),
   )
 
-  const preferencesLayer = Atom.family((rawKey: string) =>
-    PreferencesReplica.layer(browserOwner(rawKey)),
-  )
-  const preferenceGraph = accountGraphs((rawKey) =>
-    ReplicaAtom.make(preferencesLayer(rawKey)),
-  )
-  const bookmarksLayer = Atom.family((rawKey: string) =>
-    BookmarksReplica.layer(browserOwner(rawKey)),
-  )
-  const bookmarkGraph = accountGraphs((rawKey) =>
-    ReplicaAtom.make(bookmarksLayer(rawKey)),
-  )
+  const preferences = ReplicaAtom.register(PreferencesDefinition, {
+    key: AccountKeyJson,
+    spaceId: (account) => preferenceStoreIdFor(account.userId),
+    layer: (account) =>
+      PreferencesReplica.layer.pipe(
+        Layer.provide(accountDependencies(account)),
+      ),
+  })
+  const bookmarks = ReplicaAtom.register(BookmarksDefinition, {
+    key: AccountKeyJson,
+    spaceId: (account) => bookmarkStoreIdFor(account.userId),
+    layer: (account) =>
+      BookmarksReplica.layer.pipe(Layer.provide(accountDependencies(account))),
+  })
   // Narrow bookmark-local maintenance action: rebuilds only the resource's
   // derived rows/progress from the durable journal. It is not a replicated
   // event or a generic maintenance framework.
   const bookmarkRebuild = Atom.family((rawKey: string) =>
-    bookmarkGraph(rawKey).runtime.fn<void>()(() =>
-      BookmarksRuntime.BookmarkProjectionRuntime.use(
-        (runtime) => runtime.rebuild,
-      ).pipe(Effect.asVoid),
+    bookmarks.at(decodeAccountKey(rawKey)).runtime.fn<void>()(() =>
+      BookmarkProjection.rebuild.pipe(Effect.asVoid),
     ),
   )
   // Narrow preference-local maintenance action: rebuilds only the resource's
   // derived assignment rows/progress from the durable journal. It is not a
   // replicated event or a generic maintenance framework.
   const preferenceRebuild = Atom.family((rawKey: string) =>
-    preferenceGraph(rawKey).runtime.fn<void>()(() =>
-      PreferenceProjectionRuntime.use((runtime) => runtime.rebuild).pipe(
-        Effect.asVoid,
-      ),
+    preferences.at(decodeAccountKey(rawKey)).runtime.fn<void>()(() =>
+      PreferenceProjection.rebuild.pipe(Effect.asVoid),
     ),
   )
 
@@ -250,6 +262,7 @@ export const makeReplicaAtoms = (
     return CharacterRuntime.makeAtom(config, {
       owner: browserOwner(account),
       cache: directoryCacheLayer(account),
+      capability: accountCapability(account),
       directory: directory(account),
       authority: editorAuthority(rawKey),
     })
@@ -266,8 +279,8 @@ export const makeReplicaAtoms = (
   return {
     accountRuntime,
     characterReplica,
-    preferences: (account: AccountKey) => preferenceGraph(accountKey(account)),
-    bookmarks: (account: AccountKey) => bookmarkGraph(accountKey(account)),
+    preferences: (account: AccountKey) => preferences.at(account),
+    bookmarks: (account: AccountKey) => bookmarks.at(account),
     bookmarkRebuild: (account: AccountKey) =>
       bookmarkRebuild(accountKey(account)),
     preferencesRebuild: (account: AccountKey) =>
@@ -290,66 +303,5 @@ export const describeCause = (cause: unknown): string => {
   return error instanceof Error ? error.message : String(error)
 }
 
-export type ReplicaResult =
-  | {
-      readonly _tag: "Ready"
-      readonly replica: CharacterRuntime.CharacterRuntime & {
-        readonly editorAccess: Atom.Atom<
-          Option.Option<DirectoryRuntime.ResolvedEditorAccess>
-        >
-      }
-      readonly permission: PermissionStatus
-      readonly accessAllowed: boolean
-    }
-  | { readonly _tag: "Failed"; readonly error: string }
-
-/**
- * Reads the replica atom owned by the current account registry. A fresh registry
- * starts in `Initial`; it can never observe a previous account's successful
- * replica or a previous character's mutation.
- */
-export const useReplica = (
-  key: ReplicaKey,
-  authority: DirectoryRuntime.EditorAuthority,
-): ReplicaResult => {
-  use(browser("The character replica is initialized in the browser."))
-  const rawKey = replicaKey(key)
-  const setAuthority = useAtomSet(replicaAtoms.editorAuthority(rawKey))
-  useEffect(() => {
-    setAuthority(Option.some(authority))
-  }, [authority.permission, authority.sessionExpired, setAuthority])
-  const result = useAtomSuspense(replicaAtoms.characterReplica(rawKey), {
-    includeFailure: true,
-  })
-  const effective = useAtomValue(replicaAtoms.editorAccess(rawKey))
-  if (AsyncResult.isSuccess(result)) {
-    return {
-      _tag: "Ready",
-      replica: result.value,
-      permission: Option.isSome(effective)
-        ? effective.value.permission
-        : authority.permission,
-      accessAllowed: Option.isSome(effective)
-        ? effective.value.accessAllowed
-        : !authority.sessionExpired && authority.permission._tag !== "NoAccess",
-    }
-  }
-  return { _tag: "Failed", error: describeCause(result.cause) }
-}
-
-/** Reads the replica's native async state without suspending or activating it during SSR. */
-export const useReplicaState = (key: ReplicaKey) =>
-  useAtomValue(replicaAtoms.characterReplica(replicaKey(key)))
-
-/**
- * Subscribes to a SubscriptionRef through an Atom in the current React registry
- * and returns its current value.
- */
-export const useSubscriptionRef = <A>(
-  ref: SubscriptionRef.SubscriptionRef<A>,
-): A => useAtomValue(useMemo(() => Atom.subscriptionRef(ref), [ref]))
-
-export const useDirectory = (account: AccountKey) => {
-  const result = useAtomValue(replicaAtoms.directory(accountKey(account)))
-  return result
-}
+export const useDirectory = (account: AccountKey) =>
+  useAtomValue(replicaAtoms.directory(accountKey(account)))
