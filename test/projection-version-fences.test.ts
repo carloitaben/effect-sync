@@ -10,9 +10,13 @@ import {
   bookmark,
   bookmarkMaterializer,
   inspectMeta,
+  inspectProgress,
+  inspectRows,
+  insertProgress,
   installJournalGlobals,
   makeJournal,
   makeOwner,
+  setMeta,
   uniqueDatabase,
   writeLocal,
 } from "./bookmark-materializer-harness.ts"
@@ -20,6 +24,37 @@ import {
 beforeAll(installJournalGlobals)
 
 describe("projection schema version fences", () => {
+  it.live("certifies an empty journal only after the first apply commit", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const owner = yield* makeOwner(uniqueDatabase("empty-initialization"))
+        const journal = yield* makeJournal(
+          uniqueDatabase("empty-initialization-journal"),
+        )
+        const materializer = yield* bookmarkMaterializer({
+          account: "alice",
+          owner,
+          journal,
+        })
+        expect((yield* Effect.exit(materializer.all))._tag).toBe("Failure")
+        expect((yield* Effect.exit(materializer.get("missing")))._tag).toBe(
+          "Failure",
+        )
+        expect(yield* materializer.apply).toMatchObject({
+          revision: 1,
+          appliedEntries: 0,
+          changedRows: 0,
+        })
+        expect(yield* materializer.all).toEqual([])
+        expect(yield* materializer.get("missing")).toBeUndefined()
+        expect(yield* materializer.apply).toMatchObject({
+          revision: 1,
+          appliedEntries: 0,
+          changedRows: 0,
+        })
+      }),
+    ),
+  )
   it.live(
     "records safe operation spans and successful materialization counts",
     () =>
@@ -77,7 +112,7 @@ describe("projection schema version fences", () => {
               appliedEntries: 0,
               changedRows: 0,
               rebuilt: false,
-              revision: 0,
+              revision: 1,
             },
             {
               operation: "apply",
@@ -85,7 +120,7 @@ describe("projection schema version fences", () => {
               appliedEntries: 0,
               changedRows: 0,
               rebuilt: false,
-              revision: 0,
+              revision: 1,
             },
             {
               operation: "apply",
@@ -93,7 +128,7 @@ describe("projection schema version fences", () => {
               appliedEntries: 1,
               changedRows: 1,
               rebuilt: false,
-              revision: 1,
+              revision: 2,
             },
             {
               operation: "rebuild",
@@ -101,7 +136,7 @@ describe("projection schema version fences", () => {
               appliedEntries: 1,
               changedRows: 1,
               rebuilt: true,
-              revision: 2,
+              revision: 3,
             },
             {
               operation: "apply",
@@ -109,7 +144,7 @@ describe("projection schema version fences", () => {
               appliedEntries: 1,
               changedRows: 1,
               rebuilt: true,
-              revision: 3,
+              revision: 4,
             },
           ])
           for (const span of operations) {
@@ -206,6 +241,58 @@ describe("projection schema version fences", () => {
         expect((yield* Effect.exit(v1.apply))._tag).toBe("Failure")
       }),
     ),
+  )
+
+  it.live(
+    "refuses an upgrade with phantom progress until explicit rebuild",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const projectionDatabase = uniqueDatabase("upgrade-phantom-progress")
+          const namespace = String(BookmarkStore.make("alice"))
+          const journal = yield* makeJournal(
+            uniqueDatabase("upgrade-phantom-journal"),
+          )
+          const owner = yield* makeOwner(projectionDatabase)
+          yield* writeLocal(journal, [BookmarkRow.set(bookmark("fox", 1))])
+          yield* setMeta(projectionDatabase, {
+            namespace,
+            schemaVersion: 1,
+            revision: 3,
+          })
+          yield* insertProgress(projectionDatabase, {
+            namespace,
+            entryId: "not-in-the-journal",
+          })
+          const upgraded = yield* bookmarkMaterializer({
+            account: "alice",
+            owner,
+            journal,
+            domain: { ...BookmarkProjection, schemaVersion: 2 },
+          })
+          expect((yield* Effect.exit(upgraded.apply))._tag).toBe("Failure")
+          expect(
+            yield* inspectMeta(projectionDatabase, namespace),
+          ).toMatchObject({
+            schemaVersion: 1,
+            revision: 3,
+          })
+          expect(yield* inspectProgress(projectionDatabase, namespace)).toEqual(
+            [{ namespace, entryId: "not-in-the-journal" }],
+          )
+          expect(yield* inspectRows(projectionDatabase, namespace)).toEqual([])
+          expect(yield* upgraded.rebuild).toMatchObject({ rebuilt: true })
+          expect(
+            yield* inspectMeta(projectionDatabase, namespace),
+          ).toMatchObject({
+            schemaVersion: 2,
+            revision: 4,
+          })
+          expect((yield* upgraded.all).map((row) => row.characterId)).toEqual([
+            "fox",
+          ])
+        }),
+      ),
   )
 
   it.live(

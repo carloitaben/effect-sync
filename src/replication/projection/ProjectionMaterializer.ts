@@ -16,7 +16,7 @@ import type {
   ProjectionDatabaseMismatch,
   SessionError,
 } from "../browser/AccountProjection.ts"
-import { conflictsFor, makeConflictIndex } from "../JournalReplay.ts"
+import { makeConflictLookup } from "../JournalReplay.ts"
 import {
   type ProjectionControlNames,
   type ProjectionControlVersion,
@@ -62,7 +62,8 @@ export type ProjectionRepairReason =
 
 /**
  * The persisted projection no longer agrees with the durable journal or its
- * expected content schema. Older semantic versions rebuild automatically;
+ * expected content schema. Older semantic versions rebuild automatically only
+ * after all persisted progress has been validated against the journal;
  * corruption and unknown progress still require explicit local repair.
  */
 export class ProjectionRepairRequired extends Data.TaggedError(
@@ -200,6 +201,16 @@ type ControlSnapshot<Row> =
       readonly orphanRows: ReadonlyArray<Row>
     }
 
+type RebuildSnapshot = {
+  readonly meta: ProjectionMetaRow | undefined
+  readonly revision: number
+}
+
+type PreparedRebuild = {
+  readonly snapshot: RebuildSnapshot
+  readonly entries: ReadonlyArray<EventJournal.Entry>
+}
+
 const maxAttempts = 4
 
 const projectionError = (
@@ -252,12 +263,6 @@ const readProgress = (
   ReadonlyArray<ProjectionProgressRow>,
   IndexedDbQueryBuilder.IndexedDbQueryError
 > => progressTableOf(qb).select("byNamespace").equals(namespace)
-
-const readProgressCount = (
-  qb: ControlQueryBuilder,
-  namespace: string,
-): Effect.Effect<number, IndexedDbQueryBuilder.IndexedDbQueryError> =>
-  progressTableOf(qb).count("byNamespace").equals(namespace)
 
 const requireCurrentSchema = (
   meta: ProjectionMetaRow | undefined,
@@ -342,7 +347,6 @@ export const makeProjectionMaterializer = <
 
     const readControl = (
       handle: Handle<Version>,
-      rebuilding = false,
     ): Effect.Effect<ControlSnapshot<Row>, ProjectionFailure> =>
       mapQueryFailure(
         "read",
@@ -358,10 +362,24 @@ export const makeProjectionMaterializer = <
             )
             if (meta !== undefined)
               return { meta, progress, revision: meta.revision }
-            const orphanRows = rebuilding
-              ? []
-              : yield* domain.readRows(handle.qb, namespace)
+            const orphanRows = yield* domain.readRows(handle.qb, namespace)
             return { meta: undefined, progress, revision: 0, orphanRows }
+          }),
+        ),
+      )
+
+    const readRebuildControl = (
+      handle: Handle<Version>,
+    ): Effect.Effect<RebuildSnapshot, ProjectionFailure> =>
+      mapQueryFailure<RebuildSnapshot, never, never>(
+        "read",
+        handle.qb.withTransaction({ tables, mode: "readonly" })(
+          Effect.gen(function* () {
+            const meta = yield* readMeta(
+              controlQueryBuilder(handle.qb),
+              namespace,
+            )
+            return { meta, revision: meta?.revision ?? 0 }
           }),
         ),
       )
@@ -392,10 +410,10 @@ export const makeProjectionMaterializer = <
     > =>
       Effect.gen(function* () {
         const staged = new Map<string, Row | undefined>()
-        const conflictsForEntry =
-          entries.length === 1
-            ? (entry: EventJournal.Entry) => conflictsFor(journalEntries, entry)
-            : makeConflictIndex(journalEntries)
+        const conflictsForEntry = makeConflictLookup(
+          journalEntries,
+          entries.length,
+        )
         const currentRow = (
           key: string,
         ): Effect.Effect<Row | undefined, ProjectionFailure> =>
@@ -452,46 +470,79 @@ export const makeProjectionMaterializer = <
 
     const commit = (
       handle: Handle<Version>,
-      snapshot: ControlSnapshot<Row>,
+      snapshot: RebuildSnapshot,
       entries: ReadonlyArray<EventJournal.Entry>,
       changes: ReadonlyArray<ProjectionRowChange<Row>>,
       rebuilt: boolean,
       baseRevision = snapshot.revision,
+      restore: <A, E, R>(
+        effect: Effect.Effect<A, E, R>,
+      ) => Effect.Effect<A, E, R>,
     ): Effect.Effect<number, ProjectionFailure | CasConflict> =>
       mapQueryFailure(
         rebuilt ? "rebuild" : "apply",
         handle.qb.withTransaction({ tables, mode: "readwrite" })(
-          Effect.gen(function* () {
-            const meta = yield* readMeta(
-              controlQueryBuilder(handle.qb),
-              namespace,
-            )
-            // Neither apply nor explicit rebuild may downgrade semantic state.
-            yield* requireNotNewerSchema(meta, domain.schemaVersion)
-            // Revision CAS fences both operations against a newer peer.
-            if ((meta?.revision ?? 0) !== snapshot.revision)
-              return yield* new CasConflict()
+          restore(
+            Effect.gen(function* () {
+              const meta = yield* readMeta(
+                controlQueryBuilder(handle.qb),
+                namespace,
+              )
+              // Neither apply nor explicit rebuild may downgrade semantic state.
+              yield* requireNotNewerSchema(meta, domain.schemaVersion)
+              // Revision CAS fences both operations against a newer peer.
+              if ((meta?.revision ?? 0) !== snapshot.revision)
+                return yield* new CasConflict()
 
-            if (rebuilt) {
-              yield* domain.clearRows(handle.qb, namespace)
-              yield* progressTableOf(controlQueryBuilder(handle.qb))
-                .delete("byNamespace")
-                .equals(namespace)
-            }
-            if (changes.length > 0)
-              yield* domain.writeRows(handle.qb, namespace, changes)
-            if (entries.length > 0)
-              yield* progressTableOf(controlQueryBuilder(handle.qb)).upsertAll([
-                ...progressRows(namespace, entries),
-              ])
-            const nextRevision = baseRevision + 1
-            yield* metaTableOf(controlQueryBuilder(handle.qb)).upsert({
-              namespace,
-              schemaVersion: domain.schemaVersion,
-              revision: nextRevision,
-            })
-            return nextRevision
-          }),
+              if (rebuilt) {
+                yield* domain.clearRows(handle.qb, namespace)
+                yield* progressTableOf(controlQueryBuilder(handle.qb))
+                  .delete("byNamespace")
+                  .equals(namespace)
+              }
+              if (changes.length > 0)
+                yield* domain.writeRows(handle.qb, namespace, changes)
+              if (entries.length > 0)
+                yield* progressTableOf(
+                  controlQueryBuilder(handle.qb),
+                ).upsertAll([...progressRows(namespace, entries)])
+              const nextRevision = baseRevision + 1
+              yield* metaTableOf(controlQueryBuilder(handle.qb)).upsert({
+                namespace,
+                schemaVersion: domain.schemaVersion,
+                revision: nextRevision,
+              })
+              return nextRevision
+            }),
+          ),
+        ),
+      )
+
+    const commitAndPublish = (
+      handle: Handle<Version>,
+      snapshot: RebuildSnapshot,
+      entries: ReadonlyArray<EventJournal.Entry>,
+      changes: ReadonlyArray<ProjectionRowChange<Row>>,
+      rebuilt: boolean,
+      baseRevision = snapshot.revision,
+    ) =>
+      Effect.uninterruptibleMask((restore) =>
+        commit(
+          handle,
+          snapshot,
+          entries,
+          changes,
+          rebuilt,
+          baseRevision,
+          restore,
+        ).pipe(
+          Effect.tap((revision) =>
+            Effect.gen(function* () {
+              yield* Ref.set(knownRevision, revision)
+              yield* Ref.set(health, { _tag: "Healthy" })
+              yield* PubSub.publish(committed, undefined)
+            }),
+          ),
         ),
       )
 
@@ -517,12 +568,6 @@ export const makeProjectionMaterializer = <
         const snapshot = yield* readControl(handle)
         const entries = yield* readJournal
         yield* validateApplySnapshot(snapshot)
-        if (
-          snapshot.meta !== undefined &&
-          snapshot.meta.schemaVersion < domain.schemaVersion
-        ) {
-          return yield* rebuildAttempt(handle, snapshot, entries)
-        }
         const ordered = sortJournal(entries)
         const journalIds = new Set(ordered.map((entry) => entry.idString))
         const lost = snapshot.progress.find(
@@ -532,10 +577,16 @@ export const makeProjectionMaterializer = <
           return yield* new ProjectionRepairRequired({
             reason: "progress-unknown",
           })
+        if (
+          snapshot.meta !== undefined &&
+          snapshot.meta.schemaVersion < domain.schemaVersion
+        ) {
+          return yield* rebuildAttempt(handle, { snapshot, entries })
+        }
         const applied = new Set(snapshot.progress.map((row) => row.entryId))
         const relevant = ordered.filter(domain.isRelevant)
         const missing = relevant.filter((entry) => !applied.has(entry.idString))
-        if (missing.length === 0)
+        if (missing.length === 0 && snapshot.meta !== undefined)
           return {
             revision: snapshot.revision,
             appliedEntries: 0,
@@ -550,7 +601,7 @@ export const makeProjectionMaterializer = <
           ordered,
           "persisted",
         )
-        const revision = yield* commit(
+        const revision = yield* commitAndPublish(
           handle,
           snapshot,
           missing,
@@ -567,12 +618,16 @@ export const makeProjectionMaterializer = <
 
     const rebuildAttempt = (
       handle: Handle<Version>,
-      preparedSnapshot?: ControlSnapshot<Row>,
-      preparedEntries?: ReadonlyArray<EventJournal.Entry>,
+      prepared?: PreparedRebuild,
     ) =>
       Effect.gen(function* () {
-        const snapshot = preparedSnapshot ?? (yield* readControl(handle, true))
-        const entries = preparedEntries ?? (yield* readJournal)
+        const pair =
+          prepared ??
+          ({
+            snapshot: yield* readRebuildControl(handle),
+            entries: yield* readJournal,
+          } satisfies PreparedRebuild)
+        const { snapshot, entries } = pair
         const ordered = sortJournal(entries)
         const relevant = ordered.filter(domain.isRelevant)
         const changes = yield* prepareChanges(
@@ -584,7 +639,7 @@ export const makeProjectionMaterializer = <
         // If this instance already observed a durable revision but the meta row
         // was lost, the explicit rebuild must not restart the fence at 1.
         const known = yield* Ref.get(knownRevision)
-        const revision = yield* commit(
+        const revision = yield* commitAndPublish(
           handle,
           snapshot,
           relevant,
@@ -618,9 +673,7 @@ export const makeProjectionMaterializer = <
       Effect.gen(function* () {
         yield* Ref.set(knownRevision, Math.max(result.revision, 0))
         yield* Ref.set(health, { _tag: "Healthy" })
-        // A missing-empty apply is not a commit and publishes nothing.
-        if (result.rebuilt || result.appliedEntries > 0)
-          yield* PubSub.publish(committed, undefined)
+        // A warm no-op does not commit or publish.
         return result
       })
 
@@ -670,52 +723,36 @@ export const makeProjectionMaterializer = <
         A,
         ProjectionError | IndexedDbQueryBuilder.IndexedDbQueryError
       >,
-      present: (value: A) => boolean,
     ): Effect.Effect<A, ProjectionFailure> =>
-      noteFailure(
-        permit.withPermit(
-          owner.use((handle) =>
-            mapQueryFailure(
-              "read",
-              handle.qb.withTransaction({ tables, mode: "readonly" })(
-                Effect.gen(function* () {
-                  const current = yield* Ref.get(health)
-                  if (current._tag === "Repair")
-                    return yield* new ProjectionRepairRequired({
-                      reason: current.reason,
-                    })
-                  const meta = yield* readMeta(
-                    controlQueryBuilder(handle.qb),
-                    namespace,
-                  )
-                  yield* requireCurrentSchema(meta, domain.schemaVersion)
-                  const known = yield* Ref.get(knownRevision)
-                  if (meta === undefined && known > 0)
-                    return yield* new ProjectionRepairRequired({
-                      reason: "materialization",
-                    })
-                  if (meta !== undefined && meta.revision < known)
-                    return yield* new ProjectionRepairRequired({
-                      reason: "materialization",
-                    })
-                  const progressCount = yield* readProgressCount(
-                    controlQueryBuilder(handle.qb),
-                    namespace,
-                  )
-                  if (meta === undefined && progressCount > 0)
-                    return yield* new ProjectionRepairRequired({
-                      reason: "materialization",
-                    })
-                  const value = yield* read(handle)
-                  if (meta === undefined && present(value))
-                    return yield* new ProjectionRepairRequired({
-                      reason: "materialization",
-                    })
-                  if (meta !== undefined)
-                    yield* Ref.set(knownRevision, meta.revision)
-                  return value
-                }),
-              ),
+      permit.withPermit(
+        owner.use((handle) =>
+          mapQueryFailure(
+            "read",
+            handle.qb.withTransaction({ tables, mode: "readonly" })(
+              Effect.gen(function* () {
+                const current = yield* Ref.get(health)
+                if (current._tag === "Repair")
+                  return yield* new ProjectionRepairRequired({
+                    reason: current.reason,
+                  })
+                const meta = yield* readMeta(
+                  controlQueryBuilder(handle.qb),
+                  namespace,
+                )
+                yield* requireCurrentSchema(meta, domain.schemaVersion)
+                const known = yield* Ref.get(knownRevision)
+                if (meta === undefined)
+                  return yield* new ProjectionRepairRequired({
+                    reason: "materialization",
+                  })
+                if (meta.revision < known)
+                  return yield* new ProjectionRepairRequired({
+                    reason: "materialization",
+                  })
+                const value = yield* read(handle)
+                yield* Ref.set(knownRevision, meta.revision)
+                return value
+              }),
             ),
           ),
         ),
@@ -725,14 +762,8 @@ export const makeProjectionMaterializer = <
       changes: Stream.fromPubSub(committed),
       apply,
       rebuild,
-      all: readValidated(
-        (handle) => domain.readRows(handle.qb, namespace),
-        (rows) => rows.length > 0,
-      ),
+      all: readValidated((handle) => domain.readRows(handle.qb, namespace)),
       get: (key) =>
-        readValidated(
-          (handle) => domain.readRow(handle.qb, namespace, key),
-          (row) => row !== undefined,
-        ),
+        readValidated((handle) => domain.readRow(handle.qb, namespace, key)),
     }
   })

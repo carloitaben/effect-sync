@@ -49,6 +49,18 @@ export const conflictsFor = (
       EventJournal.Entry.Order(candidate, entry) > 0,
   )
 
+/** Avoid building a snapshot index unless this snapshot serves multiple lookups. */
+export const makeConflictLookup = (
+  entries: ReadonlyArray<EventJournal.Entry>,
+  lookupCount: number,
+) => {
+  if (lookupCount <= 1)
+    return (entry: EventJournal.Entry) => conflictsFor(entries, entry)
+  let indexed: ReturnType<typeof makeConflictIndex> | undefined
+  return (entry: EventJournal.Entry) =>
+    (indexed ??= makeConflictIndex(entries))(entry)
+}
+
 /**
  * Which durable journal entries a replica replays into its in-memory handlers.
  * Persistent verticals whose rows come from the durable account projection
@@ -157,10 +169,7 @@ export const makeJournalReplay = <ReplayError>(
       const entries = ordered(all)
       const missing = entries.filter((entry) => !applied.has(entry))
       if (missing.length > 0) {
-        const conflicts =
-          missing.length === 1
-            ? (entry: EventJournal.Entry) => conflictsFor(entries, entry)
-            : makeConflictIndex(entries)
+        const conflicts = makeConflictLookup(entries, missing.length)
         yield* Effect.forEach(
           missing,
           (entry) =>
@@ -174,16 +183,14 @@ export const makeJournalReplay = <ReplayError>(
     }).pipe(serialize)
 
     const initialSelected = ordered(allEntries)
-    let conflicts: ReturnType<typeof makeConflictIndex> | undefined
     const coldEntries = yield* compactForColdReplay(initialSelected, compactors)
     const coldConflictLookups = coldEntries.filter((entry) =>
       compactors?.has(entry.event),
     )
-    const coldConflicts =
-      coldConflictLookups.length === 1
-        ? (entry: EventJournal.Entry) => conflictsFor(initialSelected, entry)
-        : (entry: EventJournal.Entry) =>
-            (conflicts ??= makeConflictIndex(initialSelected))(entry)
+    const coldConflicts = makeConflictLookup(
+      initialSelected,
+      coldConflictLookups.length,
+    )
     yield* Effect.forEach(
       coldEntries,
       (entry) =>

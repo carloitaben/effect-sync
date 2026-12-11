@@ -1,11 +1,5 @@
 import { type ChildProcess, execFileSync, spawn } from "node:child_process"
-import {
-  appendFileSync,
-  closeSync,
-  mkdtempSync,
-  openSync,
-  readFileSync,
-} from "node:fs"
+import { appendFileSync, closeSync, mkdtempSync, openSync } from "node:fs"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -17,6 +11,7 @@ import {
   test as base,
   expect,
 } from "@playwright/test"
+import { attachStartupDiagnostics, rethrowStartupFailure } from "./diagnostics"
 
 const reservePort = () =>
   new Promise<number>((resolve, reject) => {
@@ -361,20 +356,22 @@ export const test = base.extend<{ server: SyncServer }>({
     const serverLogPath = testInfo.outputPath("sync-server.log")
     const startupLogPath = `${serverLogPath}.startup.jsonl`
     const attachDiagnostics = async () => {
-      for (const [name, path, contentType] of [
-        ["sync-server.log", serverLogPath, "text/plain"],
-        ["sync-server-startup.jsonl", startupLogPath, "application/jsonl"],
-      ] as const) {
-        try {
-          const bytes = readFileSync(path)
-          const tail = bytes.subarray(Math.max(0, bytes.length - 64 * 1024))
-          await testInfo.attach(name, { body: tail, contentType })
-        } catch (error) {
-          if (errorCode(error) !== "ENOENT") throw error
-        }
-      }
+      await attachStartupDiagnostics(
+        (
+          [
+            ["sync-server.log", serverLogPath, "text/plain"],
+            ["sync-server-startup.jsonl", startupLogPath, "application/jsonl"],
+          ] as const
+        ).map(([name, path, contentType]) => ({
+          name,
+          path,
+          contentType,
+        })),
+        (name, body, contentType) =>
+          testInfo.attach(name, { body, contentType }),
+      )
     }
-    let server: SyncServer
+    let server!: SyncServer
     try {
       server = await SyncServer.create(serverLogPath, {
         testTitle: testInfo.title,
@@ -382,8 +379,7 @@ export const test = base.extend<{ server: SyncServer }>({
         retry: testInfo.retry,
       })
     } catch (error) {
-      await attachDiagnostics()
-      throw error
+      await rethrowStartupFailure(error, attachDiagnostics)
     }
     try {
       await use(server)

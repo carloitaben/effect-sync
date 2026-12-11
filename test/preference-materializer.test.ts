@@ -90,14 +90,16 @@ describe("preference projection materializer", () => {
             return rows
           })
 
-          // Fresh: no assignment rows and no default-row pollution.
+          // A fresh namespace is unreadable until apply certifies its empty state.
+          expect((yield* Effect.exit(materializer.all))._tag).toBe("Failure")
+          yield* materializer.apply
           expect(yield* materializer.all).toEqual([])
           expect(
             yield* inspectPreferenceRows(projectionDatabase, namespace),
           ).toEqual([])
           expect(
             yield* inspectMeta(projectionDatabase, namespace),
-          ).toBeUndefined()
+          ).toMatchObject({ schemaVersion: 1, revision: 1 })
 
           yield* writeLocal(journal, [
             UserPreferenceAssignment.set(assignment("showMatureContent", true))
@@ -263,6 +265,7 @@ describe("preference projection materializer", () => {
           expect(yield* materializer.all).toEqual([])
 
           // The sibling account namespace is untouched by Alice's writes.
+          yield* bob.apply
           expect(yield* bob.all).toEqual([])
         }),
       ),

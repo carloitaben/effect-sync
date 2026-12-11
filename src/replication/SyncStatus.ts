@@ -1,4 +1,5 @@
 import * as Cause from "effect/Cause"
+import * as Clock from "effect/Clock"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import { Base64 } from "effect/encoding"
@@ -20,6 +21,7 @@ export interface SyncState {
   readonly wantsOnline: boolean
   readonly connection: Connection
   readonly pending: number | undefined
+  /** Upload activity timestamp and baseline for the current pending queue's stall label. */
   readonly lastProgressAt: number | undefined
 }
 
@@ -241,10 +243,13 @@ export const make = Effect.fn("SyncStatus.make")(function* (
     )
     const pending = yield* countPending
     if (pending === undefined || seenRevision !== revision) return
-    const now = Date.now()
+    const now = yield* Clock.currentTimeMillis
     yield* SubscriptionRef.update(sync, (value) => {
       const progressed =
-        pending > 0 && (value.pending === undefined || pending < value.pending)
+        pending > 0 &&
+        (value.pending === undefined ||
+          value.pending === 0 ||
+          pending < value.pending)
       if (value.pending === pending) return value
       return {
         ...value,

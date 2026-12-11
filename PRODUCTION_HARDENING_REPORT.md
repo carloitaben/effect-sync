@@ -1,6 +1,6 @@
 # Production hardening report
 
-This report describes the current working tree, not release sign-off. Final validation is recorded in [the validation note](notes/hardening-final-validation.md): 367 tests passed and 5 skipped; typecheck, gating lint, format check, build, and diff check passed. Browser verification is blocked by host/runtime failures. See the [canonical hardening research matrix](HARDENING_RESEARCH.md) and [persistent projection contract](docs/persistent-projections.md).
+This report describes the review-fix contract, not release sign-off. The 367-pass result is historical evidence from prior PR head `c9811ed`; current review-fix verification is recorded below. Browser verification remains blocked by host/runtime failures. See the [canonical hardening research matrix](HARDENING_RESEARCH.md) and [persistent projection contract](docs/persistent-projections.md).
 
 ## Confirmed baseline bugs fixed
 
@@ -10,7 +10,7 @@ This report describes the current working tree, not release sign-off. Final vali
 
 ## Implemented and verified behavior
 
-- Physical account schema upgrades are explicit and append-only; semantic projection upgrades rebuild only the affected resource on lower-to-higher versions. Exact persisted read fences reject incompatible state, and explicit rebuild cannot downgrade a newer version.
+- Physical account schema upgrades are explicit and append-only; journal/progress integrity is validated before automatic lower-to-higher semantic-version rebuild. Missing metadata is uninitialized only when no persisted materialization evidence exists. The first successful apply, including an empty journal, atomically writes existing metadata at revision 1 and notifies readiness once; warm no-op does not write, increment, or publish. Persisted reads require complete compatible metadata and expose the last materialized view, not remote/current freshness; apply-first `ProjectionDefinition.all` remains the ordinary safe query path.
 - Rebuild preserves journal entries, pending uploads, remote checkpoints, identities, sibling projections, and the live Yjs document.
 - Permanent upload rejection is exercised through actual native RPC authorization and registered remote observation. A rejected scalar remains pending and locally visible across scope close/reopen on the same in-memory device; server state is unchanged. This is not a disk-durability or recovery-UX guarantee.
 
@@ -20,7 +20,7 @@ The rejection test verifies this existing retention behavior; it does not add a 
 
 The conflict index avoids unrelated-event scans while preserving native EventRow semantics. A single lookup uses the original scan because index construction regressed the measured single-lookup case; multiple lookups in one snapshot share one index. Full journal and progress reads remain O(history), and repeated same-key conflict output can remain quadratic.
 
-Yjs production compaction uses reviewed and quality-checked bounded native fanout 64. Actual production-registry medians at 100/1,000/10,000 updates were original 1.84/18.29/1252.42 ms and current 0.90/5.98/49.12 ms. Decoded text and state vectors match; retained history bytes are unchanged. This measures Node backlog transformation, not overall browser startup or persistence.
+Historical evidence at prior PR head `c9811ed`: Yjs production compaction used reviewed bounded native fanout 64. Production-registry medians at 100/1,000/10,000 updates were original 1.84/18.29/1252.42 ms and current 0.90/5.98/49.12 ms. Decoded text and state vectors matched; retained history bytes were unchanged. This is not a new benchmark and measures Node backlog transformation, not overall browser startup or persistence.
 
 Fake IndexedDB instrumentation observes one N-entry journal read for each warm/cold apply. At N=10,000 cold apply was 792.8 ms, warm apply 307.5 ms, rebuild 7,331.7 ms. Process memory values are point-in-time samples, not peak/browser memory. No actual 100k IndexedDB or 100k Yjs production-registry test was run; 100k microbenchmark fixtures are separate synthetic evidence.
 
@@ -38,9 +38,9 @@ A durable exact-read-since opaque physical insertion cursor plus invalidations c
 
 ## Verification state
 
-Final checks: `pnpm test` passed (367 passed, 5 skipped); typecheck, gating lint, full format check, build, and `git diff --check` passed. `pnpm lint:effect` is non-gating and exits 1 with 11 errors, 19 warnings, and 50 informational messages; the 11 deliberate test-context errors match baseline, so it is not error-free. All five opt-in benchmarks ran separately; the standard suite intentionally skips them. See [final validation](notes/hardening-final-validation.md). Independent production code reviews passed. Latest fake IndexedDB benchmark rows use native `EventJournal.makeRemoteIdUnsafe()` per import chunk; real Yjs production-registry compaction was measured at 1252.42 ms before and 49.12 ms after fanout 64 at 10,000 updates. See [materializer benchmark notes](notes/hardening-materializer-benchmarks.md) and [Yjs benchmark notes](notes/hardening-yjs-benchmarks.md).
+Historical final checks at `c9811ed`: 367 tests passed, 5 skipped; typecheck, gating lint, full format check, build, and diff check passed. Current review-fix checks: `pnpm test` passed with 384 tests and 5 skipped across 71 passing and 3 skipped files; typecheck, gating lint, full format check, build, and diff check passed. `pnpm lint:effect` exited 1 with 11 errors, 20 warnings, and 51 informational messages (historical counts: 11/19/50; one warning and one message higher, not attributed without a baseline rerun). See [current verification note](notes/hardening-review-fixes.md) and [historical final validation](notes/hardening-final-validation.md). Prior benchmark evidence and scope are in [materializer benchmark notes](notes/hardening-materializer-benchmarks.md) and [Yjs benchmark notes](notes/hardening-yjs-benchmarks.md).
 
-No browser E2E tests ran on this changeset: all three standalone Playwright engines fail before a blank page; Nitro-only development startup fails with EMFILE under Node 22 and 26; production build/server startup works, but Chromium exits with SIGTRAP before tests. No release-readiness claim is made. No mobile, private-mode, eviction, abrupt termination, or power-loss guarantee is claimed. Diagnostics still expose raw error causes; sanitized diagnostic summaries are not established.
+Physical V1-to-V2 database upgrades are one-way: old binaries cannot reopen V2 data, and a Git revert alone cannot restore compatibility. No browser E2E tests ran on this changeset: all three standalone Playwright engines fail before a blank page; Nitro-only development startup fails with EMFILE under Node 22 and 26; production build/server startup works, but Chromium exits with SIGTRAP before tests. No release-readiness claim is made. No mobile, private-mode, eviction, abrupt termination, or power-loss guarantee is claimed. Diagnostics still expose raw error causes; sanitized diagnostic summaries are not established.
 
 See [HARDENING_RESEARCH.md](HARDENING_RESEARCH.md), [materializer benchmark notes](notes/hardening-materializer-benchmarks.md), [Yjs benchmark notes](notes/hardening-yjs-benchmarks.md), and [browser environment diagnosis](notes/hardening-browser-environment.md) for evidence and scope.
 
@@ -52,8 +52,6 @@ See [HARDENING_RESEARCH.md](HARDENING_RESEARCH.md), [materializer benchmark note
 4. Bounded Yjs production compactor and its benchmark.
 5. Permanent upload rejection authorization regression.
 6. Documentation and benchmark evidence.
-
-No commits, pushes, or pull requests were created during implementation and validation; publication follows separately.
 
 ## Tooling toil proposal
 

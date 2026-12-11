@@ -662,13 +662,20 @@ describe("BrowserReplica.persistent rejection", () => {
             BrowserReplica.Service,
           ).space(NoteStore.make(account))
 
-          // Prime the materializer so the change subscription below is ready
-          // before the first mutation; the empty projection emits no rows.
-          const initial = yield* NoteProjection.persisted.pipe(
+          // Persisted reads must reject before the initial apply establishes
+          // readiness. Apply-first reads then initialize the empty projection.
+          const uninitialized = yield* NoteProjection.persisted.pipe(
+            Effect.provide(context),
+            Effect.exit,
+          )
+          expect(Exit.isFailure(uninitialized)).toBe(true)
+          const initial = yield* NoteProjection.all.pipe(
             Effect.provide(context),
           )
           expect(initial).toEqual([])
 
+          // Subscribe only after initialization; the empty projection emitted
+          // no change, so the rejected mutation remains emission-free.
           const changes = yield* Ref.make(0)
           const mounted = yield* Deferred.make<void>()
           const materialized = yield* Deferred.make<void>()

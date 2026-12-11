@@ -1,5 +1,6 @@
 import {
   IndexedDb,
+  IndexedDbDatabase,
   IndexedDbTable,
   IndexedDbVersion,
 } from "@effect/platform-browser"
@@ -15,16 +16,27 @@ import * as Scope from "effect/Scope"
 import { IDBKeyRange, indexedDB } from "fake-indexeddb"
 import {
   AppProjectionSchema,
-  AppProjectionVersion,
   accountProjectionDatabase,
 } from "../src/app/AppDatabase.ts"
 import { BookmarkProjectionTable } from "../src/bookmarks/BookmarkProjection.ts"
+import { CharacterProjectionTable } from "../src/character/CharacterProjection.ts"
 import { DirectoryCacheTable } from "../src/directory/Cache.ts"
+import { PreferenceProjectionTable } from "../src/preferences/PreferenceProjection.ts"
 import { inspectPendingEntries } from "../src/replication/JournalReplay.ts"
+import {
+  ProjectionMetaTable,
+  ProjectionProgressTable,
+} from "../src/replication/projection/ProjectionSchema.ts"
 import {
   installJournalGlobals,
   makeJournal,
 } from "./bookmark-materializer-harness.ts"
+import {
+  appProjectionV1DirectoryCache,
+  appProjectionV1Inventory,
+  inspectAppProjection,
+  seedAppProjectionV1,
+} from "./fixtures/app-projection-v1.ts"
 
 const table = (name: string) =>
   IndexedDbTable.make({
@@ -41,12 +53,49 @@ const bookmarkWithMigrationIndex = IndexedDbTable.make({
 })
 
 const nextVersion = (added: ReturnType<typeof table>) => {
-  const tables = [...AppProjectionVersion.tables.values()].map((current) =>
-    current.tableName === BookmarkProjectionTable.tableName
-      ? bookmarkWithMigrationIndex
-      : current,
+  return IndexedDbVersion.make(
+    bookmarkWithMigrationIndex,
+    ProjectionProgressTable,
+    ProjectionMetaTable,
+    CharacterProjectionTable,
+    DirectoryCacheTable,
+    PreferenceProjectionTable,
+    added,
   )
-  return IndexedDbVersion.make(...([...tables, added] as any))
+}
+
+const physicalInventory = (tables: ReadonlyMap<string, unknown>) =>
+  [...tables.values()]
+    .map((entry) => {
+      const table = entry as {
+        tableName: string
+        keyPath: IDBObjectStore["keyPath"]
+        indexes?: Record<string, IDBIndex["keyPath"]>
+      }
+      return {
+        name: table.tableName,
+        keyPath: table.keyPath,
+        autoIncrement: false,
+        indexes: Object.entries(table.indexes ?? {})
+          .map(([name, keyPath]) => ({
+            name,
+            keyPath,
+            unique: false,
+            multiEntry: false,
+          }))
+          .sort((a, b) => a.name.localeCompare(b.name)),
+      }
+    })
+    .sort((a, b) => a.name.localeCompare(b.name))
+
+const nativeVersion = (schema: IndexedDbDatabase.Any): number => {
+  let version = 0
+  let current: IndexedDbDatabase.Any | undefined = schema
+  while (current !== undefined) {
+    version++
+    current = current.previous
+  }
+  return version
 }
 
 const open = (name: string, version?: number) =>
@@ -57,35 +106,6 @@ const open = (name: string, version?: number) =>
         : indexedDB.open(name, version)
     request.onerror = () => reject(request.error)
     request.onsuccess = () => resolve(request.result)
-  })
-
-const seedV1 = (name: string) =>
-  new Promise<void>((resolve, reject) => {
-    const request = indexedDB.open(name, 1)
-    request.onupgradeneeded = () => {
-      for (const store of AppProjectionVersion.tables.values()) {
-        const objectStore = request.result.createObjectStore(store.tableName)
-        for (const [indexName, keyPath] of Object.entries(
-          store.indexes ?? {},
-        )) {
-          objectStore.createIndex(indexName, keyPath as string)
-        }
-      }
-    }
-    request.onerror = () => reject(request.error)
-    request.onsuccess = () => {
-      const db = request.result
-      const tx = db.transaction(DirectoryCacheTable.tableName, "readwrite")
-      tx.objectStore(DirectoryCacheTable.tableName).put(
-        { payload: "keep" },
-        "singleton",
-      )
-      tx.oncomplete = () => {
-        db.close()
-        resolve()
-      }
-      tx.onerror = () => reject(tx.error)
-    }
   })
 
 const indexedDb = Layer.succeed(
@@ -102,23 +122,24 @@ describe("application schema migration invariants", () => {
       const schema = AppProjectionSchema.add(version, (_from, to) =>
         Effect.gen(function* () {
           yield* to.createObjectStore(added.tableName)
-          yield* (
-            to.createIndex as (
-              table: string,
-              index: string,
-            ) => Effect.Effect<IDBIndex>
-          )(BookmarkProjectionTable.tableName, "byMigration")
+          yield* to.createIndex(
+            BookmarkProjectionTable.tableName,
+            "byMigration",
+          )
         }),
       )
-      yield* Effect.promise(() => seedV1(name))
+      yield* Effect.promise(() => seedAppProjectionV1(name))
       yield* Effect.provide(
         schema,
         Layer.provide(schema.layer(name), indexedDb),
       )
       // Open the target schema to trigger and verify the actual native upgrade.
       const db = yield* Effect.promise(() => open(name))
-      expect(db.version).toBe(3)
+      expect(db.version).toBe(nativeVersion(schema))
       expect(db.objectStoreNames.contains(added.tableName)).toBe(true)
+      expect(inspectAppProjection(db)).toEqual(
+        physicalInventory(version.tables),
+      )
       expect(
         db
           .transaction(BookmarkProjectionTable.tableName)
@@ -131,12 +152,12 @@ describe("application schema migration invariants", () => {
             const request = db
               .transaction(DirectoryCacheTable.tableName)
               .objectStore(DirectoryCacheTable.tableName)
-              .get("singleton")
+              .get(appProjectionV1DirectoryCache.key)
             request.onsuccess = () => resolve(request.result)
             request.onerror = () => reject(request.error)
           }),
       )
-      expect(value).toEqual({ payload: "keep" })
+      expect(value).toEqual(appProjectionV1DirectoryCache)
       db.close()
       indexedDB.deleteDatabase(name)
     }),
@@ -146,19 +167,17 @@ describe("application schema migration invariants", () => {
     Effect.gen(function* () {
       const name = `migration-abort-${Math.random()}`
       const added = table("migration-retry")
-      yield* Effect.promise(() => seedV1(name))
+      yield* Effect.promise(() => seedAppProjectionV1(name))
       const failingVersion = nextVersion(added)
       const failedSchema = AppProjectionSchema.add(
         failingVersion,
         (_from, to) =>
           Effect.gen(function* () {
             yield* to.createObjectStore(added.tableName)
-            yield* (
-              to.createIndex as (
-                table: string,
-                index: string,
-              ) => Effect.Effect<IDBIndex>
-            )(BookmarkProjectionTable.tableName, "byMigration")
+            yield* to.createIndex(
+              BookmarkProjectionTable.tableName,
+              "byMigration",
+            )
             return yield* Effect.fail(new Error("migration failed"))
           }),
       )
@@ -171,6 +190,11 @@ describe("application schema migration invariants", () => {
       expect(failed._tag).toBe("Failure")
       const prior = yield* Effect.promise(() => open(name))
       expect(prior.version).toBe(1)
+      expect(inspectAppProjection(prior)).toEqual(
+        [...appProjectionV1Inventory].sort((a, b) =>
+          a.name.localeCompare(b.name),
+        ),
+      )
       expect(prior.objectStoreNames.contains(added.tableName)).toBe(false)
       const oldValue = yield* Effect.promise(
         () =>
@@ -178,22 +202,20 @@ describe("application schema migration invariants", () => {
             const request = prior
               .transaction(DirectoryCacheTable.tableName)
               .objectStore(DirectoryCacheTable.tableName)
-              .get("singleton")
+              .get(appProjectionV1DirectoryCache.key)
             request.onsuccess = () => resolve(request.result)
             request.onerror = () => reject(request.error)
           }),
       )
-      expect(oldValue).toEqual({ payload: "keep" })
+      expect(oldValue).toEqual(appProjectionV1DirectoryCache)
       prior.close()
       const retrySchema = AppProjectionSchema.add(failingVersion, (_from, to) =>
         Effect.gen(function* () {
           yield* to.createObjectStore(added.tableName)
-          yield* (
-            to.createIndex as (
-              table: string,
-              index: string,
-            ) => Effect.Effect<IDBIndex>
-          )(BookmarkProjectionTable.tableName, "byMigration")
+          yield* to.createIndex(
+            BookmarkProjectionTable.tableName,
+            "byMigration",
+          )
         }),
       )
       yield* Effect.provide(
@@ -201,7 +223,7 @@ describe("application schema migration invariants", () => {
         Layer.provide(retrySchema.layer(name), indexedDb),
       )
       const retried = yield* Effect.promise(() => open(name))
-      expect(retried.version).toBe(3)
+      expect(retried.version).toBe(nativeVersion(retrySchema))
       expect(retried.objectStoreNames.contains(added.tableName)).toBe(true)
       const retained = yield* Effect.promise(
         () =>
@@ -209,12 +231,12 @@ describe("application schema migration invariants", () => {
             const request = retried
               .transaction(DirectoryCacheTable.tableName)
               .objectStore(DirectoryCacheTable.tableName)
-              .get("singleton")
+              .get(appProjectionV1DirectoryCache.key)
             request.onsuccess = () => resolve(request.result)
             request.onerror = () => reject(request.error)
           }),
       )
-      expect(retained).toEqual({ payload: "keep" })
+      expect(retained).toEqual(appProjectionV1DirectoryCache)
       retried.close()
       indexedDB.deleteDatabase(name)
     }),
@@ -262,7 +284,7 @@ describe("application schema migration invariants", () => {
       const identityBefore = yield* persistent.get("identity-sentinel")
       const account = { serverUrl: "https://example.test", userId: "migration" }
       const projectionName = accountProjectionDatabase(account)
-      yield* Effect.promise(() => seedV1(projectionName))
+      yield* Effect.promise(() => seedAppProjectionV1(projectionName))
       const schema = AppProjectionSchema.layer(projectionName).pipe(
         Layer.provide(indexedDb),
       )
@@ -281,7 +303,7 @@ describe("application schema migration invariants", () => {
       )
       yield* Scope.close(scope, Exit.void)
       const upgraded = yield* Effect.promise(() => open(projectionName))
-      expect(upgraded.version).toBe(2)
+      expect(upgraded.version).toBe(nativeVersion(AppProjectionSchema))
       upgraded.close()
       indexedDB.deleteDatabase(projectionName)
       indexedDB.deleteDatabase(journalName)

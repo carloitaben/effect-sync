@@ -31,6 +31,14 @@ The full test run first exposed an outdated assertion that expected a `"reload"`
 
 Logs are retained under `/private/var/folders/t5/tmtpscgs6xnbngttgk7gkkv00000gp/T/opencode/hardening-validation/`; the signoff lint output is `signoff-lint-effect.log`.
 
+## PR 30 review-fix integration round
+
+Historical entries above remain the prior baseline. On branch `hardening/livestore-production` at HEAD `c9811ed3a30751c9df5c8defd75d96d5b076d0ae`, the final full suite passed 71 files / 384 tests; 3 files / 5 tests skipped. Typecheck, gating lint, full format check, build, and diff check passed. Migration-chain tests cover upgrading a frozen V1 schema with the post-upgrade physical inventory assertion plus a subsequent table/index migration.
+
+Non-gating `pnpm lint:effect` exited 1 with 11 errors, 20 warnings, and 51 messages across 198 files. Compared with the historical 11/19/50, counts are +0/+1/+1; no baseline rerun attributes the delta. Its final full output is retained at `/private/var/folders/t5/tmtpscgs6xnbngttgk7gkkv00000gp/T/opencode/pr30-final-lint-effect.log`.
+
+Source fingerprints before and after the full gates matched: `JournalReplay.ts` `24929a01f06e41963830cd8ddf79475aee8f0b47805902c9c509f32f672a6a04`; `SyncStatus.ts` `8d729167c14f470d38f2bd8c8992c5c0286f9d24aa1cc78c447b41acb95a65cf`; `ProjectionMaterializer.ts` `ac0443a539385d771ba605ffbd6da58f5829273372d8843264871994bbf46898`. Malformed-progress focused test passed after formatting. No browser E2E was rerun; historical Node Yjs benchmark remains historical, not browser evidence.
+
 ## Browser verification limitation
 
 No browser E2E or servers were rerun. Browser verification remains blocked: all three installed engines failed to launch before a blank page, as recorded in `notes/hardening-browser-verification.md`. Earlier production browser launch also exited with `SIGTRAP` before executing a test; see `notes/hardening-browser-environment.md`. Per that environment note, `test-results/` may contain artifacts from the failed launch; repro processes were terminated, temporary Vite config removed, and unrelated PID 67193 was left untouched.

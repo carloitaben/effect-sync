@@ -1,7 +1,10 @@
 import { describe, expect, it } from "@effect/vitest"
 import { EventJournal } from "effect/eventlog"
 import * as fc from "fast-check"
-import { makeConflictIndex } from "../src/replication/JournalReplay.ts"
+import {
+  makeConflictIndex,
+  makeConflictLookup,
+} from "../src/replication/JournalReplay.ts"
 
 // Fixture-only native entry ID bytes: opaque ordering data, not UUID encoding.
 const deterministicEntryId = (msecs: number, entropy: number) => {
@@ -49,6 +52,17 @@ describe("journal conflict index", () => {
       payload: entry.payload,
     })
     expect(makeConflictIndex([entry])(equalIdCopy)).toEqual([])
+  })
+
+  it("returns the same conflicts for every lookup-count hint", () => {
+    const later = makeEntry(2, "event", "row", 1)
+    const candidate = makeEntry(1, "event", "row", 2)
+    const entries = [later, candidate]
+    for (const lookupCount of [0, 1, 2]) {
+      expect(makeConflictLookup(entries, lookupCount)(candidate)).toEqual([
+        later,
+      ])
+    }
   })
 
   it("matches the full scan for seeded unsorted snapshots, duplicates and collisions", () => {
