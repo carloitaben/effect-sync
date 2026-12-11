@@ -140,9 +140,12 @@ test("sign out completes after native sync failure and keeps the local journal",
     await expect(alice.getByTestId("name")).toHaveValue(
       "Retained after failed flush",
     )
-    await expect(alice.getByTestId("sync-label")).toHaveText("synchronized", {
-      timeout: 20_000,
-    })
+    await expect(alice.getByTestId("sync-label")).toHaveText(
+      "connected, no pending uploads",
+      {
+        timeout: 20_000,
+      },
+    )
   } finally {
     await context.close()
   }
@@ -205,7 +208,7 @@ test("a shared-cookie account switch never uploads Alice's journal as Bob", asyn
     await expect(aliceFirst.getByTestId("name")).toHaveValue("Fox")
     await expect(aliceSecond.getByTestId("name")).toHaveValue("Fox")
     await expect(aliceFirst.getByTestId("sync-label")).toHaveText(
-      "synchronized",
+      "connected, no pending uploads",
       { timeout: 20_000 },
     )
     await expect(
@@ -224,7 +227,7 @@ test("a shared-cookie account switch never uploads Alice's journal as Bob", asyn
       "Alice's retained journal",
     )
     await expect(aliceFirst.getByTestId("sync-label")).toHaveText(
-      "synchronized",
+      "connected, no pending uploads",
       { timeout: 20_000 },
     )
   } finally {
@@ -239,7 +242,9 @@ test("expired sessions keep the journal offline and require the same account bef
   const alice = await openAs(browser, server, "alice")
   try {
     await alice.getByTestId("name").fill("Before expiry")
-    await expect(alice.getByTestId("sync-label")).toHaveText("synchronized")
+    await expect(alice.getByTestId("sync-label")).toHaveText(
+      "connected, no pending uploads",
+    )
     await expect(alice.getByTestId("name")).toHaveValue("Before expiry")
 
     await alice.evaluate(
@@ -276,9 +281,12 @@ test("expired sessions keep the journal offline and require the same account bef
     await expect(
       alice.getByRole("button", { name: "Go offline" }),
     ).toBeVisible()
-    await expect(alice.getByTestId("sync-label")).toHaveText("synchronized", {
-      timeout: 20_000,
-    })
+    await expect(alice.getByTestId("sync-label")).toHaveText(
+      "connected, no pending uploads",
+      {
+        timeout: 20_000,
+      },
+    )
 
     const bob = await openAs(browser, server, "bob")
     await expect(bob.getByTestId("name")).toHaveValue("Pending Alice edit")

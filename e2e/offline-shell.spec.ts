@@ -27,9 +27,12 @@ test("F (true offline): reload with the network down, edits restored, then synce
   expect(cachedShell).toEqual({ status: 200, redirected: false })
 
   await alice.context().setOffline(true)
-  await expect(alice.getByTestId("sync-label")).not.toHaveText("synchronized", {
-    timeout: 20_000,
-  })
+  await expect(alice.getByTestId("sync-label")).not.toHaveText(
+    "connected, no pending uploads",
+    {
+      timeout: 20_000,
+    },
+  )
   await alice.getByTestId("name").fill("Offline reload")
   const directory = alice.getByRole("region", { name: "Character directory" })
   await expect(

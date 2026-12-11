@@ -349,7 +349,9 @@ test("an active-character write against a corrupt cache keeps the derived-reset 
     await expect(
       region.getByRole("button", { name: "Refresh", exact: true }),
     ).toBeDisabled()
-    await expect(page.getByTestId("sync-label")).toHaveText("synchronized")
+    await expect(page.getByTestId("sync-label")).toHaveText(
+      "connected, no pending uploads",
+    )
     await expect(page.getByTestId("name")).toHaveValue("Local blocked edit")
 
     // The cache failure neither repairs over the network nor duplicates the

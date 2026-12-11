@@ -81,7 +81,15 @@ it.effect("discards a pending count read before a local edit", () =>
     const replica = yield* openReplica(config, platform)
     yield* Effect.yieldNow
     yield* TestClock.adjust("1 second")
-    expect((yield* replica.sync).pending).toBe(0)
+    const initialStatus = yield* replica.sync
+    expect(initialStatus.pending).toBe(0)
+    expect(Object.hasOwn(initialStatus, "lastSyncAt")).toBe(false)
+    const initialProgressAt = initialStatus.lastProgressAt
+    expect(initialProgressAt).toBeUndefined()
+    yield* TestClock.adjust("1 second")
+    const unchangedStatus = yield* replica.sync
+    expect(unchangedStatus.pending).toBe(0)
+    expect(unchangedStatus.lastProgressAt).toBe(initialProgressAt)
 
     armed = true
     yield* TestClock.adjust("1 second")

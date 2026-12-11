@@ -163,7 +163,7 @@ export const CharacterDocumentCompaction = EventLog.groupCompaction(
         return
       }
       const merged = yield* Effect.try({
-        try: () => Y.mergeUpdates(updates),
+        try: () => mergeCharacterUpdates(updates),
         catch: () => ({ _tag: "YjsMergeFailure" as const }),
       }).pipe(
         Effect.catch(() =>
@@ -183,6 +183,26 @@ export const CharacterDocumentCompaction = EventLog.groupCompaction(
     })
   },
 )
+
+const CharacterUpdateMergeFanout = 64
+
+const mergeCharacterUpdates = (updates: ReadonlyArray<Uint8Array>) => {
+  let level = [...updates]
+  while (level.length > CharacterUpdateMergeFanout) {
+    const next: Array<Uint8Array> = []
+    for (
+      let index = 0;
+      index < level.length;
+      index += CharacterUpdateMergeFanout
+    ) {
+      next.push(
+        Y.mergeUpdates(level.slice(index, index + CharacterUpdateMergeFanout)),
+      )
+    }
+    level = next
+  }
+  return Y.mergeUpdates(level)
+}
 
 /** One sync store per character. */
 export const CharacterStore = prefixedStore("character")

@@ -208,7 +208,7 @@ describe("lazy account projection owner", () => {
         const secondVersion = yield* owner.use((handle) =>
           Effect.succeed(handle.databaseVersion),
         )
-        expect(secondVersion).toBe(1)
+        expect(secondVersion).toBe(2)
         expect(tracked.opens).toHaveLength(1)
         expect(builds).toBe(1)
         expect((yield* owner.session)._tag).toBe("Open")
@@ -381,7 +381,7 @@ describe("lazy account projection owner", () => {
 
         yield* Deferred.succeed(gate, undefined)
         const handle = yield* Fiber.join(second)
-        expect(handle.databaseVersion).toBe(1)
+        expect(handle.databaseVersion).toBe(2)
         expect(tracked.opens).toHaveLength(1)
 
         const later = yield* owner.acquire
@@ -411,7 +411,7 @@ describe("lazy account projection owner", () => {
 
         yield* Deferred.succeed(gate, undefined)
         const handle = yield* owner.acquire
-        expect(handle.databaseVersion).toBe(1)
+        expect(handle.databaseVersion).toBe(2)
         expect(tracked.opens).toHaveLength(1)
       }),
     ),
@@ -647,7 +647,7 @@ describe("lazy account projection owner", () => {
         if (Option.isSome(seen) && Option.isSome(seen.value))
           expect(seen.value.value.reason).toEqual({
             _tag: "VersionChange",
-            newVersion: 2,
+            newVersion: 3,
           })
         expect(tracked.closes).toHaveLength(1)
 
@@ -726,7 +726,7 @@ describe("lazy account projection owner", () => {
   })
 
   it.live(
-    "one initial native version creates every current projection store at version 1",
+    "the current native version creates every current projection store",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -738,7 +738,7 @@ describe("lazy account projection owner", () => {
               stores: [...db.objectStoreNames].sort(),
             })),
           )
-          expect(info.version).toBe(1)
+          expect(info.version).toBe(2)
           expect(info.stores).toEqual([
             "bookmark-resource",
             "character-resource",

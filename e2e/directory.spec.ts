@@ -87,7 +87,9 @@ test("directory rebuilds pending local scalar projection after reload", async ({
   ).toContainText("Local changes pending")
 
   await goOnline(alice)
-  await expect(alice.getByTestId("sync-label")).toHaveText("synchronized")
+  await expect(alice.getByTestId("sync-label")).toHaveText(
+    "connected, no pending uploads",
+  )
   await expect(
     reloadedDirectory.getByRole("row", { name: /Offline Fox/ }),
   ).toContainText("—")
@@ -117,7 +119,9 @@ test("directory projections are shared with another same-account tab", async ({
   ).toContainText("Local changes pending")
 
   await goOnline(alice)
-  await expect(alice.getByTestId("sync-label")).toHaveText("synchronized")
+  await expect(alice.getByTestId("sync-label")).toHaveText(
+    "connected, no pending uploads",
+  )
   expect(
     await (
       await alice.context().request.get(`${server.url}/characters/fox`)
