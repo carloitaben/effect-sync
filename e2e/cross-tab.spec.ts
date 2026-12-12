@@ -217,8 +217,12 @@ test("same-context Yjs updates preserve the editor and remote imports fan out", 
 
     await goOnline(a)
     await goOnline(b)
-    await expect(a.getByTestId("sync-label")).toHaveText("synchronized")
-    await expect(b.getByTestId("sync-label")).toHaveText("synchronized")
+    await expect(a.getByTestId("sync-label")).toHaveText(
+      "connected, no pending uploads",
+    )
+    await expect(b.getByTestId("sync-label")).toHaveText(
+      "connected, no pending uploads",
+    )
     await a.getByTestId("name").fill("New value")
     await expect(b.getByTestId("name")).toHaveValue("New value")
     await a.getByTestId("name").blur()
@@ -227,7 +231,9 @@ test("same-context Yjs updates preserve the editor and remote imports fan out", 
     // The older entry imports after both tabs already applied the newer one.
     // It must not regress either tab's scalar.
     await goOnline(old)
-    await expect(old.getByTestId("sync-label")).toHaveText("synchronized")
+    await expect(old.getByTestId("sync-label")).toHaveText(
+      "connected, no pending uploads",
+    )
     await expect(a.getByTestId("name")).toHaveValue("New value")
     await expect(b.getByTestId("name")).toHaveValue("New value")
 

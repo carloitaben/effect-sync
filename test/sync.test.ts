@@ -40,6 +40,25 @@ const bio = (r: { doc: { getText(name: string): { toJSON(): string } } }) =>
   r.doc.getText("bio").toJSON()
 
 describe("sync", () => {
+  it.live("keeps private patch values out of recent-event diagnostics", () =>
+    Effect.gen(function* () {
+      const { server, open } = yield* setup
+      const replica = yield* open("alice")
+      const marker = "private-diagnostic-marker"
+      yield* replica.patch({ name: marker })
+      const diagnostics = yield* replica.diagnostics
+      const event = diagnostics.recentEvents[0]
+      expect(event).toMatchObject({
+        source: "local",
+        event: "CharacterRow.v1",
+        summary: "patch",
+      })
+      expect(JSON.stringify(diagnostics.recentEvents)).not.toContain(marker)
+      yield* replica.close
+      yield* server.current.close
+    }),
+  )
+
   it.live(
     "Character graphs isolate instances and restore offline Yjs edits",
     () =>

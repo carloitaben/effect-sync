@@ -93,7 +93,9 @@ test("character scalar and outfit edits persist across reload and offline edits"
   const outfitId = await outfit.getAttribute("data-testid")
   await outfit.fill("Travel clothes")
   await outfit.blur()
-  await expect(page.getByTestId("sync-label")).toHaveText("synchronized")
+  await expect(page.getByTestId("sync-label")).toHaveText(
+    "connected, no pending uploads",
+  )
 
   // B3: the destructive discard button is gone; the rebuild capability remains.
   await expect(page.getByTestId("discard-replica")).toHaveCount(0)
@@ -111,7 +113,9 @@ test("character scalar and outfit edits persist across reload and offline edits"
   await expect(page.getByTestId("name")).toHaveValue("Offline rename")
   await expect(page.getByTestId(outfitId!)).toHaveValue("Travel clothes")
   await goOnline(page)
-  await expect(page.getByTestId("sync-label")).toHaveText("synchronized")
+  await expect(page.getByTestId("sync-label")).toHaveText(
+    "connected, no pending uploads",
+  )
 })
 
 test("a corrupt derived schema recovers through a local rebuild without touching journal or Yjs", async ({

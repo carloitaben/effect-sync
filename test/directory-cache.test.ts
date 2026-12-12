@@ -179,7 +179,7 @@ describe("directory cache repository", () => {
                 ],
               })),
             )
-            expect(stores.version).toBe(1)
+            expect(stores.version).toBe(2)
             expect(stores.stores).toContain(DirectoryCacheTable.tableName)
             expect(stores.indexes).toEqual([])
 

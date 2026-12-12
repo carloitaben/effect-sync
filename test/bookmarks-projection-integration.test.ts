@@ -297,12 +297,20 @@ describe("persistent bookmark vertical", () => {
           ),
         )
 
+        const namespace = bookmarkStoreIdFor(account.userId)
+        const database = accountProjectionDatabase(account)
+        const initialMeta = yield* inspectMeta(database, namespace)
+        expect(initialMeta).toMatchObject({
+          namespace,
+          schemaVersion: 1,
+        })
+        const initialRevision = initialMeta?.revision ?? 0
+        expect(initialRevision).toBeGreaterThan(0)
+
         registry.set(write, BookmarkRow.set(bookmark("fox", 1)).payload)
         yield* AtomRegistry.getResult(registry, write, settled)
 
         // The mutation completes only after post-commit materialization.
-        const namespace = bookmarkStoreIdFor(account.userId)
-        const database = accountProjectionDatabase(account)
         const journal = platform.journalFor(
           resolveReplicaAddress(
             BookmarksDescriptor.resource.journalDatabase(account.userId),
@@ -325,7 +333,7 @@ describe("persistent bookmark vertical", () => {
         expect(meta).toMatchObject({
           namespace,
           schemaVersion: 1,
-          revision: 1,
+          revision: initialRevision + 1,
         })
         yield* eventually(
           check(() =>

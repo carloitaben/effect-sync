@@ -218,9 +218,7 @@ const describePayload = (payload: unknown): string => {
     return `${payload.update.byteLength}B Yjs update`
   }
   if ("_tag" in payload && typeof payload._tag === "string") {
-    return payload._tag === "patch" && "fields" in payload
-      ? `patch ${JSON.stringify(payload.fields)}`
-      : payload._tag
+    return payload._tag
   }
   return "updated"
 }

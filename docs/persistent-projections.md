@@ -1,12 +1,12 @@
 # Persistent projections: architecture and limits
 
-Status: current contract for the settled composable-replication API in the working tree; verification evidence and its limits are recorded in §11. Nothing here is a migration, compatibility promise, latency budget, or new performance claim.
+Status: current contract for the working tree; verification evidence and limits are in §11. This is not a latency budget or old-client compatibility promise.
 
-This document records how derived browser state is declared, written, read, rebuilt, and registered today. It also keeps the persistence semantics and known costs that did not change: the full-journal apply/read protocol, revision fencing, resource isolation, and the explicit recovery path.
+This document records how derived browser state is declared, written, read, rebuilt, and registered today. Physical schema evolution uses append-only migrations for added tables/indexes or incompatible storage semantics; incompatible resource projection semantics bump that resource's semantic version and trigger its rebuild. Physical V1-to-V2 upgrades are one-way: old binaries cannot reopen V2 data, and a Git revert alone cannot restore compatibility. Newer persisted versions are never downgraded: close/reload old tabs and run compatible code. Per-resource rebuild is the normal recovery path. Whole account-database reset is a last resort because directory-cache membership is server-derived and cannot be reconstructed from EventLog offline.
 
 ## 1. Authority and layers
 
-The durable EventLog journal is the sole authority for replicated state. Every browser projection is derived, local, and rebuildable. No projection row is replication authority, and no cached row or directory overlay authorizes access. The server keeps the canonical event log and its own SQL authorization/projection data; browser derived storage is never shipped to the server.
+The durable EventLog journal is the sole authority for replicated state. Browser resource projections are derived, local, and rebuildable from their journals; the directory cache is the exception, containing server-derived membership that cannot be rebuilt from EventLog offline. No projection row or directory overlay authorizes access. The server keeps the canonical event log and its own SQL authorization/projection data; browser derived storage is never shipped to the server.
 
 ```mermaid
 flowchart TD
@@ -24,13 +24,13 @@ flowchart TD
 ```
 
 - **Journal durability:** a completed local mutation commits the native journal before any projection work. A projection failure never rolls the journal back, never deletes entries, and never retries the mutation as a duplicate write.
-- **Derived durability:** the browser projection is a second IndexedDB database. It survives reloads but is disposable by design: rebuilding re-derives rows from the journal. Pending uploads, remote checkpoints, offline markers, and identity live in the journal or key-value storage, not in the derived database. The trusted character bootstrap seed is per-tab state composed from the directory cache (a derived store, not journal authority); deleting that derived database loses the seed until a directory refresh.
+- **Derived durability:** the browser projection is a second IndexedDB database. Resource rows are re-derived from journals; the directory cache is server-derived and cannot be reconstructed offline. Pending uploads, remote checkpoints, offline markers, and identity live in the journal or key-value storage, not in the derived database. Resetting the whole account database loses the directory snapshot until network refresh.
 - **Live documents:** character text is a Yjs `Y.Doc` reconstructed from durable `CharacterDocumentUpdated.v1` events. The document itself is per-tab ephemeral memory, not a persisted projection row. Yjs compaction shapes replay delivery; it does not make the document a database.
 - **Authentication:** Better Auth identifies the user; server-side SQL authorization decides access. Projection caches, directory snapshots, and local overlays never grant a role or membership.
 
 ## 2. The app's local database
 
-[`src/app/AppDatabase.ts`](../src/app/AppDatabase.ts) is the composition root for native browser storage. `AppProjectionVersion` declares one native version containing every current store, and `AppProjectionSchema` creates each object store and index explicitly in the initial migration. IndexedDB declares nothing by itself, so the schema duplicates the table and index list intentionally.
+[`src/app/AppDatabase.ts`](../src/app/AppDatabase.ts) is the composition root for native browser storage. `AppProjectionVersion` declares the current native tables; append-only physical migrations introduce stores and indexes. IndexedDB declares nothing by itself, so the schema duplicates the table and index list intentionally.
 
 | Store                 | Shape                                     | Purpose                                                       |
 | --------------------- | ----------------------------------------- | ------------------------------------------------------------- |
@@ -52,7 +52,7 @@ Construction and Layer building open nothing; the first persistent read, write-m
 - Acquisition is single-flight. A first acquisition writes `Opening`, forks the open in the owner scope, and shares one deferred. Cancelling one waiter leaves the open alive; cancelling every waiter does not poison a later caller.
 - `use` revalidates the session after user work, so a native `versionchange` cannot return a stale success. `VersionChange`, `VersionTooNew`, and `Blocked` become visible `ReloadRequired` states; an ordinary open failure is terminal and visible. Release is terminal, settles waiters, and closes a late native success instead of reviving the owner.
 - Identity/owner startup requires the Web Locks path in the browser ([`BrowserPlatform.ts`](../src/app/BrowserPlatform.ts)); without `navigator.locks` it fails explicitly with `IdentityLockUnavailable`. The per-instance semaphore fallback is not cross-tab coordination. Do not claim the browser demo works without Web Locks while account identity startup requires them.
-- Because this is a fresh local demo, an older derived database is not migrated, upgraded, or auto-cleared. A missing store or a newer version surfaces as a visible reload/blocked state, never as silent repair or a memory fallback.
+- Physical changes adding stores/indexes or incompatible storage semantics use append-only migrations. Incompatible resource projection semantics bump that resource's semantic version and rebuild only that resource. A newer persisted semantic version is never downgraded; compatible code must be used. Older tabs must reload after an upgrade. Missing stores, blocked upgrades, and newer databases fail visibly, never through silent deletion or a memory fallback.
 
 ## 3. Declaring a projection
 
@@ -90,19 +90,19 @@ Apply proceeds in this order:
 
 1. Take `journal.withLock(storeId)`. When Web Locks exist this is the cross-tab section; otherwise the journal's own per-instance semaphore applies, which is why the revision CAS below is the real fence.
 2. In one read-only transaction, read the resource's `projection-meta` and full `projection-progress` set. If meta is absent, also read orphan rows so a lost meta row cannot silently adopt the wrong rows.
-3. Read and sort the full durable journal, filter to the domain's relevant events, and compute entries missing from durable progress. Validate the derived content schema version and fail `ProjectionRepairRequired` if progress names an entry no longer in the journal.
-4. Prepare all row changes outside IndexedDB: decode payloads, run the native `EventRow` handler (set/patch/remove), resolve conflicts against the full journal, and read affected current rows. A patch never creates a row; a missing row stays a no-op.
+3. Read and sort the full durable journal, then validate progress integrity before any automatic lower-to-higher semantic-version rebuild. Progress naming an entry no longer in the journal fails with `ProjectionRepairRequired`; it is not silently discarded by rebuild. Missing metadata is uninitialized only when progress, rows, and any already-observed revision also show no prior materialization; otherwise it requires explicit repair.
+4. Prepare all row changes outside IndexedDB: decode payloads, run the native `EventRow` handler (set/patch/remove), resolve conflicts through the snapshot event/key index while retaining native semantics, and read affected current rows. A patch never creates a row; a missing row stays a no-op.
 5. Open one read-write transaction over the resource rows, progress, and meta. Re-read meta, recheck the content schema for an ordinary apply, and require the meta revision to equal the snapshot revision. Abort and retry if it moved. Write the prepared rows, insert one progress row per applied entry, and write `revision + 1`.
-6. Publish a committed change only after the transaction commits, and only for a real apply or rebuild. A no-op with nothing missing publishes nothing.
+6. Publish readiness/change only after the transaction commits. The first successful apply writes metadata (including for an empty journal) at revision 1 in the same transaction, then notifies once. A warm no-op does not write, increment the revision, or publish.
 
 A stale prepared apply or rebuild loses the revision CAS and retries from a fresh snapshot, up to four attempts. Persistent contention becomes a visible `ProjectionError`, not an overwrite. Rebuild uses the same single transaction: it clears only this resource namespace's rows and progress, re-derives them from the journal, and writes a revision above both the durable and already-observed revision. It does not touch another resource's namespace or meta row.
 
-Reads always reconcile first: `projection.all` applies missing entries and then reads persisted rows. `projection.persisted` reads durable rows without another apply; the persistent character uses it to compose presence and record the pending directory row after a structured write. `Mutation.ClientLifecycle.afterWrite` runs only after the native journal commit; a failed projection refresh is caught, logged, and published as a change so mounted queries re-run and the storage failure surfaces as a visible read/Atom error. It never rolls back the committed journal entry and never retries the mutation.
+`projection.all` and `projection.get` are validated persisted readers: they do not reconcile. The public `ProjectionDefinition.all` remains apply-first, so ordinary queries initialize/reconcile before reading and a new empty resource works. `persisted` skips apply and requires complete, compatible metadata; it never equates missing metadata with a healthy empty projection. This is the last materialized view, not a claim of remote or current freshness. A failed or interrupted initial apply cannot be presented as a healthy empty result. `Mutation.ClientLifecycle.afterWrite` runs only after the native journal commit; a failed projection refresh is caught, logged, and published as a change so mounted queries re-run and the storage failure surfaces as a visible read/Atom error. It never rolls back the committed journal entry and never retries the mutation.
 
 The protocol is deliberately not a cursor or a wall-clock cache:
 
 - every apply reads and sorts the full durable journal;
-- every entry resolves conflicts by scanning the full journal, so a cold apply or rebuild is quadratic in the number of relevant entries in the worst case;
+- the event/key snapshot index skips unrelated events during conflict lookup; repeated conflicts on one hot key can remain quadratic;
 - the applied progress set grows one durable row per applied entry, so the control read grows with the journal;
 - reads still have to reconcile before they can serve the derived rows.
 
@@ -151,7 +151,7 @@ Only `WriteCharacter` and `WriteOutfit` await post-commit materialization. A tex
 
 Membership and roles come only from an accepted complete snapshot. Overlays cover only IDs already in that snapshot and never add a member. A complete snapshot that omits a character is a revocation, not an unknown row; a filtered query is not membership evidence. Inactive rows are read from the table only. The directory path opens no character journal and activates no character replica; the active-character binding performs the one pending-scalar check and records the projected presence. A directory-only route mounts no character replica.
 
-Refresh runs on open, manual refresh, reconnect, visible resume, and every 30 seconds while visible and online. Peer hints reload only the cache table. After a rare crash, inactive badges show the last-known snapshot/overlay until the character is opened or its rows are rebuilt. A `CacheInvalid` decode failure is a blocking error with manual derived-database reset guidance even offline. There is no automatic network repair, cache delete, or memory fallback.
+Refresh runs on open, manual refresh, reconnect, visible resume, and every 30 seconds while visible and online. Peer hints reload only the cache table. After a rare crash, inactive badges show the last-known snapshot/overlay until the character is opened or its rows are rebuilt. A `CacheInvalid` decode failure is blocking. Whole-database reset is a last resort: membership returns only after network refresh. There is no automatic cache delete or memory fallback.
 
 ## 7. App composition and registration
 
@@ -179,36 +179,36 @@ Cross-tab propagation reuses the existing channels:
 
 There is no new worker, channel, multiplexer, keyed observer, or owner state machine. A suspended tab rechecks durable state on resume. A hint during initial replay is handled by the consumer ordering in the replica's replay selection.
 
-A structured local mutation commits the journal, awaits projection materialization, and returns without waiting for the network. A document-only mutation commits the journal and updates the live Y.Doc without scanning the structured journal. The normal UI therefore reads its own write immediately. Explicit **Go offline** is a per-tab session-storage flag that pauses sync for that character; it never pauses browser networking, and it survives reloads of that tab. Pending uploads remain journal state and are counted through the existing remote checkpoint. A rare storage failure is an explicit reload/rebuild state; it is not a false rollback, not a duplicate write, and not proof that a healthy journal commit failed.
+A local mutation's logical completion means its IndexedDB journal transaction completed; this is neither projection success nor server acknowledgement. Structured writes await projection materialization. A document-only write updates the in-memory Y.Doc and queues bridge persistence, which has a pending durability gap: bounded orderly shutdown flush is not an abrupt-termination guarantee. Explicit **Go offline** is a per-tab session-storage flag that pauses sync for that character; it never pauses browser networking, and it survives reloads of that tab. Pending uploads remain journal state and are counted through the existing remote checkpoint.
 
 ## 9. Failure and recovery contract
 
-| Condition                                                                            | Behavior                                                | Recovery                                                                       |
-| ------------------------------------------------------------------------------------ | ------------------------------------------------------- | ------------------------------------------------------------------------------ |
-| `VersionChange`                                                                      | Visible reload-required state; connection closed        | Reload                                                                         |
-| `VersionTooNew`                                                                      | Visible reload-required state; no downgrade or delete   | Update the app, then reload                                                    |
-| `Blocked`                                                                            | Visible reload-required state; late open is closed      | Close competing tabs, then reload                                              |
-| `Released` / `Failed`                                                                | Terminal session for this tab                           | Reload                                                                         |
-| `ProjectionRepairRequired` (`schema-version`, `progress-unknown`, `materialization`) | Read fails; nothing is repaired silently                | Rebuild only that resource from the durable journal                            |
-| `ProjectionDatabaseMismatch` (`missing-table`, `table-schema`)                       | Read/write fails before the callback; nothing written   | Fix the composition, or reload; reset the derived database only if it is stale |
-| `ProjectionProviderMismatch`                                                         | Read fails; the provider belongs to another definition  | Fix the composition                                                            |
-| Plain read/storage fault                                                             | Read fails; rows are not claimed stale                  | Reload, or explicitly rebuild that resource                                    |
-| Rebuild failure                                                                      | Visible rebuild error                                   | Retry reload/rebuild                                                           |
-| Directory `CacheInvalid`                                                             | Blocking error with manual reset guidance, even offline | Reload; delete only the derived `account-projection` database; reload          |
-| `IdentityLockUnavailable`                                                            | Identity startup fails explicitly                       | Use a browser with Web Locks                                                   |
+| Condition                                                                            | Behavior                                               | Recovery                                                                    |
+| ------------------------------------------------------------------------------------ | ------------------------------------------------------ | --------------------------------------------------------------------------- |
+| `VersionChange`                                                                      | Visible reload-required state; connection closed       | Reload                                                                      |
+| `VersionTooNew`                                                                      | Visible reload-required state; no downgrade or delete  | Update the app, then reload                                                 |
+| `Blocked`                                                                            | Visible reload-required state; late open is closed     | Close competing tabs, then reload                                           |
+| `Released` / `Failed`                                                                | Terminal session for this tab                          | Reload                                                                      |
+| `ProjectionRepairRequired` (`schema-version`, `progress-unknown`, `materialization`) | Read fails; nothing is repaired silently               | Rebuild only that resource from the durable journal                         |
+| `ProjectionDatabaseMismatch` (`missing-table`, `table-schema`)                       | Read/write fails before the callback; nothing written  | Fix the composition or apply the required physical migration                |
+| `ProjectionProviderMismatch`                                                         | Read fails; the provider belongs to another definition | Fix the composition                                                         |
+| Plain read/storage fault                                                             | Read fails; rows are not claimed stale                 | Reload, or explicitly rebuild that resource                                 |
+| Rebuild failure                                                                      | Visible rebuild error                                  | Retry reload/rebuild                                                        |
+| Directory `CacheInvalid`                                                             | Blocking decode error                                  | Reload; whole database reset only as last resort, then refresh from network |
+| `IdentityLockUnavailable`                                                            | Identity startup fails explicitly                      | Use a browser with Web Locks                                                |
 
 A resource rebuild is available through the bookmarks panel, the character recovery/debug UI, and the settings panel. It re-derives only that resource namespace and its progress, preserving:
 
 - every journal entry and journal ID; pending uploads, remote checkpoints, offline markers, and identity stay in their existing storage;
 - sibling resource rows, progress, and meta rows in the same account database;
 - the live Yjs document, bridge state, and trusted bootstrap seed;
-- account/projection schema version 1 and its six stores.
+- directory cache and all unrelated account database stores.
 
-There is no destructive journal-discard path: no scheduled-discard helper, startup discard hook, or discard address key exists, and nothing deletes a journal or IndexedDB database at runtime. The only developer reset is deleting the local `account-projection` database; never delete `character-journal:*` databases or pending uploads.
+Rebuild preserves journal entries and IDs, pending uploads, remote checkpoints, offline markers, identities, sibling projections, and the live Yjs document. Never delete journals or pending uploads as repair. Whole account-database reset is a last resort because its directory snapshot cannot be reconstructed offline.
 
-## 10. Persistence costs and prior measurement
+## 10. Historical persistence costs (prior protocol measurement)
 
-This iteration changed the composition API and where projection code lives; it did not change the apply/read/rebuild algorithm. The following numbers were measured before this refactor on that same protocol through the production bookmark projection, real Chromium IndexedDB, `makeAccountProjection`, the version 1 schema, and the pre-refactor helpers `makeBookmarkProjection` and `makeProjectionRuntime`. They were not re-run for this tree, so they are prior evidence for the protocol, not a claim about the new file layout or API.
+These numbers predate the current conflict index and schema evolution work. They measured the old protocol through the production bookmark projection, real Chromium IndexedDB, `makeAccountProjection`, the version 1 schema, and pre-refactor helpers `makeBookmarkProjection` and `makeProjectionRuntime`. They are historical evidence only, not current timings or a before/after comparison.
 
 Medians in milliseconds, with observed min–max in parentheses. Cold and rebuild used 3 samples; warm and append used 5 samples. N is the number of distinct raw durable journal entries, each with a fixed 53-byte encoded `BookmarkRow.v1` payload.
 
@@ -237,7 +237,7 @@ The key distinction is that a warm apply scans and sorts the whole journal but m
 
 The measurements support only bounded, single-machine statements: the production bookmark projection can apply and read 10/100/1000 raw durable entries at these costs, a warm apply is dominated by the full journal scan/sort, a persisted read avoids journal I/O, an append costs one row/progress/meta commit then a full re-apply, rebuild is the most expensive path, and rebuild does not touch journal IDs, pending uploads, siblings, or meta namespace. They do not support route latency, app startup, UI responsiveness, end-to-end sync latency, or a before/after improvement claim. They exclude the app UI, authentication, network, remote replication, Yjs replay, the `SyncStatus` poll, the BroadcastChannel hint wrapper, private mode, eviction, power loss, Firefox, and WebKit. There is no 100k-entry stress test, disk-byte accounting, or production-bundle comparison.
 
-Read this plainly: at 1000 entries the measured runtime read is about 112 ms, and the remaining cost is the reconciliation scan, not an instant cache.
+Historical result only: at 1000 entries the measured runtime read was about 112 ms.
 
 ## 11. Verification pointers
 
@@ -255,9 +255,9 @@ E2E_PROD=1 APP_PORT=3300 pnpm test:e2e offline-shell
 git diff --check
 ```
 
-Final unit evidence on this tree: 342 tests across 54 files pass; `pnpm typecheck` exits 0; `pnpm lint` exits 0 with 490 warnings (23 in `src`, unchanged); `pnpm format:check` is clean across 194 files; `git diff --check` is clean; and `pnpm build` exits 0. An explicit `NODE_OPTIONS=--expose-gc` run of the account-runtime canonical-atom test reported 1 passed and 39 skipped. `pnpm lint:effect` is non-gating and exits 1 at exactly the `b846a74` baseline: 11 deliberate test errors, 18 warnings, and 48 messages — 77 diagnostics in both trees — with zero deltas and no new registration diagnostics.
+Historical validation at `c9811ed`: `pnpm test` passed with 367 tests passed and 5 skipped; typecheck, gating lint, format check, build, and diff check passed. Current review-fix validation: `pnpm test` passed with 384 tests passed and 5 skipped (71 files passed, 3 skipped); typecheck, gating lint, format check, build, and diff check passed. The non-gating Effect lint exits 1 with 11 errors, 20 warnings, and 51 informational messages. Historical counts were 11/19/50, so warnings and messages are each one higher; no baseline rerun attributes those deltas. See [current verification](../notes/hardening-review-fixes.md) and [historical final validation](../notes/hardening-final-validation.md).
 
-Browser validation is complete for this tree, in Chromium single-worker only. The full development run (APP_PORT 43811, workers 1, retries 0) reported 56 passed, 1 failed, and 1 production-only skip. The failure was a 15-second readiness timeout in the native per-test sync server fixture in `e2e/bookmarks-persistent.spec.ts` and its fixture, before the page or any product assertion; that run did not capture server logs, so whether the server crashed, never listened, or started slowly is unknown. A focused diagnostic run with capture passed in 5.6 seconds, and a full fresh rerun (APP_PORT 43822, workers 1, retries 0) passed 57 plus 1 production-only skip, 0 failed, in 7.7 minutes. The production offline reload (E2E_PROD=1, APP_PORT 43823) passed in 18.5 seconds with the server ready in 903 ms over 4 polls. No code, timeout, or retry configuration changed, and no server was left running. Only the fixture-start classification is proven; the failure is not established as a product bug, a pre-existing flake, or environment-only.
+No browser E2E tests ran on this changeset. All three standalone Playwright engines fail before a blank page; Nitro-only development startup fails with `EMFILE` under tested Node 22/26 versions; production build/server startup works, but Chromium exits with `SIGTRAP` before tests. No release-readiness claim or browser matrix is verified. See [browser environment diagnosis](../notes/hardening-browser-environment.md).
 
 The baseline at `b846a74` (PR 29) recorded 325 unit tests across 51 files, `format:check` clean across 196 files, the same typecheck/lint/build results, and 1 production offline shell plus 2 isolated pending-upload. Those numbers describe the pre-iteration tree.
 

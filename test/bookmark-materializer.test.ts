@@ -306,12 +306,24 @@ describe("bookmark projection materializer", () => {
             yield* Effect.exit(materializer.apply),
           )
           expect(schemaFailure).toBeInstanceOf(ProjectionRepairRequired)
-          expect(String((schemaFailure as Error).message)).toContain("rebuild")
+          expect(String((schemaFailure as Error).message)).toContain(
+            "newer state requires compatible code",
+          )
           expect(
             typedFailure(yield* Effect.exit(materializer.all)),
           ).toBeInstanceOf(ProjectionRepairRequired)
 
-          yield* materializer.rebuild
+          const downgrade = typedFailure(
+            yield* Effect.exit(materializer.rebuild),
+          )
+          expect(downgrade).toBeInstanceOf(ProjectionRepairRequired)
+          expect(
+            (yield* inspectMeta(projectionDatabase, namespace))?.schemaVersion,
+          ).toBe(999)
+
+          yield* setMeta(projectionDatabase, { ...meta, schemaVersion: 0 })
+          const upgraded = yield* materializer.apply
+          expect(upgraded.rebuilt).toBe(true)
           expect(
             yield* inspectMeta(projectionDatabase, namespace),
           ).toMatchObject({

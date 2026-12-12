@@ -25,7 +25,9 @@ test("B + C: offline scalar edits merge per field and converge per field", async
   await goOnline(alice)
   await goOnline(bob)
   for (const page of [alice, bob]) {
-    await expect(page.getByTestId("sync-label")).toHaveText("synchronized")
+    await expect(page.getByTestId("sync-label")).toHaveText(
+      "connected, no pending uploads",
+    )
     await page.getByTestId("name").blur()
     await expect(page.getByTestId("name")).toHaveValue("Alice name")
     await expect(page.getByTestId("species")).toHaveValue("Bob species")
@@ -87,8 +89,12 @@ test("E: overlapping text edits converge deterministically", async ({
   await bob.getByTestId("bio").blur()
   await goOnline(alice)
   await goOnline(bob)
-  await expect(alice.getByTestId("sync-label")).toHaveText("synchronized")
-  await expect(bob.getByTestId("sync-label")).toHaveText("synchronized")
+  await expect(alice.getByTestId("sync-label")).toHaveText(
+    "connected, no pending uploads",
+  )
+  await expect(bob.getByTestId("sync-label")).toHaveText(
+    "connected, no pending uploads",
+  )
   await expect
     .poll(async () => {
       const [aliceBio, bobBio] = await Promise.all([
@@ -153,7 +159,9 @@ test("G: a fresh browser context reconstructs everything", async ({
   await alice.getByTestId("species").fill("Fennec")
   await alice.getByTestId("backstory").click()
   await alice.keyboard.type("Born in the desert.")
-  await expect(alice.getByTestId("sync-label")).toHaveText("synchronized")
+  await expect(alice.getByTestId("sync-label")).toHaveText(
+    "connected, no pending uploads",
+  )
   const fresh = await openAs(browser, server, "bob")
   await expect(fresh.getByTestId("species")).toHaveValue("Fennec")
   await expect(fresh.getByTestId("backstory")).toHaveValue(
@@ -167,15 +175,22 @@ test("J: server restart — existing and fresh clients resync", async ({
 }) => {
   const alice = await openAs(browser, server, "alice")
   await alice.getByTestId("name").fill("Before restart")
-  await expect(alice.getByTestId("sync-label")).toHaveText("synchronized")
+  await expect(alice.getByTestId("sync-label")).toHaveText(
+    "connected, no pending uploads",
+  )
   await server.stop()
-  await expect(alice.getByTestId("sync-label")).not.toHaveText("synchronized")
+  await expect(alice.getByTestId("sync-label")).not.toHaveText(
+    "connected, no pending uploads",
+  )
   await alice.getByTestId("species").fill("While down")
   await server.start()
   // Same tab, no reload: the socket reconnects by itself and uploads the queued edit.
-  await expect(alice.getByTestId("sync-label")).toHaveText("synchronized", {
-    timeout: 30_000,
-  })
+  await expect(alice.getByTestId("sync-label")).toHaveText(
+    "connected, no pending uploads",
+    {
+      timeout: 30_000,
+    },
+  )
   const fresh = await openAs(browser, server, "bob")
   await expect(fresh.getByTestId("name")).toHaveValue("Before restart")
   await expect(fresh.getByTestId("species")).toHaveValue("While down")
@@ -188,9 +203,12 @@ test("real network offline (browser emulation) behaves like the dev toggle", asy
   const alice = await openAs(browser, server, "alice")
   const bob = await openAs(browser, server, "bob")
   await alice.context().setOffline(true)
-  await expect(alice.getByTestId("sync-label")).not.toHaveText("synchronized", {
-    timeout: 20_000,
-  })
+  await expect(alice.getByTestId("sync-label")).not.toHaveText(
+    "connected, no pending uploads",
+    {
+      timeout: 20_000,
+    },
+  )
   await alice.getByTestId("name").fill("Network offline edit")
   await alice.context().setOffline(false)
   await expect(bob.getByTestId("name")).toHaveValue("Network offline edit", {
@@ -213,7 +231,9 @@ test("React Strict Mode (dev) keeps one sync socket per account", async ({
   await page.getByLabel("Password").fill("Demo-only-password-123!")
   await page.getByRole("button", { name: "Sign in" }).click()
   await expect(page.getByTestId("name")).toHaveValue("Fox")
-  await expect(page.getByTestId("sync-label")).toHaveText("synchronized")
+  await expect(page.getByTestId("sync-label")).toHaveText(
+    "connected, no pending uploads",
+  )
   await page.waitForTimeout(3000)
   expect(sockets).toHaveLength(1)
   // Switching characters replaces the store client but reuses the account socket.
@@ -221,7 +241,9 @@ test("React Strict Mode (dev) keeps one sync socket per account", async ({
     .getByRole("region", { name: "Character directory" })
     .getByRole("button", { name: "Wolf", exact: true })
     .click()
-  await expect(page.getByTestId("sync-label")).toHaveText("synchronized")
+  await expect(page.getByTestId("sync-label")).toHaveText(
+    "connected, no pending uploads",
+  )
   await page.waitForTimeout(3000)
   expect(sockets).toHaveLength(1)
 })

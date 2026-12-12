@@ -33,7 +33,6 @@ const syncOf = (): SyncState => ({
   wantsOnline: true,
   connection: "connected",
   pending: 0,
-  lastSyncAt: undefined,
   lastProgressAt: undefined,
 })
 

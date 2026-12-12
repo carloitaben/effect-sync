@@ -58,22 +58,19 @@ export const useNavigatorOnline = () => {
   return online
 }
 
-const ago = (now: number, at: number | undefined) =>
-  at === undefined ? "never" : `${Math.round((now - at) / 1000)}s ago`
-
 /**
- * Status derived only from real signals. "synchronized" requires an open transport AND
- * zero unacknowledged local entries; navigator.onLine is shown but never used for it.
+ * Status reports transport and local pending uploads only. Incoming catch-up has
+ * no watermark, so a connected transport cannot establish complete synchronization.
  */
 export const labelOf = (sync: SyncState, now: number): string => {
   if (!sync.wantsOnline) return "offline (manual)"
   if (sync.connection !== "connected") return sync.connection
   if (sync.pending === undefined) return "connected, pending unknown"
-  if (sync.pending === 0) return "synchronized"
+  if (sync.pending === 0) return "connected, no pending uploads"
   const stuck =
     sync.lastProgressAt !== undefined &&
     now - sync.lastProgressAt > STUCK_AFTER_MS
-  return stuck ? "stuck: uploads not draining" : "synchronizing"
+  return stuck ? "stuck: uploads not draining" : "uploads pending"
 }
 
 export function SyncStatus({
@@ -124,9 +121,7 @@ export function SyncStatus({
             : `${docStats.pendingDurable} local update(s) not yet saved`}
         </strong>
       ) : null}
-      <span data-testid="last-sync">
-        last sync: {ago(now, sync.lastSyncAt)}
-      </span>
+      <span data-testid="incoming-catch-up">incoming catch-up: unverified</span>
       {accessAllowed || sync.wantsOnline ? (
         <button
           data-testid="toggle-online"

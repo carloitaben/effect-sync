@@ -34,7 +34,9 @@ test("concurrent same-account first opens share persisted identity and keep both
         await page.getByLabel("Password").fill("Demo-only-password-123!")
         await page.getByRole("button", { name: "Sign in" }).click()
         await expect(page.getByTestId("name")).toHaveValue("Fox")
-        await expect(page.getByTestId("sync-label")).toHaveText("synchronized")
+        await expect(page.getByTestId("sync-label")).toHaveText(
+          "connected, no pending uploads",
+        )
       }),
     )
 
@@ -54,8 +56,12 @@ test("concurrent same-account first opens share persisted identity and keep both
 
     await first.getByTestId("name").fill("First concurrent tab")
     await second.getByTestId("species").fill("Second concurrent tab")
-    await expect(first.getByTestId("sync-label")).toHaveText("synchronized")
-    await expect(second.getByTestId("sync-label")).toHaveText("synchronized")
+    await expect(first.getByTestId("sync-label")).toHaveText(
+      "connected, no pending uploads",
+    )
+    await expect(second.getByTestId("sync-label")).toHaveText(
+      "connected, no pending uploads",
+    )
 
     const persisted = await first
       .context()

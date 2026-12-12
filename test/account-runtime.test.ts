@@ -512,8 +512,8 @@ const waitDestroyed = (doc: import("yjs").Doc) =>
 const disposeRegistry = (registry: AtomRegistry.AtomRegistry) =>
   Effect.sync(() => registry.dispose())
 
-/** Corrupt only the derived content-schema version, as the recovery UI covers. */
-const corruptCharacterMeta = (database: string, namespace: string) =>
+/** Lose the meta row while leaving derived rows and progress for repair. */
+const removeCharacterMeta = (database: string, namespace: string) =>
   Effect.scoped(
     Effect.gen(function* () {
       const context = yield* Layer.build(
@@ -525,18 +525,7 @@ const corruptCharacterMeta = (database: string, namespace: string) =>
           Context.get(context, IndexedDbDatabase.IndexedDbDatabase),
         ),
       )
-      const rows = yield* qb
-        .from(ProjectionMetaTable.tableName)
-        .select()
-        .equals(namespace)
-      yield* Effect.forEach(
-        rows,
-        (row) =>
-          qb
-            .from(ProjectionMetaTable.tableName)
-            .upsert({ ...row, schemaVersion: 999 }),
-        { discard: true },
-      )
+      yield* qb.from(ProjectionMetaTable.tableName).delete().equals(namespace)
     }),
   )
 
@@ -2648,14 +2637,14 @@ describe("account-keyed replica atoms", () => {
           yield* disposeRegistry(first.registry)
         }
 
-        yield* corruptCharacterMeta(
+        yield* removeCharacterMeta(
           accountProjectionDatabase({ serverUrl, userId: "bob" }),
           String(storeIdFor("fox")),
         )
         const second = yield* open()
         try {
-          // The first post-reload read (and the seed attempt) is refused by the
-          // corrupt schema.
+          // The first post-reload read (and seed attempt) is refused because
+          // durable rows and progress remain after the meta row was lost.
           yield* eventually(
             check(() =>
               expect(

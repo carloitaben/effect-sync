@@ -159,9 +159,15 @@ test("REPRO: pending drains after a character-switch rebuild uploads the edit", 
     .getByRole("region", { name: "Character directory" })
     .getByRole("button", { name: "Wolf", exact: true })
     .click()
-  await expect(alice.getByTestId("sync-label")).toHaveText("synchronized", {
-    timeout: 20_000,
-  })
+  await expect(alice.getByTestId("sync-label")).toHaveText(
+    "connected, no pending uploads",
+    {
+      timeout: 20_000,
+    },
+  )
+  await expect(alice.getByTestId("incoming-catch-up")).toHaveText(
+    "incoming catch-up: unverified",
+  )
   await alice.waitForTimeout(4000)
   await alice
     .getByRole("region", { name: "Character directory" })
