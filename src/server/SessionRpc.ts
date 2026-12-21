@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect"
 import { EventLog, EventLogMessage } from "effect/eventlog"
 import * as Headers from "effect/http/Headers"
 import * as Layer from "effect/Layer"
+import * as Predicate from "effect/Predicate"
 import * as PubSub from "effect/PubSub"
 import * as Rpc from "effect/rpc/Rpc"
 import * as Schema from "effect/Schema"
@@ -55,16 +56,18 @@ const sessionError = (requestTag: string, publicKey?: string) =>
 const asWebHeaders = (headers: Headers.Headers) =>
   new globalThis.Headers(Object.entries(headers))
 
-const payloadPublicKey = (payload: unknown) => {
+const payloadString = (
+  payload: unknown,
+  key: "publicKey" | "storeId",
+): string | undefined => {
   if (
-    typeof payload !== "object" ||
-    payload === null ||
-    !("publicKey" in payload)
+    !Predicate.isObjectOrArray(payload) ||
+    !Predicate.hasProperty(payload, key)
   ) {
     return undefined
   }
-  const value = payload.publicKey
-  return typeof value === "string" ? value : undefined
+  const value = payload[key]
+  return Predicate.isString(value) ? value : undefined
 }
 
 const layer = Layer.effectContext(
@@ -218,7 +221,7 @@ const layer = Layer.effectContext(
             EventLog.Identity,
           )
           const publicKeys = new Set<string>()
-          const requestPublicKey = payloadPublicKey(options.payload)
+          const requestPublicKey = payloadString(options.payload, "publicKey")
           if (requestPublicKey !== undefined) publicKeys.add(requestPublicKey)
           if (eventIdentity !== undefined) {
             publicKeys.add(eventIdentity.publicKey)
@@ -229,18 +232,10 @@ const layer = Layer.effectContext(
 
           const sessionSubscription = yield* auth.sessionRevocationSubscription
           const characterId = (() => {
-            const payload = options.payload
-            if (
-              typeof payload !== "object" ||
-              payload === null ||
-              !("storeId" in payload)
-            ) {
-              return undefined
-            }
-            const storeId = payload.storeId
-            return typeof storeId === "string"
-              ? characterIdFromStoreId(storeId)
-              : undefined
+            const storeId = payloadString(options.payload, "storeId")
+            return storeId === undefined
+              ? undefined
+              : characterIdFromStoreId(storeId)
           })()
           const accessSubscription =
             characterId === undefined
