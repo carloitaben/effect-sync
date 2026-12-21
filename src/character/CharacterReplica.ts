@@ -2,6 +2,7 @@ import * as Effect from "effect/Effect"
 import { EventLogMessage } from "effect/eventlog"
 import * as Layer from "effect/Layer"
 import type * as KeyValueStore from "effect/persistence/KeyValueStore"
+import * as Predicate from "effect/Predicate"
 import * as Stream from "effect/Stream"
 import * as SubscriptionRef from "effect/SubscriptionRef"
 import { DirectoryCacheService } from "../directory/CacheService.ts"
@@ -218,27 +219,22 @@ const isAuthenticationFailure = (error: unknown): boolean => {
   if (EventLogMessage.EventLogProtocolError.is(error)) {
     return error.code === "Unauthorized"
   }
+  if (!Predicate.isObjectOrArray(error)) return false
   return (
-    typeof error === "object" &&
-    error !== null &&
-    (("cause" in error && isAuthenticationFailure(error.cause)) ||
-      ("reason" in error && isAuthenticationFailure(error.reason)))
+    (Predicate.hasProperty(error, "cause") &&
+      isAuthenticationFailure(error.cause)) ||
+    (Predicate.hasProperty(error, "reason") &&
+      isAuthenticationFailure(error.reason))
   )
 }
 
 const isAuthenticationUnavailable = (error: unknown): boolean => {
-  if (
-    typeof error === "object" &&
-    error !== null &&
-    "_tag" in error &&
-    error._tag === "SessionRpcAuthUnavailable"
-  ) {
-    return true
-  }
+  if (!Predicate.isObjectOrArray(error)) return false
+  if (Predicate.isTagged(error, "SessionRpcAuthUnavailable")) return true
   return (
-    typeof error === "object" &&
-    error !== null &&
-    (("cause" in error && isAuthenticationUnavailable(error.cause)) ||
-      ("reason" in error && isAuthenticationUnavailable(error.reason)))
+    (Predicate.hasProperty(error, "cause") &&
+      isAuthenticationUnavailable(error.cause)) ||
+    (Predicate.hasProperty(error, "reason") &&
+      isAuthenticationUnavailable(error.reason))
   )
 }
