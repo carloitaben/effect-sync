@@ -1,10 +1,6 @@
 import { describe, expect, expectTypeOf, it } from "@effect/vitest"
 import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
-import {
-  ProjectionDatabaseMismatch as AccountProjectionDatabaseMismatch,
-  SessionError as AccountProjectionSessionError,
-} from "../src/replication/browser/AccountProjection.ts"
 import { ProjectionError as ProjectionBarrelError } from "../src/replication/projection/Projection.ts"
 import {
   ProjectionBindingError as MaterializerBindingError,
@@ -26,8 +22,6 @@ describe("projection read errors", () => {
     expect(MaterializerRepairRequired).toBe(ProjectionRepairRequired)
     expect(MaterializerBindingError).toBe(ProjectionBindingError)
     expect(ProjectionBarrelError).toBe(ProjectionError)
-    expect(AccountProjectionDatabaseMismatch).toBe(ProjectionDatabaseMismatch)
-    expect(AccountProjectionSessionError).toBe(SessionError)
   })
 
   it("preserves exact failure messages", () => {

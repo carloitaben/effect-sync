@@ -22,17 +22,6 @@ import {
   type UnavailableSession,
 } from "../projection/ProjectionReadError.ts"
 
-export {
-  ProjectionDatabaseMismatch,
-  SessionError,
-} from "../projection/ProjectionReadError.ts"
-export type {
-  ProjectionDatabaseMismatchReason,
-  ReloadReason,
-  Session,
-  UnavailableSession,
-} from "../projection/ProjectionReadError.ts"
-
 /**
  * The two native schema operations the owner needs; it never inspects tables.
  * Narrower than the full native schema so tests can inject a gated build, an
