@@ -13,7 +13,7 @@ import {
   type UserPreferenceSetting,
   UserPreferenceAssignment,
 } from "../preferences/Preferences.ts"
-import { SessionError } from "../replication/projection/ProjectionReadError.ts"
+import { SessionError } from "../replication/projection/ProjectionErrors.ts"
 import { ProjectionRepairRequired } from "../replication/projection/ProjectionMaterializer.ts"
 import {
   useReplicaCommand,

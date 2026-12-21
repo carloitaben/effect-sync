@@ -20,7 +20,7 @@ import {
   type ProjectionOperation,
   type ProjectionRepairReason,
   type SessionError,
-} from "./ProjectionReadError.ts"
+} from "./ProjectionErrors.ts"
 import {
   type ProjectionControlNames,
   type ProjectionControlVersion,
@@ -36,7 +36,7 @@ export {
   ProjectionRepairRequired,
   type ProjectionOperation,
   type ProjectionRepairReason,
-} from "./ProjectionReadError.ts"
+} from "./ProjectionErrors.ts"
 
 /**
  * Materialization is generic over the caller's resource table; the native

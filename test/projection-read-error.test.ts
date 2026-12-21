@@ -14,7 +14,7 @@ import {
   ProjectionReadError,
   ProjectionRepairRequired,
   SessionError,
-} from "../src/replication/projection/ProjectionReadError.ts"
+} from "../src/replication/projection/ProjectionErrors.ts"
 
 describe("projection read errors", () => {
   it("keeps constructor identity through the original paths", () => {

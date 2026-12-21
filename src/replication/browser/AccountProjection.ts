@@ -20,7 +20,7 @@ import {
   SessionError,
   type Session,
   type UnavailableSession,
-} from "../projection/ProjectionReadError.ts"
+} from "../projection/ProjectionErrors.ts"
 
 /**
  * The two native schema operations the owner needs; it never inspects tables.

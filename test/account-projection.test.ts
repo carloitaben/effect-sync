@@ -35,7 +35,7 @@ import {
 import {
   type Session,
   SessionError,
-} from "../src/replication/projection/ProjectionReadError.ts"
+} from "../src/replication/projection/ProjectionErrors.ts"
 import {
   ProjectionMetaTable,
   ProjectionProgressTable,
