@@ -307,7 +307,7 @@ describe("bookmark projection materializer", () => {
           )
           expect(schemaFailure).toBeInstanceOf(ProjectionRepairRequired)
           expect(String((schemaFailure as Error).message)).toContain(
-            "newer state requires compatible code",
+            "newer version; compatible code is required",
           )
           expect(
             typedFailure(yield* Effect.exit(materializer.all)),

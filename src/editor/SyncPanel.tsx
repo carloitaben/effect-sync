@@ -1,4 +1,5 @@
 import { useAtom, useAtomValue } from "@effect/atom-react"
+import * as Cause from "effect/Cause"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import * as AsyncResult from "effect/reactivity/AsyncResult"
@@ -9,6 +10,8 @@ import { describeCause } from "../app/AppRuntime.ts"
 import { request } from "../auth/serverApi.ts"
 import type { SyncState } from "../character/CharacterReplica.ts"
 import type { CharacterRuntime as Replica } from "../character/CharacterRuntime.ts"
+import { SessionError } from "../replication/browser/AccountProjection.ts"
+import { ProjectionRepairRequired } from "../replication/projection/ProjectionMaterializer.ts"
 
 const STUCK_AFTER_MS = 10_000
 
@@ -157,30 +160,21 @@ export function DebugPanel({
 }) {
   const debugResult = useAtomValue(replica.debug)
   const docStatsResult = useAtomValue(replica.docStats)
-  if (
-    !AsyncResult.isSuccess(debugResult) ||
-    !AsyncResult.isSuccess(docStatsResult)
-  ) {
-    return (
-      <p
-        role={
-          AsyncResult.isFailure(debugResult) ||
-          AsyncResult.isFailure(docStatsResult)
-            ? "alert"
-            : "status"
-        }
-      >
-        {AsyncResult.isFailure(debugResult) ||
-        AsyncResult.isFailure(docStatsResult)
-          ? "Debug state unavailable."
-          : "Loading debug state…"}
-      </p>
-    )
-  }
-  const debug = debugResult.value
-  const docStats = docStatsResult.value
+  const characterResult = useAtomValue(replica.character)
   const [rebuildResult, rebuild] = useAtom(replica.rebuildProjection)
   const rebuilding = AsyncResult.isWaiting(rebuildResult)
+  const characterError = AsyncResult.isFailure(characterResult)
+    ? Cause.squash(characterResult.cause)
+    : undefined
+  const rebuildError = AsyncResult.isFailure(rebuildResult)
+    ? Cause.squash(rebuildResult.cause)
+    : undefined
+  const incompatible = [characterError, rebuildError].some(
+    (error) =>
+      error instanceof SessionError ||
+      (error instanceof ProjectionRepairRequired &&
+        error.reason === "schema-newer"),
+  )
   const [rejections, setRejections] = useState<
     ReadonlyArray<Rejection> | string
   >([])
@@ -214,6 +208,29 @@ export function DebugPanel({
   useEffect(() => {
     void refreshRejections()
   }, [refreshRejections])
+
+  if (
+    !AsyncResult.isSuccess(debugResult) ||
+    !AsyncResult.isSuccess(docStatsResult)
+  ) {
+    return (
+      <p
+        role={
+          AsyncResult.isFailure(debugResult) ||
+          AsyncResult.isFailure(docStatsResult)
+            ? "alert"
+            : "status"
+        }
+      >
+        {AsyncResult.isFailure(debugResult) ||
+        AsyncResult.isFailure(docStatsResult)
+          ? "Debug state unavailable."
+          : "Loading debug state…"}
+      </p>
+    )
+  }
+  const debug = debugResult.value
+  const docStats = docStatsResult.value
 
   return (
     <details className="debug" open>
@@ -269,7 +286,7 @@ export function DebugPanel({
       </button>
       <button
         data-testid="rebuild-character-projection"
-        disabled={rebuilding}
+        disabled={rebuilding || incompatible}
         onClick={() => rebuild()}
       >
         {rebuilding

@@ -143,6 +143,11 @@ type CharacterRecoveryKind = "reload" | "rebuild" | "both"
 const recoveryKind = (cause: Cause.Cause<unknown>): CharacterRecoveryKind => {
   const error = Cause.squash(cause)
   if (error instanceof SessionError) return "reload"
+  if (
+    error instanceof ProjectionRepairRequired &&
+    error.reason === "schema-newer"
+  )
+    return "reload"
   if (error instanceof ProjectionRepairRequired) return "rebuild"
   // A plain storage fault is not proof that the derived rows are stale.
   return "both"
@@ -160,8 +165,12 @@ function CharacterRecovery({
   replica: CharacterRuntime
   cause: Cause.Cause<unknown>
 }) {
-  const kind = recoveryKind(cause)
   const [rebuildResult, rebuild] = useAtom(replica.rebuildProjection)
+  const kind =
+    AsyncResult.isFailure(rebuildResult) &&
+    recoveryKind(rebuildResult.cause) === "reload"
+      ? "reload"
+      : recoveryKind(cause)
   const rebuilding = AsyncResult.isWaiting(rebuildResult)
   const reload = (
     <button type="button" onClick={() => window.location.reload()}>
@@ -184,7 +193,7 @@ function CharacterRecovery({
       </p>
       <p>
         {kind === "reload"
-          ? "Character data could not be opened in this tab. Reload the page to reopen it."
+          ? "Character data could not be opened in this tab. If it was created by a newer version of this app, update the app before reloading."
           : kind === "rebuild"
             ? "The derived character rows are out of date with the local journal. Rebuilding only the character projection from the durable journal is safe offline; history, pending uploads, and the Yjs document are kept."
             : "Character data could not be read from local storage. Reload the page to retry, or rebuild only the derived character rows from the durable journal (the journal is left untouched)."}

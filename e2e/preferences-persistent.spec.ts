@@ -275,7 +275,9 @@ test("a corrupt derived preference row shows a real error and an offline rebuild
   server,
 }) => {
   const page = await openAs(browser, server, "alice")
-  await goOffline(page)
+  // Pausing character sync does not pause preferences. Stop their shared server
+  // so preferences stay offline across reload and rebuild.
+  await server.stop()
   await setPreference(page, "showMatureContent", true)
   await page
     .getByRole("region", { name: "Character directory" })

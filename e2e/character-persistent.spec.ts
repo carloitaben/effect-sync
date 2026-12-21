@@ -7,6 +7,7 @@ import {
   openInContext,
   test,
 } from "./fixtures.ts"
+import { removeProjectionMetadata } from "./projection-fixture.ts"
 
 const projectionName = async (page: Page) => {
   const names = await page.evaluate(() => indexedDB.databases())
@@ -42,36 +43,6 @@ const journalEntries = (page: Page, name: string) =>
           .count()
         request.onsuccess = () => resolve(request.result)
         request.onerror = () => reject(request.error)
-      })
-    } finally {
-      db.close()
-    }
-  }, name)
-
-const corruptSchema = (page: Page, name: string) =>
-  page.evaluate(async (name) => {
-    const db = await new Promise<IDBDatabase>((resolve, reject) => {
-      const request = indexedDB.open(name)
-      request.onsuccess = () => resolve(request.result)
-      request.onerror = () => reject(request.error)
-    })
-    try {
-      const rows = await new Promise<Array<Record<string, unknown>>>(
-        (resolve, reject) => {
-          const read = db
-            .transaction("projection-meta", "readonly")
-            .objectStore("projection-meta")
-            .getAll()
-          read.onsuccess = () => resolve(read.result as never)
-          read.onerror = () => reject(read.error)
-        },
-      )
-      await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction("projection-meta", "readwrite")
-        const store = tx.objectStore("projection-meta")
-        for (const row of rows) store.put({ ...row, schemaVersion: 999 })
-        tx.oncomplete = () => resolve()
-        tx.onerror = () => reject(tx.error)
       })
     } finally {
       db.close()
@@ -124,6 +95,7 @@ test("a corrupt derived schema recovers through a local rebuild without touching
 }) => {
   const page = await openAs(browser, server, "alice")
   const journal = (await journalName(page))!
+  const initialEntries = await journalEntries(page, journal)
   const bioBefore = await page.getByTestId("bio").inputValue()
   await page.getByTestId("name").fill("Rebuild fox")
   await page.getByTestId("name").blur()
@@ -131,10 +103,11 @@ test("a corrupt derived schema recovers through a local rebuild without touching
   const outfit = page.locator('input[data-testid^="outfit-"]')
   await outfit.fill("Survivor")
   await outfit.blur()
+  await expect
+    .poll(() => journalEntries(page, journal))
+    .toBeGreaterThanOrEqual(initialEntries + 3)
   const entriesBefore = await journalEntries(page, journal)
-  const projection = (await projectionName(page))!
-
-  await corruptSchema(page, projection)
+  await removeProjectionMetadata(page, "character:fox")
   await page.reload()
 
   const recovery = page.getByTestId("character-recovery")

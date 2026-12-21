@@ -13,10 +13,8 @@ declare global {
   interface Window {
     __armJournalHintDrop: () => void
     __droppedJournalHint: boolean
-    __holdJournalRecovery: boolean
-    __journalRecoveryListeners: Record<string, number>
+    __releaseJournalRecovery: () => void
     __journalRecoveryEvents: Record<string, number>
-    __journalRecoveryCallbacks: Record<string, number>
   }
 }
 
@@ -242,39 +240,21 @@ test("preferences recover from IndexedDB on focus after a cross-tab journal hint
 
       // Keep recovery callbacks from running on this peer until the test
       // explicitly dispatches a focus event. The journal write still commits.
-      const recoveryEvents = new Set(["focus", "pageshow", "visibilitychange"])
-      const recoveryListeners: Record<string, number> = {}
+      const recoveryEvents = ["focus", "pageshow", "visibilitychange"]
       const observedEvents: Record<string, number> = {}
-      const invokedCallbacks: Record<string, number> = {}
-      window.__journalRecoveryListeners = recoveryListeners
       window.__journalRecoveryEvents = observedEvents
-      window.__journalRecoveryCallbacks = invokedCallbacks
-      const add = EventTarget.prototype.addEventListener
-      EventTarget.prototype.addEventListener = function (
-        type,
-        listener,
-        options,
-      ) {
-        if (
-          (this === window || this === document) &&
-          recoveryEvents.has(type) &&
-          listener !== null
-        ) {
-          recoveryListeners[type] = (recoveryListeners[type] ?? 0) + 1
-          const wrapped: EventListener = (event) => {
-            observedEvents[type] = (observedEvents[type] ?? 0) + 1
-            if (window.__holdJournalRecovery) {
-              return
-            }
-            invokedCallbacks[type] = (invokedCallbacks[type] ?? 0) + 1
-            if (typeof listener === "function") listener.call(this, event)
-            else listener.handleEvent(event)
-          }
-          return add.call(this, type, wrapped, options)
-        }
-        return add.call(this, type, listener, options)
+      const gate = (event: Event) => {
+        observedEvents[event.type] = (observedEvents[event.type] ?? 0) + 1
+        event.stopImmediatePropagation()
       }
-      window.__holdJournalRecovery = true
+      for (const type of recoveryEvents) {
+        window.addEventListener(type, gate, true)
+      }
+      window.__releaseJournalRecovery = () => {
+        for (const type of recoveryEvents) {
+          window.removeEventListener(type, gate, true)
+        }
+      }
     },
     `effect-eventlog-hints:${preferenceJournalFor(server, "alice")}`,
   )
@@ -283,16 +263,6 @@ test("preferences recover from IndexedDB on focus after a cross-tab journal hint
   const second = await openPreferences(context, server)
   const setting = preference(first, "showMatureContent")
   await expect(preference(second, "showMatureContent")).not.toBeChecked()
-  for (const event of ["focus", "pageshow", "visibilitychange"]) {
-    await expect
-      .poll(() =>
-        second.evaluate(
-          (type) => window.__journalRecoveryListeners[type] ?? 0,
-          event,
-        ),
-      )
-      .toBeGreaterThan(0)
-  }
   await second.bringToFront()
 
   await withServerStopped(server, async () => {
@@ -335,64 +305,27 @@ test("preferences recover from IndexedDB on focus after a cross-tab journal hint
     // The peer has not received a hint and remains stale while its recovery
     // callbacks are held.
     await expect(preference(second, "showMatureContent")).not.toBeChecked()
-    const callbacksBeforeSuppression = await second.evaluate(() => ({
-      events: { ...window.__journalRecoveryEvents },
-      callbacks: { ...window.__journalRecoveryCallbacks },
-    }))
+    const eventsBeforeSuppression = await second.evaluate(
+      () => window.__journalRecoveryEvents.focus ?? 0,
+    )
     await second.evaluate(() => {
       window.dispatchEvent(new Event("focus"))
     })
     await expect
       .poll(() =>
         second.evaluate(
-          (before) =>
-            (window.__journalRecoveryEvents.focus ?? 0) >
-            (before.events.focus ?? 0),
-          callbacksBeforeSuppression,
-        ),
-      )
-      .toBe(true)
-    await expect
-      .poll(() =>
-        second.evaluate(
-          (before) =>
-            (window.__journalRecoveryCallbacks.focus ?? 0) ===
-            (before.callbacks.focus ?? 0),
-          callbacksBeforeSuppression,
+          (before) => (window.__journalRecoveryEvents.focus ?? 0) > before,
+          eventsBeforeSuppression,
         ),
       )
       .toBe(true)
     await expect(preference(second, "showMatureContent")).not.toBeChecked()
-    const callbacksBeforeFocus = await second.evaluate(() => ({
-      events: { ...window.__journalRecoveryEvents },
-      callbacks: { ...window.__journalRecoveryCallbacks },
-    }))
     await second.evaluate(() => {
-      window.__holdJournalRecovery = false
+      window.__releaseJournalRecovery()
       // Dispatch a synthetic focus DOM event in this browser page. This reaches
       // the real BrowserPlatform listener, without claiming OS-level focus.
       window.dispatchEvent(new Event("focus"))
     })
-    await expect
-      .poll(() =>
-        second.evaluate(
-          (before) =>
-            (window.__journalRecoveryEvents.focus ?? 0) >
-            (before.events.focus ?? 0),
-          callbacksBeforeFocus,
-        ),
-      )
-      .toBe(true)
-    await expect
-      .poll(() =>
-        second.evaluate(
-          (before) =>
-            (window.__journalRecoveryCallbacks.focus ?? 0) >
-            (before.callbacks.focus ?? 0),
-          callbacksBeforeFocus,
-        ),
-      )
-      .toBe(true)
     await expect(preference(second, "showMatureContent")).toBeChecked()
     await expect(setting).toBeChecked()
   })

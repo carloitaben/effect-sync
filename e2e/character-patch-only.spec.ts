@@ -1,5 +1,6 @@
 import type { Browser, Page } from "@playwright/test"
 import { type SyncServer, expect, goOffline, openAs, test } from "./fixtures.ts"
+import { removeProjectionMetadata } from "./projection-fixture.ts"
 
 /** Physical journal database for a character, as the app named it. */
 const journalName = async (page: Page, characterId: string) => {
@@ -17,7 +18,7 @@ type JournalRow = {
   readonly event: string
   readonly primaryKey: string
   readonly idHex: string
-  readonly payloadBytes: number | undefined
+  readonly payloadBytes: ReadonlyArray<number> | undefined
 }
 
 /** Exact journal shape without decoding unrelated native internals. */
@@ -56,7 +57,12 @@ const journalRows = (page: Page, name: string): Promise<Array<JournalRow>> =>
               : Array.from(idBytes, (byte) =>
                   byte.toString(16).padStart(2, "0"),
                 ).join(""),
-          payloadBytes: (row.payload as Uint8Array | undefined)?.byteLength,
+          payloadBytes:
+            row.payload instanceof Uint8Array
+              ? Array.from(row.payload)
+              : row.payload instanceof ArrayBuffer
+                ? Array.from(new Uint8Array(row.payload))
+                : undefined,
         }
       })
     } finally {
@@ -192,41 +198,6 @@ const goOfflineFor = (page: Page, from: string, to: string) =>
 const directoryNames = (page: Page) =>
   page.locator(".directory-panel__character").allTextContents()
 
-const corruptProjectionSchema = (page: Page) =>
-  page.evaluate(async () => {
-    const names = await indexedDB.databases()
-    const name = names
-      .map((database) => database.name)
-      .find((candidate) => candidate?.includes(":account-projection"))
-    if (name === undefined) throw new Error("account projection missing")
-    const db = await new Promise<IDBDatabase>((resolve, reject) => {
-      const request = indexedDB.open(name)
-      request.onsuccess = () => resolve(request.result)
-      request.onerror = () => reject(request.error)
-    })
-    try {
-      const rows = await new Promise<Array<Record<string, unknown>>>(
-        (resolve, reject) => {
-          const read = db
-            .transaction("projection-meta", "readonly")
-            .objectStore("projection-meta")
-            .getAll()
-          read.onsuccess = () => resolve(read.result as never)
-          read.onerror = () => reject(read.error)
-        },
-      )
-      await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction("projection-meta", "readwrite")
-        const store = tx.objectStore("projection-meta")
-        for (const row of rows) store.put({ ...row, schemaVersion: 999 })
-        tx.oncomplete = () => resolve()
-        tx.onerror = () => reject(tx.error)
-      })
-    } finally {
-      db.close()
-    }
-  })
-
 const openWolfOffline = async (browser: Browser, server: SyncServer) => {
   const page = await openAs(browser, server, "bob")
   await expect(
@@ -304,7 +275,8 @@ test("a trusted seed survives the read-failure rebuild of a patch-only journal",
   const before = await journalRows(page, journal)
   expect(before.map((row) => row.event)).toEqual(["CharacterRow.v1"])
 
-  await corruptProjectionSchema(page)
+  await removeProjectionMetadata(page, "character:wolf")
+  await server.stop()
   await page.reload()
   const recovery = page.getByTestId("character-recovery")
   await expect(recovery).toBeVisible()

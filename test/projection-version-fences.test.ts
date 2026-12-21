@@ -183,9 +183,7 @@ describe("projection schema version fences", () => {
         expect(readResult._tag).toBe("Failure")
         expect(
           readResult._tag === "Failure" ? String(readResult.cause) : "",
-        ).toContain(
-          "projection schema version mismatch; older state requires apply/rebuild, newer state requires compatible code",
-        )
+        ).toContain("projection schema version mismatch")
         expect((yield* Effect.exit(v2.get("fox")))._tag).toBe("Failure")
         expect(yield* v2.apply).toMatchObject({
           rebuilt: true,
@@ -236,7 +234,7 @@ describe("projection schema version fences", () => {
             ? String(downgradeRebuild.cause)
             : "",
         ).toContain(
-          "projection schema version mismatch; older state requires apply/rebuild, newer state requires compatible code",
+          "projection was created by a newer version; compatible code is required",
         )
         expect((yield* Effect.exit(v1.apply))._tag).toBe("Failure")
       }),

@@ -57,6 +57,7 @@ export class ProjectionError extends Data.TaggedError("ProjectionError")<{
 
 export type ProjectionRepairReason =
   | "schema-version"
+  | "schema-newer"
   | "progress-unknown"
   | "materialization"
 
@@ -72,9 +73,11 @@ export class ProjectionRepairRequired extends Data.TaggedError(
   readonly reason: ProjectionRepairReason
 }> {
   override readonly message =
-    this.reason === "schema-version"
-      ? "projection schema version mismatch; older state requires apply/rebuild, newer state requires compatible code"
-      : `projection ${this.reason} requires an explicit local rebuild; the durable journal remains authoritative`
+    this.reason === "schema-newer"
+      ? "projection was created by a newer version; compatible code is required"
+      : this.reason === "schema-version"
+        ? "projection schema version mismatch; older state requires apply/rebuild, newer state requires compatible code"
+        : `projection ${this.reason} requires an explicit local rebuild; the durable journal remains authoritative`
 }
 
 /** A static resource binding was wired to the wrong native namespace. */
@@ -269,7 +272,14 @@ const requireCurrentSchema = (
   schemaVersion: number,
 ) =>
   meta !== undefined && meta.schemaVersion !== schemaVersion
-    ? Effect.fail(new ProjectionRepairRequired({ reason: "schema-version" }))
+    ? Effect.fail(
+        new ProjectionRepairRequired({
+          reason:
+            meta.schemaVersion > schemaVersion
+              ? "schema-newer"
+              : "schema-version",
+        }),
+      )
     : Effect.void
 
 const requireNotNewerSchema = (
@@ -277,7 +287,7 @@ const requireNotNewerSchema = (
   schemaVersion: number,
 ) =>
   meta !== undefined && meta.schemaVersion > schemaVersion
-    ? Effect.fail(new ProjectionRepairRequired({ reason: "schema-version" }))
+    ? Effect.fail(new ProjectionRepairRequired({ reason: "schema-newer" }))
     : Effect.void
 
 const sortJournal = (
@@ -356,6 +366,7 @@ export const makeProjectionMaterializer = <
               controlQueryBuilder(handle.qb),
               namespace,
             )
+            yield* requireNotNewerSchema(meta, domain.schemaVersion)
             const progress = yield* readProgress(
               controlQueryBuilder(handle.qb),
               namespace,
@@ -371,7 +382,7 @@ export const makeProjectionMaterializer = <
     const readRebuildControl = (
       handle: Handle<Version>,
     ): Effect.Effect<RebuildSnapshot, ProjectionFailure> =>
-      mapQueryFailure<RebuildSnapshot, never, never>(
+      mapQueryFailure<RebuildSnapshot, ProjectionRepairRequired, never>(
         "read",
         handle.qb.withTransaction({ tables, mode: "readonly" })(
           Effect.gen(function* () {
@@ -379,6 +390,7 @@ export const makeProjectionMaterializer = <
               controlQueryBuilder(handle.qb),
               namespace,
             )
+            yield* requireNotNewerSchema(meta, domain.schemaVersion)
             return { meta, revision: meta?.revision ?? 0 }
           }),
         ),

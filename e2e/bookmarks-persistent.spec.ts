@@ -1,5 +1,6 @@
 import type { Page } from "@playwright/test"
 import { expect, goOffline, openAs, openInContext, test } from "./fixtures.ts"
+import { removeProjectionMetadata } from "./projection-fixture.ts"
 
 const saved = (page: Page) =>
   page.getByRole("region", { name: "Saved references" })
@@ -317,37 +318,8 @@ test("a corrupt derived projection offers a local rebuild that recovers offline 
   await goOffline(page)
   const before = await readJournalState(page)
 
-  await page.evaluate(async () => {
-    const name = (await indexedDB.databases())
-      .map((database) => database.name)
-      .find((candidate) => candidate?.includes(":account-projection"))
-    if (name === undefined) throw new Error("account projection missing")
-    const db = await new Promise<IDBDatabase>((resolve, reject) => {
-      const request = indexedDB.open(name)
-      request.onsuccess = () => resolve(request.result)
-      request.onerror = () => reject(request.error)
-    })
-    const rows = await new Promise<Array<Record<string, unknown>>>(
-      (resolve, reject) => {
-        const request = db
-          .transaction("projection-meta", "readonly")
-          .objectStore("projection-meta")
-          .getAll()
-        request.onsuccess = () => resolve(request.result)
-        request.onerror = () => reject(request.error)
-      },
-    )
-    const tx = db.transaction("projection-meta", "readwrite")
-    for (const row of rows)
-      tx.objectStore("projection-meta").put({ ...row, schemaVersion: 99 })
-    await new Promise<void>((resolve, reject) => {
-      tx.oncomplete = () => resolve()
-      tx.onerror = () => reject(tx.error)
-      tx.onabort = () => reject(tx.error)
-    })
-    db.close()
-  })
-
+  expect(before.ids.length).toBeGreaterThan(0)
+  await removeProjectionMetadata(page, "bookmarks:alice")
   await page.reload()
   const region = saved(page)
   await expect(region.getByRole("alert")).toContainText(
@@ -358,10 +330,12 @@ test("a corrupt derived projection offers a local rebuild that recovers offline 
     name: "Rebuild saved references",
   })
   await expect(rebuild).toBeVisible()
+  await page.context().setOffline(true)
   await rebuild.click()
 
   await expect(savedBookmark(page)).toBeVisible()
   expect(await readJournalState(page)).toEqual(before)
+  await page.context().setOffline(false)
 })
 
 test("a pure projection read fault shows neutral storage guidance with reload and rebuild", async ({
@@ -429,6 +403,50 @@ test("a pure projection read fault shows neutral storage guidance with reload an
   )
 })
 
+test("a newer projection discovered during rebuild switches to update guidance", async ({
+  browser,
+  server,
+}) => {
+  const page = await openAs(browser, server, "alice")
+  await addBookmark(page)
+  await removeProjectionMetadata(page, "bookmarks:alice")
+  await page.reload()
+  const region = saved(page)
+  const rebuild = region.getByRole("button", {
+    name: "Rebuild saved references",
+  })
+  await expect(rebuild).toBeVisible()
+  const database = await projectionName(page)
+  await page.evaluate(async (name) => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open(name)
+      request.onsuccess = () => resolve(request.result)
+      request.onerror = () => reject(request.error)
+    })
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction("projection-meta", "readwrite")
+        tx.objectStore("projection-meta").put({
+          namespace: "bookmarks:alice",
+          schemaVersion: 999,
+          revision: 1,
+        })
+        tx.oncomplete = () => resolve()
+        tx.onerror = () => reject(tx.error)
+        tx.onabort = () => reject(tx.error)
+      })
+    } finally {
+      db.close()
+    }
+  }, database)
+  await rebuild.click()
+  await expect(region.getByText(/Reload after updating the app/)).toBeVisible()
+  await expect(
+    region.getByRole("button", { name: "Reload page" }),
+  ).toBeVisible()
+  await expect(rebuild).toHaveCount(0)
+})
+
 test("a newer database version shows reload guidance instead of silent reload", async ({
   browser,
   server,
@@ -437,18 +455,34 @@ test("a newer database version shows reload guidance instead of silent reload", 
   await addBookmark(page)
   const database = await projectionName(page)
 
-  await page.evaluate(async (name) => {
-    await new Promise<void>((resolve) => {
-      const request = indexedDB.open(name, 2)
-      request.onupgradeneeded = () => undefined
-      request.onsuccess = () => {
-        request.result.close()
-        resolve()
-      }
-      request.onerror = () => resolve()
-      request.onblocked = () => resolve()
-    })
+  const version = await page.evaluate(async (name) => {
+    const db = (await indexedDB.databases()).find((item) => item.name === name)
+    if (!db?.version) throw new Error("projection version missing")
+    ;(window as Window & { __upgradeMarker?: boolean }).__upgradeMarker = true
+    return db.version
   }, database)
+  const transition = await page.evaluate(
+    async ({ name, version }) => {
+      return await new Promise<{ old: number; next: number }>(
+        (resolve, reject) => {
+          const request = indexedDB.open(name, version + 1)
+          let transition: { old: number; next: number } | undefined
+          request.onupgradeneeded = (event) => {
+            transition = { old: event.oldVersion, next: event.newVersion ?? 0 }
+          }
+          request.onsuccess = () => {
+            request.result.close()
+            if (!transition) return reject(new Error("upgrade did not run"))
+            resolve(transition)
+          }
+          request.onerror = () => reject(request.error)
+          request.onblocked = () => reject(new Error("upgrade blocked"))
+        },
+      )
+    },
+    { name: database, version },
+  )
+  expect(transition).toEqual({ old: version, next: version + 1 })
 
   const region = saved(page)
   await expect(region.getByRole("alert")).toContainText(
@@ -463,6 +497,11 @@ test("a newer database version shows reload guidance instead of silent reload", 
   // No silent reload happened. The character projection shares the blocked
   // account database, so the editor offers its own reload/recovery state.
   await expect(page.getByTestId("character-recovery")).toBeVisible()
+  expect(
+    await page.evaluate(
+      () => (window as Window & { __upgradeMarker?: boolean }).__upgradeMarker,
+    ),
+  ).toBe(true)
   await expect(
     page.getByText(/Character data could not be opened/),
   ).toBeVisible()

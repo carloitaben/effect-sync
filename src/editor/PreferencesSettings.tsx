@@ -67,6 +67,13 @@ const classify = (cause: Cause.Cause<unknown>): Recovery => {
         return reload("Reload the page to reopen saved settings.")
     }
   }
+  if (
+    error instanceof ProjectionRepairRequired &&
+    error.reason === "schema-newer"
+  )
+    return reload(
+      "Saved settings were created by a newer version of this app. Reload after updating the app.",
+    )
   if (error instanceof ProjectionRepairRequired)
     return {
       _tag: "Rebuild",
@@ -85,7 +92,13 @@ function PreferencesRecovery(props: {
   rebuildResult: AsyncResult.AsyncResult<void, unknown>
   rebuild: () => void
 }) {
-  const recovery = useMemo(() => classify(props.cause), [props.cause])
+  const recovery = useMemo(() => {
+    if (AsyncResult.isFailure(props.rebuildResult)) {
+      const afterRebuild = classify(props.rebuildResult.cause)
+      if (afterRebuild._tag === "Reload") return afterRebuild
+    }
+    return classify(props.cause)
+  }, [props.cause, props.rebuildResult])
   const rebuilding = AsyncResult.isWaiting(props.rebuildResult)
   const reloadButton = (
     <button type="button" onClick={() => window.location.reload()}>
