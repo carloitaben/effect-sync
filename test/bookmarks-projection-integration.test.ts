@@ -552,11 +552,29 @@ describe("persistent bookmark vertical", () => {
         ).toHaveLength(1)
         expect(entries).toHaveLength(2)
 
-        // The mounted query must fail rather than keep serving healthy rows.
+        // The mounted query must fail with its typed read error rather than
+        // keep serving healthy rows or surface the closed connection as a die.
         yield* eventually(
-          check(() =>
-            expect(AsyncResult.isFailure(registry.get(rows))).toBe(true),
-          ),
+          check(() => {
+            const result = registry.get(rows)
+            expect(AsyncResult.isFailure(result)).toBe(true)
+            if (!AsyncResult.isFailure(result)) return
+            expect(result.cause.reasons.some(Cause.isDieReason)).toBe(false)
+            const error = Cause.findErrorOption(result.cause)
+            expect(error._tag).toBe("Some")
+            if (error._tag === "Some") {
+              expect(Schema.is(ProjectionReadError)(error.value)).toBe(true)
+              expect(error.value).toMatchObject({
+                _tag: "ProjectionError",
+                operation: "read",
+              })
+              if (error.value._tag === "ProjectionError") {
+                expect(error.value.cause).toBeInstanceOf(DOMException)
+                if (error.value.cause instanceof DOMException)
+                  expect(error.value.cause.name).toBe("InvalidStateError")
+              }
+            }
+          }),
         )
       }),
   )
