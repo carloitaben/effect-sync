@@ -1,5 +1,5 @@
 import { useAtom } from "@effect/atom-react"
-import * as Cause from "effect/Cause"
+import type * as Cause from "effect/Cause"
 import * as AsyncResult from "effect/reactivity/AsyncResult"
 import { useMemo } from "react"
 import {
@@ -8,13 +8,15 @@ import {
   replicaAtoms,
 } from "../app/AppRuntime.ts"
 import {
+  classifyProjectionRecovery,
+  type ProjectionRecovery,
+} from "../app/ProjectionRecovery.ts"
+import {
   ReadPreferences,
   WritePreference,
   type UserPreferenceSetting,
   UserPreferenceAssignment,
 } from "../preferences/Preferences.ts"
-import { SessionError } from "../replication/projection/ProjectionErrors.ts"
-import { ProjectionRepairRequired } from "../replication/projection/ProjectionMaterializer.ts"
 import {
   useReplicaCommand,
   useReplicaQuery,
@@ -29,62 +31,26 @@ const labels: ReadonlyArray<{
   { setting: "showUnlistedCharacters", label: "Show unlisted characters" },
 ]
 
-type Recovery =
-  | { readonly _tag: "Reload"; readonly guidance: string }
-  /** Known out-of-date derived rows; rebuild is the specific repair. */
-  | { readonly _tag: "Rebuild"; readonly guidance: string }
-  /** A read/storage fault; the rows may be damaged but are not known stale. */
-  | { readonly _tag: "Storage"; readonly guidance: string }
-
-const reload = (guidance: string): Recovery => ({ _tag: "Reload", guidance })
-
-/**
- * Terminal owner states need a reload, not a rebuild. A stale derived
- * assignment row set can be rebuilt from the durable journal, offline and
- * without touching history or pending uploads.
- */
-const classify = (cause: Cause.Cause<unknown>): Recovery => {
-  const error = Cause.squash(cause)
-  if (error instanceof SessionError) {
-    switch (error.session._tag) {
-      case "ReloadRequired":
-        return error.session.reason._tag === "Blocked"
-          ? reload(
-              "Another tab is blocking saved settings. Close the other tabs and reload the page.",
-            )
-          : reload(
-              "Saved settings were created by a newer version of this app. Reload after updating the app.",
-            )
-      case "Released":
-        return reload(
-          "Saved settings were closed. Reload the page to continue.",
-        )
-      case "Failed":
-        return reload(
-          "Saved settings could not be opened in this tab. Reload the page to continue.",
-        )
-      default:
-        return reload("Reload the page to reopen saved settings.")
+const guidanceOf = (recovery: ProjectionRecovery): string => {
+  if (recovery._tag === "Reload") {
+    switch (recovery.reason) {
+      case "blocked":
+        return "Another tab is blocking saved settings. Close the other tabs and reload the page."
+      case "newer":
+        return "Saved settings were created by a newer version of this app. Reload after updating the app."
+      case "released":
+        return "Saved settings were closed. Reload the page to continue."
+      case "failed":
+        return "Saved settings could not be opened in this tab. Reload the page to continue."
+      case "session":
+        return "Reload the page to reopen saved settings."
     }
   }
-  if (
-    error instanceof ProjectionRepairRequired &&
-    error.reason === "schema-newer"
-  )
-    return reload(
-      "Saved settings were created by a newer version of this app. Reload after updating the app.",
-    )
-  if (error instanceof ProjectionRepairRequired)
-    return {
-      _tag: "Rebuild",
-      guidance:
-        "Saved settings are out of date with the local journal. Rebuilding only the saved-setting rows from the durable journal is safe offline; history and pending uploads are kept.",
-    }
-  return {
-    _tag: "Storage",
-    guidance:
-      "Saved settings could not be read from local storage. Reload the page to retry, or rebuild only the saved-setting rows from the durable journal (the journal is left untouched; rebuild needs the journal to be readable).",
-  }
+  if (recovery._tag === "Rebuild")
+    return "Saved settings are out of date with the local journal. Rebuilding only the saved-setting rows from the durable journal is safe offline; history and pending uploads are kept."
+  if (recovery._tag === "Storage")
+    return "Saved settings could not be read from local storage. Reload the page to retry, or rebuild only the saved-setting rows from the durable journal (the journal is left untouched; rebuild needs the journal to be readable)."
+  return "Saved settings could not be read because of an unexpected error. Reload the page to try again."
 }
 
 function PreferencesRecovery(props: {
@@ -92,13 +58,16 @@ function PreferencesRecovery(props: {
   rebuildResult: AsyncResult.AsyncResult<void, unknown>
   rebuild: () => void
 }) {
-  const recovery = useMemo(() => {
-    if (AsyncResult.isFailure(props.rebuildResult)) {
-      const afterRebuild = classify(props.rebuildResult.cause)
-      if (afterRebuild._tag === "Reload") return afterRebuild
-    }
-    return classify(props.cause)
-  }, [props.cause, props.rebuildResult])
+  const recovery = useMemo(
+    () =>
+      classifyProjectionRecovery(
+        props.cause,
+        AsyncResult.isFailure(props.rebuildResult)
+          ? props.rebuildResult.cause
+          : undefined,
+      ),
+    [props.cause, props.rebuildResult],
+  )
   const rebuilding = AsyncResult.isWaiting(props.rebuildResult)
   const reloadButton = (
     <button type="button" onClick={() => window.location.reload()}>
@@ -120,8 +89,8 @@ function PreferencesRecovery(props: {
       <p role="alert" data-testid="preferences-error">
         Could not open saved settings: {describeCause(props.cause)}
       </p>
-      <p>{recovery.guidance}</p>
-      {recovery._tag === "Reload" ? (
+      <p>{guidanceOf(recovery)}</p>
+      {recovery._tag === "Reload" || recovery._tag === "Unexpected" ? (
         reloadButton
       ) : recovery._tag === "Rebuild" ? (
         rebuildButton

@@ -1,5 +1,4 @@
 import { useAtom, useAtomValue } from "@effect/atom-react"
-import * as Cause from "effect/Cause"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import * as AsyncResult from "effect/reactivity/AsyncResult"
@@ -7,11 +6,10 @@ import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import { useCallback, useEffect, useState } from "react"
 import { describeCause } from "../app/AppRuntime.ts"
+import { classifyProjectionRecovery } from "../app/ProjectionRecovery.ts"
 import { request } from "../auth/serverApi.ts"
 import type { SyncState } from "../character/CharacterReplica.ts"
 import type { CharacterRuntime as Replica } from "../character/CharacterRuntime.ts"
-import { SessionError } from "../replication/projection/ProjectionErrors.ts"
-import { ProjectionRepairRequired } from "../replication/projection/ProjectionMaterializer.ts"
 
 const STUCK_AFTER_MS = 10_000
 
@@ -85,6 +83,10 @@ export function SyncStatus({
 }) {
   const syncResult = useAtomValue(replica.sync)
   const docStatsResult = useAtomValue(replica.docStats)
+  // Polling and online listeners run for every render so a loading/error to
+  // success transition never changes the hook order.
+  const now = useNow(1000)
+  const navigatorOnline = useNavigatorOnline()
   if (
     !AsyncResult.isSuccess(syncResult) ||
     !AsyncResult.isSuccess(docStatsResult)
@@ -107,8 +109,6 @@ export function SyncStatus({
   }
   const sync = syncResult.value
   const docStats = docStatsResult.value
-  const now = useNow(1000)
-  const navigatorOnline = useNavigatorOnline()
   const label = labelOf(sync, now)
   return (
     <section className="status" data-testid="sync-status" data-state={label}>
@@ -151,6 +151,14 @@ interface Rejection {
   readonly attempts: number
 }
 
+function blocksRebuild<A>(
+  result: AsyncResult.AsyncResult<A, unknown>,
+): boolean {
+  if (!AsyncResult.isFailure(result)) return false
+  const recovery = classifyProjectionRecovery(result.cause)
+  return recovery._tag === "Reload" || recovery._tag === "Unexpected"
+}
+
 export function DebugPanel({
   replica,
   serverUrl,
@@ -163,18 +171,8 @@ export function DebugPanel({
   const characterResult = useAtomValue(replica.character)
   const [rebuildResult, rebuild] = useAtom(replica.rebuildProjection)
   const rebuilding = AsyncResult.isWaiting(rebuildResult)
-  const characterError = AsyncResult.isFailure(characterResult)
-    ? Cause.squash(characterResult.cause)
-    : undefined
-  const rebuildError = AsyncResult.isFailure(rebuildResult)
-    ? Cause.squash(rebuildResult.cause)
-    : undefined
-  const incompatible = [characterError, rebuildError].some(
-    (error) =>
-      error instanceof SessionError ||
-      (error instanceof ProjectionRepairRequired &&
-        error.reason === "schema-newer"),
-  )
+  const rebuildBlocked =
+    blocksRebuild(characterResult) || blocksRebuild(rebuildResult)
   const [rejections, setRejections] = useState<
     ReadonlyArray<Rejection> | string
   >([])
@@ -286,7 +284,7 @@ export function DebugPanel({
       </button>
       <button
         data-testid="rebuild-character-projection"
-        disabled={rebuilding || incompatible}
+        disabled={rebuilding || rebuildBlocked}
         onClick={() => rebuild()}
       >
         {rebuilding

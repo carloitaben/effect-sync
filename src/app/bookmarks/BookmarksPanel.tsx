@@ -1,12 +1,14 @@
 import type { useAtom } from "@effect/atom-react"
-import * as Cause from "effect/Cause"
+import type * as Cause from "effect/Cause"
 import * as AsyncResult from "effect/reactivity/AsyncResult"
 import { useMemo } from "react"
 import { BookmarkRow, type Bookmark } from "../../bookmarks/Bookmarks.ts"
 import type { DirectoryRow } from "../../directory/Directory.ts"
-import { SessionError } from "../../replication/projection/ProjectionErrors.ts"
-import { ProjectionRepairRequired } from "../../replication/projection/ProjectionMaterializer.ts"
 import { describeCause, type AccountKey } from "../AppRuntime.ts"
+import {
+  classifyProjectionRecovery,
+  type ProjectionRecovery,
+} from "../ProjectionRecovery.ts"
 import { useBookmarks } from "./useBookmarks.ts"
 
 export function BookmarksPanel(props: {
@@ -43,65 +45,26 @@ export function BookmarksPanel(props: {
   )
 }
 
-type Recovery =
-  | { readonly _tag: "Reload"; readonly guidance: string }
-  /** Known out-of-date derived rows; rebuild is the specific repair. */
-  | { readonly _tag: "Rebuild"; readonly guidance: string }
-  /** A read/storage fault; the rows may be damaged but are not known stale. */
-  | { readonly _tag: "Storage"; readonly guidance: string }
-
-const reload = (guidance: string): Recovery => ({ _tag: "Reload", guidance })
-
-/**
- * Terminal owner states need a reload, not a rebuild: the local derived rows
- * cannot be repaired while the account projection database is newer than this
- * tab or another connection blocks it.
- */
-const classify = (cause: Cause.Cause<unknown>): Recovery => {
-  const error = Cause.squash(cause)
-  if (error instanceof SessionError) {
-    switch (error.session._tag) {
-      case "ReloadRequired":
-        return error.session.reason._tag === "Blocked"
-          ? reload(
-              "Another tab is blocking saved references. Close the other tabs and reload the page.",
-            )
-          : reload(
-              "Saved references were created by a newer version of this app. Reload after updating the app.",
-            )
-      case "Released":
-        return reload(
-          "Saved references were closed. Reload the page to continue.",
-        )
-      case "Failed":
-        return reload(
-          "Saved references could not be opened in this tab. Reload the page to continue.",
-        )
-      default:
-        return reload("Reload the page to reopen saved references.")
+const guidanceOf = (recovery: ProjectionRecovery): string => {
+  if (recovery._tag === "Reload") {
+    switch (recovery.reason) {
+      case "blocked":
+        return "Another tab is blocking saved references. Close the other tabs and reload the page."
+      case "newer":
+        return "Saved references were created by a newer version of this app. Reload after updating the app."
+      case "released":
+        return "Saved references were closed. Reload the page to continue."
+      case "failed":
+        return "Saved references could not be opened in this tab. Reload the page to continue."
+      case "session":
+        return "Reload the page to reopen saved references."
     }
   }
-  if (
-    error instanceof ProjectionRepairRequired &&
-    error.reason === "schema-newer"
-  )
-    return reload(
-      "Saved references were created by a newer version of this app. Reload after updating the app.",
-    )
-  if (error instanceof ProjectionRepairRequired)
-    return {
-      _tag: "Rebuild",
-      guidance:
-        "Saved references are out of date with the local journal. Rebuilding only the saved-reference rows from the durable journal is safe offline; history and pending uploads are kept.",
-    }
-  // A plain ProjectionError (or an unexpected failure) is a read/storage
-  // fault, not proof that the rows are stale. Do not claim they are out of
-  // date; offer a reload and the local derived rebuild as an explicit option.
-  return {
-    _tag: "Storage",
-    guidance:
-      "Saved references could not be read from local storage. Reload the page to retry, or rebuild only the saved-reference rows from the durable journal (the journal is left untouched; rebuild needs the journal to be readable).",
-  }
+  if (recovery._tag === "Rebuild")
+    return "Saved references are out of date with the local journal. Rebuilding only the saved-reference rows from the durable journal is safe offline; history and pending uploads are kept."
+  if (recovery._tag === "Storage")
+    return "Saved references could not be read from local storage. Reload the page to retry, or rebuild only the saved-reference rows from the durable journal (the journal is left untouched; rebuild needs the journal to be readable)."
+  return "Saved references could not be read because of an unexpected error. Reload the page to try again."
 }
 
 function BookmarkRecovery(props: {
@@ -109,13 +72,16 @@ function BookmarkRecovery(props: {
   rebuildResult: AsyncResult.AsyncResult<void, unknown>
   rebuild: () => void
 }) {
-  const recovery = useMemo(() => {
-    if (AsyncResult.isFailure(props.rebuildResult)) {
-      const afterRebuild = classify(props.rebuildResult.cause)
-      if (afterRebuild._tag === "Reload") return afterRebuild
-    }
-    return classify(props.cause)
-  }, [props.cause, props.rebuildResult])
+  const recovery = useMemo(
+    () =>
+      classifyProjectionRecovery(
+        props.cause,
+        AsyncResult.isFailure(props.rebuildResult)
+          ? props.rebuildResult.cause
+          : undefined,
+      ),
+    [props.cause, props.rebuildResult],
+  )
   const rebuilding = AsyncResult.isWaiting(props.rebuildResult)
   const reloadButton = (
     <button type="button" onClick={() => window.location.reload()}>
@@ -133,16 +99,16 @@ function BookmarkRecovery(props: {
       <p role="alert">
         Could not open saved references: {describeCause(props.cause)}
       </p>
-      <p>{recovery.guidance}</p>
-      {recovery._tag === "Reload" ? (
+      <p>{guidanceOf(recovery)}</p>
+      {recovery._tag === "Reload" || recovery._tag === "Unexpected" ? (
         reloadButton
       ) : recovery._tag === "Rebuild" ? (
         rebuildButton
-      ) : recovery._tag === "Storage" ? (
+      ) : (
         <>
           {reloadButton} {rebuildButton}
         </>
-      ) : null}
+      )}
       {AsyncResult.isFailure(props.rebuildResult) && (
         <p role="alert">
           Could not rebuild saved references:{" "}

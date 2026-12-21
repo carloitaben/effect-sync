@@ -1,5 +1,5 @@
 import { useAtom, useAtomValue } from "@effect/atom-react"
-import * as Cause from "effect/Cause"
+import type * as Cause from "effect/Cause"
 import * as Option from "effect/Option"
 import * as AsyncResult from "effect/reactivity/AsyncResult"
 import * as Schema from "effect/Schema"
@@ -9,6 +9,10 @@ import {
   type AccountKey,
 } from "../app/AppRuntime.ts"
 import { useBookmarks } from "../app/bookmarks/useBookmarks.ts"
+import {
+  classifyProjectionRecovery,
+  type ProjectionRecovery,
+} from "../app/ProjectionRecovery.ts"
 import type { PermissionStatus } from "../auth/PermissionStatus.ts"
 import { BookmarkRow } from "../bookmarks/Bookmarks.ts"
 import {
@@ -21,8 +25,6 @@ import {
 import type { CharacterRuntime } from "../character/CharacterRuntime.ts"
 import { OutfitId } from "../character/Outfit.ts"
 import { bindTextarea } from "../character/textareaBinding.ts"
-import { SessionError } from "../replication/projection/ProjectionErrors.ts"
-import { ProjectionRepairRequired } from "../replication/projection/ProjectionMaterializer.ts"
 
 export function CharacterEditor({
   replica,
@@ -138,19 +140,19 @@ export function CharacterEditor({
   )
 }
 
-type CharacterRecoveryKind = "reload" | "rebuild" | "both"
+type CharacterRecoveryKind = "reload" | "rebuild" | "both" | "unexpected"
 
-const recoveryKind = (cause: Cause.Cause<unknown>): CharacterRecoveryKind => {
-  const error = Cause.squash(cause)
-  if (error instanceof SessionError) return "reload"
-  if (
-    error instanceof ProjectionRepairRequired &&
-    error.reason === "schema-newer"
-  )
-    return "reload"
-  if (error instanceof ProjectionRepairRequired) return "rebuild"
-  // A plain storage fault is not proof that the derived rows are stale.
-  return "both"
+const recoveryKind = (recovery: ProjectionRecovery): CharacterRecoveryKind => {
+  switch (recovery._tag) {
+    case "Reload":
+      return "reload"
+    case "Rebuild":
+      return "rebuild"
+    case "Storage":
+      return "both"
+    case "Unexpected":
+      return "unexpected"
+  }
 }
 
 /**
@@ -166,11 +168,12 @@ function CharacterRecovery({
   cause: Cause.Cause<unknown>
 }) {
   const [rebuildResult, rebuild] = useAtom(replica.rebuildProjection)
-  const kind =
-    AsyncResult.isFailure(rebuildResult) &&
-    recoveryKind(rebuildResult.cause) === "reload"
-      ? "reload"
-      : recoveryKind(cause)
+  const kind = recoveryKind(
+    classifyProjectionRecovery(
+      cause,
+      AsyncResult.isFailure(rebuildResult) ? rebuildResult.cause : undefined,
+    ),
+  )
   const rebuilding = AsyncResult.isWaiting(rebuildResult)
   const reload = (
     <button type="button" onClick={() => window.location.reload()}>
@@ -196,9 +199,11 @@ function CharacterRecovery({
           ? "Character data could not be opened in this tab. If it was created by a newer version of this app, update the app before reloading."
           : kind === "rebuild"
             ? "The derived character rows are out of date with the local journal. Rebuilding only the character projection from the durable journal is safe offline; history, pending uploads, and the Yjs document are kept."
-            : "Character data could not be read from local storage. Reload the page to retry, or rebuild only the derived character rows from the durable journal (the journal is left untouched)."}
+            : kind === "both"
+              ? "Character data could not be read from local storage. Reload the page to retry, or rebuild only the derived character rows from the durable journal (the journal is left untouched)."
+              : "Character data could not be read because of an unexpected error. Reload the page to try again."}
       </p>
-      {kind === "reload" ? (
+      {kind === "reload" || kind === "unexpected" ? (
         reload
       ) : kind === "rebuild" ? (
         rebuildButton

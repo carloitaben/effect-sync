@@ -338,6 +338,15 @@ test("a corrupt derived preference row shows a real error and an offline rebuild
   await expect(
     settings.getByText(/Could not open saved settings/),
   ).toContainText("projection read failed")
+  // A typed ProjectionError is not proof that rows are stale: offer neutral
+  // storage guidance with both reload and an explicit rebuild.
+  await expect(
+    settings.getByText(/could not be read from local storage/),
+  ).toBeVisible()
+  await expect(settings.getByText(/out of date/)).toHaveCount(0)
+  await expect(
+    settings.getByRole("button", { name: "Reload page" }),
+  ).toBeVisible()
   // The corrupt row must never be presented as ordinary defaults.
   await expect(preference(page, "showMatureContent")).toHaveCount(0)
 
