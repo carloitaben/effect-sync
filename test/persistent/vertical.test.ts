@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@effect/vitest"
+import * as Cause from "effect/Cause"
 import * as Effect from "effect/Effect"
 import * as SchemaBinary from "effect/encoding/SchemaBinary"
 import {
@@ -32,6 +33,7 @@ import {
   account,
   clearRows,
   inspectRows,
+  normalizedError,
   openOwner,
   openReplica,
   uniqueDatabase,
@@ -134,7 +136,20 @@ describe("persistent vertical composition", () => {
           Effect.provide(context),
           Effect.exit,
         )
-        expect(failedRead._tag).toBe("Failure")
+        expect(normalizedError(failedRead)).toBe(unavailable)
+        expect(
+          Exit.isFailure(failedRead) &&
+            failedRead.cause.reasons.some(Cause.isDieReason),
+        ).toBe(false)
+
+        const failedQuery = yield* space
+          .query(ReadNotes, undefined)
+          .pipe(Effect.exit)
+        expect(normalizedError(failedQuery)).toBe(unavailable)
+        expect(
+          Exit.isFailure(failedQuery) &&
+            failedQuery.cause.reasons.some(Cause.isDieReason),
+        ).toBe(false)
 
         yield* Scope.close(scope, Exit.void)
         yield* Scope.close(ownerScope, Exit.void)

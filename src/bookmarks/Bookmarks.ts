@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema"
 import * as Definition from "../replication/Definition.ts"
 import * as Model from "../replication/Model.ts"
 import * as Mutation from "../replication/Mutation.ts"
+import { ProjectionReadError } from "../replication/projection/ProjectionReadError.ts"
 import * as Query from "../replication/Query.ts"
 import { prefixedStore } from "../replication/ReplicaDescriptor.ts"
 
@@ -31,6 +32,7 @@ export const WriteBookmark = Mutation.make(BookmarkRow.tag, {
 
 export const ReadBookmarks = Query.make("ReadBookmarks", {
   success: Schema.ReadonlyMap(Schema.String, BookmarkModel.schema),
+  error: ProjectionReadError,
 })
 
 export const BookmarksDefinition = Definition.make({

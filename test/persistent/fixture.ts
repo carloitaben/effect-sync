@@ -8,6 +8,7 @@ import * as Definition from "../../src/replication/Definition.ts"
 import * as Model from "../../src/replication/Model.ts"
 import * as Mutation from "../../src/replication/Mutation.ts"
 import * as Projection from "../../src/replication/projection/Projection.ts"
+import { ProjectionReadError } from "../../src/replication/projection/ProjectionReadError.ts"
 import * as Query from "../../src/replication/Query.ts"
 import { prefixedStore } from "../../src/replication/ReplicaDescriptor.ts"
 import * as ReplicaDescriptor from "../../src/replication/ReplicaDescriptor.ts"
@@ -46,6 +47,7 @@ export const WriteNote = Mutation.make(NoteRow.tag, {
 
 export const ReadNotes = Query.make("ReadNotes", {
   success: Schema.ReadonlyMap(Schema.String, NoteModel.schema),
+  error: ProjectionReadError,
 })
 
 export const NoteDefinition = Definition.make({
@@ -100,8 +102,11 @@ export const NoteServerHandlers = WriteNote.toLayer(
  */
 export const NoteHandlers = Layer.merge(
   NoteServerHandlers,
-  ReadNotes.toLayer(() =>
-    NoteProjection.all.pipe(Effect.orDie, Effect.map(toNotes)),
+  ReadNotes.toLayer(
+    Effect.map(
+      NoteProjection.get,
+      (projection) => () => projection.all.pipe(Effect.map(toNotes)),
+    ),
   ),
 )
 

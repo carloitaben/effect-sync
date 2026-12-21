@@ -78,6 +78,7 @@ import {
 } from "../src/replication/browser/AccountProjection.ts"
 import { makeJournalHintPoster } from "../src/replication/browser/JournalHints.ts"
 import * as BrowserReplica from "../src/replication/BrowserReplica.ts"
+import { ProjectionReadError } from "../src/replication/projection/ProjectionReadError.ts"
 import { ProjectionMetaTable } from "../src/replication/projection/ProjectionSchema.ts"
 import {
   replicaAddressForDatabase,
@@ -503,6 +504,24 @@ const atomValue = <A, E>(
   return result.value
 }
 
+const expectTypedReadFailure = (
+  result: AsyncResult.AsyncResult<unknown, unknown>,
+  expected: { readonly _tag: string; readonly reason?: string },
+) => {
+  expect(AsyncResult.isFailure(result)).toBe(true)
+  if (!AsyncResult.isFailure(result)) return
+  expect(result.cause.reasons.some(Cause.isDieReason)).toBe(false)
+  const error = Cause.findErrorOption(result.cause)
+  expect(error._tag).toBe("Some")
+  if (error._tag === "Some") {
+    expect(Schema.is(ProjectionReadError)(error.value)).toBe(true)
+    expect(error.value).toMatchObject(expected)
+  }
+  const squashed = Cause.squash(result.cause)
+  expect(Schema.is(ProjectionReadError)(squashed)).toBe(true)
+  expect(squashed).toMatchObject(expected)
+}
+
 const waitDestroyed = (doc: import("yjs").Doc) =>
   eventually(
     check(() => expect(doc.isDestroyed).toBe(true)),
@@ -513,7 +532,7 @@ const disposeRegistry = (registry: AtomRegistry.AtomRegistry) =>
   Effect.sync(() => registry.dispose())
 
 /** Lose the meta row while leaving derived rows and progress for repair. */
-const removeCharacterMeta = (database: string, namespace: string) =>
+const removeProjectionMeta = (database: string, namespace: string) =>
   Effect.scoped(
     Effect.gen(function* () {
       const context = yield* Layer.build(
@@ -1310,6 +1329,22 @@ describe("account-keyed replica atoms", () => {
         const reopenedValues = graph.query(ReadPreferences)(undefined)
         reopened.mount(reopenedValues)
         expect(yield* waitReplica(reopened, reopenedValues)).toEqual(mature)
+
+        // Losing meta refuses the read with the original typed failure rather
+        // than silently serving the defaults.
+        yield* removeProjectionMeta(projectionDatabase, String(spaceId))
+        const refused = AtomRegistry.make()
+        yield* Effect.addFinalizer(() => disposeRegistry(refused))
+        const refusedValues = graph.query(ReadPreferences)(undefined)
+        refused.mount(refusedValues)
+        yield* eventually(
+          check(() =>
+            expectTypedReadFailure(refused.get(refusedValues), {
+              _tag: "ProjectionRepairRequired",
+              reason: "materialization",
+            }),
+          ),
+        )
       }),
   )
 
@@ -2609,15 +2644,19 @@ describe("account-keyed replica atoms", () => {
         })
         const atoms = makeTestAtoms(() => platform)
         const key = replicaKey({ serverUrl, userId: "bob", characterId: "fox" })
+        const outfitId = Schema.decodeSync(OutfitId)("cape")
         const open = () =>
           Effect.gen(function* () {
             const registry = AtomRegistry.make()
             const atom = atoms.characterReplica(key)
             const unmount = registry.mount(atom)
             const replica = yield* waitReplica(registry, atom)
+            const outfit = replica.outfit(outfitId)
             registry.mount(replica.character)
             registry.mount(replica.characterInitialized)
-            return { registry, atom, unmount, replica }
+            registry.mount(replica.outfits)
+            registry.mount(outfit)
+            return { registry, atom, unmount, replica, outfit }
           })
 
         const first = yield* open()
@@ -2637,20 +2676,35 @@ describe("account-keyed replica atoms", () => {
           yield* disposeRegistry(first.registry)
         }
 
-        yield* removeCharacterMeta(
+        yield* removeProjectionMeta(
           accountProjectionDatabase({ serverUrl, userId: "bob" }),
           String(storeIdFor("fox")),
         )
         const second = yield* open()
         try {
-          // The first post-reload read (and seed attempt) is refused because
-          // durable rows and progress remain after the meta row was lost.
+          // The first post-reload reads are refused with the original typed
+          // failure because durable rows and progress remain after the meta
+          // row was lost; none is converted to a seed, default, or empty value.
+          const repair = {
+            _tag: "ProjectionRepairRequired",
+            reason: "materialization",
+          }
           yield* eventually(
-            check(() =>
-              expect(
+            check(() => {
+              expectTypedReadFailure(
                 second.registry.get(second.replica.character),
-              ).toMatchObject({ _tag: "Failure" }),
-            ),
+                repair,
+              )
+              expectTypedReadFailure(
+                second.registry.get(second.replica.characterInitialized),
+                repair,
+              )
+              expectTypedReadFailure(
+                second.registry.get(second.replica.outfits),
+                repair,
+              )
+              expectTypedReadFailure(second.registry.get(second.outfit), repair)
+            }),
           )
           second.registry.set(second.replica.rebuildProjection, undefined)
           yield* AtomRegistry.getResult(
@@ -2672,6 +2726,10 @@ describe("account-keyed replica atoms", () => {
           expect(
             atomValue(second.registry, second.replica.characterInitialized),
           ).toBe(true)
+          expect(atomValue(second.registry, second.replica.outfits).size).toBe(
+            0,
+          )
+          expect(atomValue(second.registry, second.outfit)).toBeUndefined()
         } finally {
           second.unmount()
           yield* disposeRegistry(second.registry)

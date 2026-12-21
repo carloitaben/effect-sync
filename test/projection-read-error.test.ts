@@ -1,6 +1,14 @@
 import { describe, expect, expectTypeOf, it } from "@effect/vitest"
 import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
+import { ReadBookmarks } from "../src/bookmarks/Bookmarks.ts"
+import {
+  ListOutfits,
+  ReadCharacter,
+  ReadCharacterInitialized,
+  ReadOutfit,
+} from "../src/character/Character.ts"
+import { ReadPreferences } from "../src/preferences/Preferences.ts"
 import { ProjectionError as ProjectionBarrelError } from "../src/replication/projection/Projection.ts"
 import {
   ProjectionBindingError as MaterializerBindingError,
@@ -15,6 +23,7 @@ import {
   ProjectionRepairRequired,
   SessionError,
 } from "../src/replication/projection/ProjectionErrors.ts"
+import { ReadNotes } from "./persistent/fixture.ts"
 
 describe("projection read errors", () => {
   it("keeps constructor identity through the original paths", () => {
@@ -150,5 +159,40 @@ describe("projection read errors", () => {
         ),
       ).toBe(true)
     }
+  })
+
+  it("declares the shared schema instance on projection read queries", () => {
+    for (const query of [
+      ReadBookmarks,
+      ReadPreferences,
+      ReadCharacter,
+      ReadCharacterInitialized,
+      ReadOutfit,
+      ListOutfits,
+      ReadNotes,
+    ] as const)
+      expect(query.errorSchema).toBe(ProjectionReadError)
+
+    expectTypeOf<
+      [
+        typeof ReadBookmarks.errorSchema.Type,
+        typeof ReadPreferences.errorSchema.Type,
+        typeof ReadCharacter.errorSchema.Type,
+        typeof ReadCharacterInitialized.errorSchema.Type,
+        typeof ReadOutfit.errorSchema.Type,
+        typeof ListOutfits.errorSchema.Type,
+        typeof ReadNotes.errorSchema.Type,
+      ]
+    >().toEqualTypeOf<
+      [
+        ProjectionReadError,
+        ProjectionReadError,
+        ProjectionReadError,
+        ProjectionReadError,
+        ProjectionReadError,
+        ProjectionReadError,
+        ProjectionReadError,
+      ]
+    >()
   })
 })
