@@ -3,6 +3,7 @@ import {
   IndexedDbTable,
   type IndexedDbVersion,
 } from "@effect/platform-browser"
+import * as Cause from "effect/Cause"
 import * as Data from "effect/Data"
 import * as Effect from "effect/Effect"
 import { EventJournal, type EventLogMessage } from "effect/eventlog"
@@ -309,6 +310,65 @@ export const makeProjectionMaterializer = <
     const committed = yield* PubSub.unbounded<void>()
     const tables = [domain.table, controls.meta, controls.progress] as const
 
+    /**
+     * A closed native connection throws an InvalidStateError synchronously
+     * while the transaction is being created, before the typed body runs. Only
+     * that exact pre-body die is mapped to the typed read failure; every other
+     * cause (including body defects, interruption, and mixed causes) is
+     * preserved unchanged while native query errors keep their typed mapping.
+     */
+    const readonlyTransaction = <A, E, R>(
+      handle: Handle<Version>,
+      effect: Effect.Effect<
+        A,
+        E | IndexedDbQueryBuilder.IndexedDbQueryError,
+        R
+      >,
+    ): Effect.Effect<A, E | ProjectionError, R> =>
+      Effect.suspend<A, E | ProjectionError, R>(() => {
+        let bodyEntered = false
+        const transaction = handle.qb.withTransaction({
+          tables,
+          mode: "readonly",
+        })(
+          Effect.suspend(() => {
+            bodyEntered = true
+            return effect
+          }),
+        )
+        return Effect.catchCause(
+          transaction,
+          (cause): Effect.Effect<never, E | ProjectionError> => {
+            const reason = cause.reasons[0]
+            if (
+              !bodyEntered &&
+              cause.reasons.length === 1 &&
+              reason !== undefined &&
+              Cause.isDieReason(reason) &&
+              typeof DOMException !== "undefined" &&
+              reason.defect instanceof DOMException &&
+              reason.defect.name === "InvalidStateError"
+            )
+              return Effect.fail(projectionError("read", reason.defect))
+            const hasQueryFailure = cause.reasons.some(
+              (reason) =>
+                Cause.isFailReason(reason) &&
+                reason.error instanceof
+                  IndexedDbQueryBuilder.IndexedDbQueryError,
+            )
+            if (!hasQueryFailure)
+              return Effect.failCause(cause as Cause.Cause<E | ProjectionError>)
+            return Effect.failCause(
+              Cause.map(cause, (error): E | ProjectionError =>
+                error instanceof IndexedDbQueryBuilder.IndexedDbQueryError
+                  ? projectionError("read", error)
+                  : (error as E),
+              ),
+            )
+          },
+        )
+      })
+
     const readJournal = journal.entries.pipe(
       Effect.mapError((cause) => projectionError("journal-read", cause)),
     )
@@ -316,42 +376,38 @@ export const makeProjectionMaterializer = <
     const readControl = (
       handle: Handle<Version>,
     ): Effect.Effect<ControlSnapshot<Row>, ProjectionFailure> =>
-      mapQueryFailure(
-        "read",
-        handle.qb.withTransaction({ tables, mode: "readonly" })(
-          Effect.gen(function* () {
-            const meta = yield* readMeta(
-              controlQueryBuilder(handle.qb),
-              namespace,
-            )
-            yield* requireNotNewerSchema(meta, domain.schemaVersion)
-            const progress = yield* readProgress(
-              controlQueryBuilder(handle.qb),
-              namespace,
-            )
-            if (meta !== undefined)
-              return { meta, progress, revision: meta.revision }
-            const orphanRows = yield* domain.readRows(handle.qb, namespace)
-            return { meta: undefined, progress, revision: 0, orphanRows }
-          }),
-        ),
+      readonlyTransaction(
+        handle,
+        Effect.gen(function* () {
+          const meta = yield* readMeta(
+            controlQueryBuilder(handle.qb),
+            namespace,
+          )
+          yield* requireNotNewerSchema(meta, domain.schemaVersion)
+          const progress = yield* readProgress(
+            controlQueryBuilder(handle.qb),
+            namespace,
+          )
+          if (meta !== undefined)
+            return { meta, progress, revision: meta.revision }
+          const orphanRows = yield* domain.readRows(handle.qb, namespace)
+          return { meta: undefined, progress, revision: 0, orphanRows }
+        }),
       )
 
     const readRebuildControl = (
       handle: Handle<Version>,
     ): Effect.Effect<RebuildSnapshot, ProjectionFailure> =>
-      mapQueryFailure<RebuildSnapshot, ProjectionRepairRequired, never>(
-        "read",
-        handle.qb.withTransaction({ tables, mode: "readonly" })(
-          Effect.gen(function* () {
-            const meta = yield* readMeta(
-              controlQueryBuilder(handle.qb),
-              namespace,
-            )
-            yield* requireNotNewerSchema(meta, domain.schemaVersion)
-            return { meta, revision: meta?.revision ?? 0 }
-          }),
-        ),
+      readonlyTransaction(
+        handle,
+        Effect.gen(function* () {
+          const meta = yield* readMeta(
+            controlQueryBuilder(handle.qb),
+            namespace,
+          )
+          yield* requireNotNewerSchema(meta, domain.schemaVersion)
+          return { meta, revision: meta?.revision ?? 0 }
+        }),
       )
 
     const validateApplySnapshot = (snapshot: ControlSnapshot<Row>) =>
@@ -696,34 +752,32 @@ export const makeProjectionMaterializer = <
     ): Effect.Effect<A, ProjectionFailure> =>
       permit.withPermit(
         owner.use((handle) =>
-          mapQueryFailure(
-            "read",
-            handle.qb.withTransaction({ tables, mode: "readonly" })(
-              Effect.gen(function* () {
-                const current = yield* Ref.get(health)
-                if (current._tag === "Repair")
-                  return yield* new ProjectionRepairRequired({
-                    reason: current.reason,
-                  })
-                const meta = yield* readMeta(
-                  controlQueryBuilder(handle.qb),
-                  namespace,
-                )
-                yield* requireCurrentSchema(meta, domain.schemaVersion)
-                const known = yield* Ref.get(knownRevision)
-                if (meta === undefined)
-                  return yield* new ProjectionRepairRequired({
-                    reason: "materialization",
-                  })
-                if (meta.revision < known)
-                  return yield* new ProjectionRepairRequired({
-                    reason: "materialization",
-                  })
-                const value = yield* read(handle)
-                yield* Ref.set(knownRevision, meta.revision)
-                return value
-              }),
-            ),
+          readonlyTransaction(
+            handle,
+            Effect.gen(function* () {
+              const current = yield* Ref.get(health)
+              if (current._tag === "Repair")
+                return yield* new ProjectionRepairRequired({
+                  reason: current.reason,
+                })
+              const meta = yield* readMeta(
+                controlQueryBuilder(handle.qb),
+                namespace,
+              )
+              yield* requireCurrentSchema(meta, domain.schemaVersion)
+              const known = yield* Ref.get(knownRevision)
+              if (meta === undefined)
+                return yield* new ProjectionRepairRequired({
+                  reason: "materialization",
+                })
+              if (meta.revision < known)
+                return yield* new ProjectionRepairRequired({
+                  reason: "materialization",
+                })
+              const value = yield* read(handle)
+              yield* Ref.set(knownRevision, meta.revision)
+              return value
+            }),
           ),
         ),
       )
