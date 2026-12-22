@@ -7,7 +7,7 @@ import {
   ProjectionRepairRequired,
   SessionError,
   type UnavailableSession,
-} from "../replication/projection/ProjectionReadError.ts"
+} from "../replication/projection/ProjectionErrors.ts"
 
 export type ReloadRecoveryReason =
   | "blocked"

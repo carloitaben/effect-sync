@@ -18,7 +18,7 @@ import {
   ProjectionRepairRequired,
   SessionError,
   type ProjectionRepairReason,
-} from "../src/replication/projection/ProjectionReadError.ts"
+} from "../src/replication/projection/ProjectionErrors.ts"
 
 const fail = (error: unknown) => Cause.fail(error)
 const defect = (error: unknown) => Cause.die(error)
