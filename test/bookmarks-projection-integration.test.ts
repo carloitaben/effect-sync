@@ -43,7 +43,7 @@ import {
 } from "../src/replication/browser/AccountProjection.ts"
 import { makeJournalHintPoster } from "../src/replication/browser/JournalHints.ts"
 import * as BrowserReplica from "../src/replication/BrowserReplica.ts"
-import { ProjectionReadError } from "../src/replication/projection/ProjectionReadError.ts"
+import { ProjectionReadError } from "../src/replication/projection/ProjectionErrors.ts"
 import * as ReplicaAtom from "../src/replication/ReplicaAtom.ts"
 import {
   resolveReplicaAddress,

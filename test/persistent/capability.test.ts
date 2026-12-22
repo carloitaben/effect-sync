@@ -21,7 +21,7 @@ import {
 } from "../../src/preferences/Preferences.ts"
 import { ProjectionDatabase } from "../../src/replication/browser/AccountProjection.ts"
 import * as Projection from "../../src/replication/projection/Projection.ts"
-import { ProjectionReadError } from "../../src/replication/projection/ProjectionReadError.ts"
+import { ProjectionReadError } from "../../src/replication/projection/ProjectionErrors.ts"
 import {
   ProjectionControlVersion,
   ProjectionMetaTable,
