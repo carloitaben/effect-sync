@@ -30,10 +30,12 @@ import { bookmarkStoreIdFor } from "../src/bookmarks/Bookmarks.ts"
 import {
   type Handle,
   type Schema as ProjectionSchema,
-  type Session,
-  SessionError,
   makeAccountProjection,
 } from "../src/replication/browser/AccountProjection.ts"
+import {
+  type Session,
+  SessionError,
+} from "../src/replication/projection/ProjectionErrors.ts"
 import {
   ProjectionMetaTable,
   ProjectionProgressTable,

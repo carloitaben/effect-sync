@@ -10,13 +10,17 @@ import * as PubSub from "effect/PubSub"
 import * as Ref from "effect/Ref"
 import * as Semaphore from "effect/Semaphore"
 import * as Stream from "effect/Stream"
-import type {
-  Handle,
-  ProjectionAccess,
-  ProjectionDatabaseMismatch,
-  SessionError,
-} from "../browser/AccountProjection.ts"
+import type { Handle, ProjectionAccess } from "../browser/AccountProjection.ts"
 import { makeConflictLookup } from "../JournalReplay.ts"
+import {
+  ProjectionBindingError,
+  ProjectionError,
+  ProjectionRepairRequired,
+  type ProjectionDatabaseMismatch,
+  type ProjectionOperation,
+  type ProjectionRepairReason,
+  type SessionError,
+} from "./ProjectionErrors.ts"
 import {
   type ProjectionControlNames,
   type ProjectionControlVersion,
@@ -25,6 +29,14 @@ import {
   type ProjectionMetaRow,
   type ProjectionProgressRow,
 } from "./ProjectionSchema.ts"
+
+export {
+  ProjectionBindingError,
+  ProjectionError,
+  ProjectionRepairRequired,
+  type ProjectionOperation,
+  type ProjectionRepairReason,
+} from "./ProjectionErrors.ts"
 
 /**
  * Materialization is generic over the caller's resource table; the native
@@ -35,60 +47,6 @@ type ProjectionTables<Version extends IndexedDbVersion.AnyWithProps> =
   IndexedDbVersion.Tables<Version>
 type ProjectionQueryBuilder<Version extends IndexedDbVersion.AnyWithProps> =
   IndexedDbQueryBuilder.IndexedDbQueryBuilder<Version>
-
-/** The durable work a materializer can fail while doing. */
-export type ProjectionOperation =
-  | "journal-read"
-  | "prepare"
-  | "read"
-  | "apply"
-  | "rebuild"
-
-/**
- * A storage, decoding, or transaction failure. The durable journal is never
- * rolled back because projection materialization failed.
- */
-export class ProjectionError extends Data.TaggedError("ProjectionError")<{
-  readonly operation: ProjectionOperation
-  readonly cause: unknown
-}> {
-  override readonly message = `projection ${this.operation} failed`
-}
-
-export type ProjectionRepairReason =
-  | "schema-version"
-  | "schema-newer"
-  | "progress-unknown"
-  | "materialization"
-
-/**
- * The persisted projection no longer agrees with the durable journal or its
- * expected content schema. Older semantic versions rebuild automatically only
- * after all persisted progress has been validated against the journal;
- * corruption and unknown progress still require explicit local repair.
- */
-export class ProjectionRepairRequired extends Data.TaggedError(
-  "ProjectionRepairRequired",
-)<{
-  readonly reason: ProjectionRepairReason
-}> {
-  override readonly message =
-    this.reason === "schema-newer"
-      ? "projection was created by a newer version; compatible code is required"
-      : this.reason === "schema-version"
-        ? "projection schema version mismatch; older state requires apply/rebuild, newer state requires compatible code"
-        : `projection ${this.reason} requires an explicit local rebuild; the durable journal remains authoritative`
-}
-
-/** A static resource binding was wired to the wrong native namespace. */
-export class ProjectionBindingError extends Data.TaggedError(
-  "ProjectionBindingError",
-)<{
-  readonly storeId: string
-  readonly resourceKey: string
-}> {
-  override readonly message = `projection namespace ${this.storeId} is not bound to resource ${this.resourceKey}`
-}
 
 export type ProjectionFailure =
   | ProjectionError

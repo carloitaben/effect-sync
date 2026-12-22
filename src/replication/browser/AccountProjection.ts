@@ -7,7 +7,6 @@ import {
 } from "@effect/platform-browser"
 import * as Cause from "effect/Cause"
 import * as Context from "effect/Context"
-import * as Data from "effect/Data"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -16,6 +15,12 @@ import * as PubSub from "effect/PubSub"
 import * as Ref from "effect/Ref"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
+import {
+  ProjectionDatabaseMismatch,
+  SessionError,
+  type Session,
+  type UnavailableSession,
+} from "../projection/ProjectionErrors.ts"
 
 /**
  * The two native schema operations the owner needs; it never inspects tables.
@@ -26,33 +31,6 @@ export type Schema<Version extends IndexedDbVersion.AnyWithProps> = Pick<
   IndexedDbDatabase.IndexedDbSchema<never, Version>,
   "layer" | "getQueryBuilder"
 >
-
-export type ReloadReason =
-  | { readonly _tag: "VersionChange"; readonly newVersion: number | null }
-  /** This tab's code is older than the durable database. */
-  | { readonly _tag: "VersionTooNew" }
-  /** Another connection blocked this open; the native request cannot be cancelled. */
-  | { readonly _tag: "Blocked" }
-
-/** Observable lifecycle of the one lazily opened account projection connection. */
-export type Session =
-  | { readonly _tag: "Uninitialized" }
-  | { readonly _tag: "Opening" }
-  | { readonly _tag: "Open"; readonly databaseVersion: number }
-  | { readonly _tag: "ReloadRequired"; readonly reason: ReloadReason }
-  | { readonly _tag: "Failed"; readonly cause: unknown }
-  | { readonly _tag: "Released" }
-
-export type UnavailableSession = Exclude<
-  Session,
-  { readonly _tag: "Uninitialized" | "Opening" | "Open" }
->
-
-export class SessionError extends Data.TaggedError("SessionError")<{
-  readonly session: UnavailableSession
-}> {
-  override readonly message = `projection session unavailable: ${this.session._tag}`
-}
 
 export interface Handle<Version extends IndexedDbVersion.AnyWithProps> {
   readonly qb: IndexedDbQueryBuilder.IndexedDbQueryBuilder<Version>
@@ -89,27 +67,6 @@ export interface AccountProjection<
   readonly use: <A, E, R>(
     f: (handle: Handle<Version>) => Effect.Effect<A, E, R>,
   ) => Effect.Effect<A, E | SessionError, R>
-}
-
-/** The actual database does not declare a requested table exactly. */
-export type ProjectionDatabaseMismatchReason = "missing-table" | "table-schema"
-
-/**
- * The acquired database cannot serve the requested native version: a table is
- * absent, or it has the same name but a different schema instance. The request
- * is rejected before any typed query or transaction runs, so an incompatible
- * derived database never produces rows, progress, or writes.
- */
-export class ProjectionDatabaseMismatch extends Data.TaggedError(
-  "ProjectionDatabaseMismatch",
-)<{
-  readonly table: string
-  readonly reason: ProjectionDatabaseMismatchReason
-}> {
-  override readonly message =
-    this.reason === "missing-table"
-      ? `projection database is missing table ${this.table}`
-      : `projection database declares a different schema for table ${this.table}`
 }
 
 /**

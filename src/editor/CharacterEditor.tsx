@@ -21,7 +21,7 @@ import {
 import type { CharacterRuntime } from "../character/CharacterRuntime.ts"
 import { OutfitId } from "../character/Outfit.ts"
 import { bindTextarea } from "../character/textareaBinding.ts"
-import { SessionError } from "../replication/browser/AccountProjection.ts"
+import { SessionError } from "../replication/projection/ProjectionErrors.ts"
 import { ProjectionRepairRequired } from "../replication/projection/ProjectionMaterializer.ts"
 
 export function CharacterEditor({
