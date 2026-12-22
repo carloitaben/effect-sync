@@ -225,7 +225,10 @@ const openAtomGraph = (
   const space = BookmarksDescriptor.resource.make(owner.userId)
   const rows = graph.query(space, ReadBookmarks)(undefined)
   const write = graph.mutation(space, WriteBookmark)
-  return { graph, rows, write }
+  const rebuild = graph.runtime.fn<void>()(() =>
+    BookmarkProjection.rebuild.pipe(Effect.asVoid),
+  )
+  return { graph, rows, write, rebuild }
 }
 
 const settled = { suspendOnWaiting: true } as const
@@ -611,6 +614,15 @@ describe("persistent bookmark vertical", () => {
           BookmarkRow.set(bookmark("fox", 7)).payload,
         )
         yield* AtomRegistry.getResult(firstRegistry, first.write, settled)
+        const journal = platform.journalFor(
+          resolveReplicaAddress(
+            BookmarksDescriptor.resource.journalDatabase(account.userId),
+            account,
+          ).database,
+        )
+        const journalBefore = (yield* journal.entries).map(
+          (entry) => entry.idString,
+        )
         yield* deleteMeta(database, namespace)
 
         // A fresh materializer sees the durable rows and progress without
@@ -643,6 +655,22 @@ describe("persistent bookmark vertical", () => {
               reason: "materialization",
             })
           }),
+        )
+
+        // The same mounted query recovers after the explicit rebuild, and the
+        // durable journal keeps its exact entry identities.
+        secondRegistry.set(second.rebuild, undefined)
+        yield* AtomRegistry.getResult(secondRegistry, second.rebuild, settled)
+        yield* eventually(
+          check(() =>
+            expect(secondRegistry.get(second.rows)).toMatchObject({
+              _tag: "Success",
+              value: new Map([["fox", bookmark("fox", 7)]]),
+            }),
+          ),
+        )
+        expect((yield* journal.entries).map((entry) => entry.idString)).toEqual(
+          journalBefore,
         )
       }),
   )

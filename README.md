@@ -152,6 +152,7 @@ import * as Schema from "effect/Schema"
 import * as Definition from "../replication/Definition.ts"
 import * as Model from "../replication/Model.ts"
 import * as Mutation from "../replication/Mutation.ts"
+import { ProjectionReadError } from "../replication/projection/ProjectionErrors.ts"
 import * as Query from "../replication/Query.ts"
 
 export const Bookmark = Schema.Struct({
@@ -178,6 +179,7 @@ export const WriteBookmark = Mutation.make(BookmarkRow.tag, {
 
 export const ReadBookmarks = Query.make("ReadBookmarks", {
   success: Schema.ReadonlyMap(Schema.String, BookmarkModel.schema),
+  error: ProjectionReadError,
 })
 
 export const BookmarksDefinition = Definition.make({
@@ -242,14 +244,13 @@ export const layer = Layer.merge(
   ReadBookmarks.toLayer(
     Effect.map(
       BookmarkProjection.get,
-      (projection) => () =>
-        projection.all.pipe(Effect.orDie, Effect.map(toBookmarks)),
+      (projection) => () => projection.all.pipe(Effect.map(toBookmarks)),
     ),
   ),
 )
 ```
 
-`projection.all` applies any missing journal entries before reading persisted rows, so a query never serves stale rows. A query without an error channel turns a projection storage failure into a defect carrying the explicit `ProjectionError`, so the Atom shows a visible failure instead of empty healthy data. Handlers import no materializer, runtime module, or provisioning tag. An explicit memory adapter can still implement the same declarations with the keyed in-memory projection; it is a test/oracle adapter, never a storage fallback.
+`projection.all` applies any missing journal entries before reading persisted rows, so a query never serves stale rows. Projection read queries declare the shared `ProjectionReadError` schema as their typed error channel, so a storage, repair, or session failure stays a typed query failure rather than a defect and the Atom shows a visible failure instead of empty healthy data. The UI classifies those typed failures with `Cause.findErrorOption`; defects, interruptions, and mixed causes remain visible unexpected failures instead of being reclassified as storage or repair. This is a local Effect contract, not a wire-serialization claim. Handlers import no materializer, runtime module, or provisioning tag. An explicit memory adapter can still implement the same declarations with the keyed in-memory projection; it is a test/oracle adapter, never a storage fallback.
 
 ### 4. Compose the replica with BrowserReplica.persistent
 

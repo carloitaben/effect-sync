@@ -1345,6 +1345,20 @@ describe("account-keyed replica atoms", () => {
             }),
           ),
         )
+
+        // The same mounted query recovers through the explicit rebuild, and
+        // the durable preference journal is unchanged.
+        const rebuild = atoms.preferencesRebuild(account)
+        refused.set(rebuild, undefined)
+        yield* AtomRegistry.getResult(refused, rebuild, {
+          suspendOnWaiting: true,
+        })
+        yield* eventually(
+          check(() =>
+            expect(atomValue(refused, refusedValues)).toEqual(mature),
+          ),
+        )
+        expect(yield* platform.journalEntriesFor(database)).toEqual(entries)
       }),
   )
 
@@ -2671,10 +2685,27 @@ describe("account-keyed replica atoms", () => {
               }),
             ),
           )
+          const docPersisted = yield* Stream.runHead(
+            first.replica.docStatsChanges.pipe(
+              Stream.filter((stats) => stats.persisted >= 1),
+            ),
+          ).pipe(Effect.forkScoped)
+          first.replica.doc.getText("bio").insert(0, "Durable bio")
+          yield* Fiber.join(docPersisted)
         } finally {
           first.unmount()
           yield* disposeRegistry(first.registry)
         }
+
+        const journalDatabase = accountJournalDatabase(
+          { serverUrl, userId: "bob" },
+          CharacterReplica.journalDatabase({
+            userId: "bob",
+            characterId: "fox",
+          }),
+        )
+        const journalBefore = yield* platform.journalEntriesFor(journalDatabase)
+        expect(journalBefore.length).toBeGreaterThan(1)
 
         yield* removeProjectionMeta(
           accountProjectionDatabase({ serverUrl, userId: "bob" }),
@@ -2730,6 +2761,13 @@ describe("account-keyed replica atoms", () => {
             0,
           )
           expect(atomValue(second.registry, second.outfit)).toBeUndefined()
+          // The rebuild leaves the durable journal and live Yjs document intact.
+          expect(yield* platform.journalEntriesFor(journalDatabase)).toEqual(
+            journalBefore,
+          )
+          expect(second.replica.doc.getText("bio").toString()).toBe(
+            "Durable bio",
+          )
         } finally {
           second.unmount()
           yield* disposeRegistry(second.registry)
