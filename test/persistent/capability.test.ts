@@ -1,5 +1,6 @@
 import { IndexedDbDatabase, IndexedDbTable } from "@effect/platform-browser"
 import { describe, expect, it } from "@effect/vitest"
+import * as Cause from "effect/Cause"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as SchemaBinary from "effect/encoding/SchemaBinary"
@@ -20,6 +21,7 @@ import {
 } from "../../src/preferences/Preferences.ts"
 import { ProjectionDatabase } from "../../src/replication/browser/AccountProjection.ts"
 import * as Projection from "../../src/replication/projection/Projection.ts"
+import { ProjectionReadError } from "../../src/replication/projection/ProjectionErrors.ts"
 import {
   ProjectionControlVersion,
   ProjectionMetaTable,
@@ -118,11 +120,22 @@ describe("checked projection database", () => {
           _tag: "ProjectionDatabaseMismatch",
           reason: "missing-table",
         })
-        // The ordinary query surfaces a failure, never healthy empty rows.
+        // The ordinary query surfaces the original typed failure with no
+        // defect, never healthy empty rows.
         const failedQuery = yield* replica.space
           .query(ReadNotes, undefined)
           .pipe(Effect.exit)
-        expect(failedQuery._tag).toBe("Failure")
+        const typedQueryError = normalizedError(failedQuery)
+        expect(typedQueryError).toMatchObject({
+          _tag: "ProjectionDatabaseMismatch",
+          table: NoteProjectionTable.tableName,
+          reason: "missing-table",
+        })
+        expect(Schema.is(ProjectionReadError)(typedQueryError)).toBe(true)
+        expect(
+          Exit.isFailure(failedQuery) &&
+            failedQuery.cause.reasons.some(Cause.isDieReason),
+        ).toBe(false)
 
         // No progress or meta row may be written to the incompatible database.
         expect(yield* readProgress()).toEqual([])
@@ -213,6 +226,21 @@ describe("checked projection database", () => {
           _tag: "ProjectionDatabaseMismatch",
           reason: "table-schema",
         })
+
+        const failedQuery = yield* replica.space
+          .query(ReadNotes, undefined)
+          .pipe(Effect.exit)
+        const typedQueryError = normalizedError(failedQuery)
+        expect(typedQueryError).toMatchObject({
+          _tag: "ProjectionDatabaseMismatch",
+          table: NoteProjectionTable.tableName,
+          reason: "table-schema",
+        })
+        expect(Schema.is(ProjectionReadError)(typedQueryError)).toBe(true)
+        expect(
+          Exit.isFailure(failedQuery) &&
+            failedQuery.cause.reasons.some(Cause.isDieReason),
+        ).toBe(false)
 
         expect(yield* readImposter()).toEqual([])
         expect(yield* readProgress()).toEqual([])

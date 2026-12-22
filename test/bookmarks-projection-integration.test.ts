@@ -1,5 +1,6 @@
 import { IndexedDb } from "@effect/platform-browser"
 import { describe, expect, it } from "@effect/vitest"
+import * as Cause from "effect/Cause"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as SchemaBinary from "effect/encoding/SchemaBinary"
@@ -42,6 +43,7 @@ import {
 } from "../src/replication/browser/AccountProjection.ts"
 import { makeJournalHintPoster } from "../src/replication/browser/JournalHints.ts"
 import * as BrowserReplica from "../src/replication/BrowserReplica.ts"
+import { ProjectionReadError } from "../src/replication/projection/ProjectionErrors.ts"
 import * as ReplicaAtom from "../src/replication/ReplicaAtom.ts"
 import {
   resolveReplicaAddress,
@@ -49,6 +51,7 @@ import {
   type ReplicaPlatform,
 } from "../src/replication/ReplicaPlatform.ts"
 import {
+  deleteMeta,
   inspectMeta,
   inspectProgress,
   inspectRows,
@@ -554,6 +557,74 @@ describe("persistent bookmark vertical", () => {
           check(() =>
             expect(AsyncResult.isFailure(registry.get(rows))).toBe(true),
           ),
+        )
+      }),
+  )
+
+  it.live(
+    "a typed projection read failure stays a typed query error, not an empty map",
+    () =>
+      Effect.gen(function* () {
+        const account = { serverUrl: uniqueServer(), userId: "typed-failure" }
+        const platform = makePlatform()
+        const namespace = bookmarkStoreIdFor(account.userId)
+        const database = accountProjectionDatabase(account)
+        const { projection, scope } = yield* openOwner(account, fakeIndexedDb)
+        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+        const owner = BrowserReplica.Owner.of({
+          userId: account.userId,
+          platform: platform.platformFor(account),
+        })
+        const first = openAtomGraph(owner, projection)
+        const firstRegistry = AtomRegistry.make()
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => firstRegistry.dispose()),
+        )
+        firstRegistry.mount(first.rows)
+        yield* eventually(
+          check(() =>
+            expect(AsyncResult.isSuccess(firstRegistry.get(first.rows))).toBe(
+              true,
+            ),
+          ),
+        )
+        firstRegistry.set(
+          first.write,
+          BookmarkRow.set(bookmark("fox", 7)).payload,
+        )
+        yield* AtomRegistry.getResult(firstRegistry, first.write, settled)
+        yield* deleteMeta(database, namespace)
+
+        // A fresh materializer sees the durable rows and progress without
+        // metadata: the read is a typed repair failure, not healthy empty rows.
+        const second = openAtomGraph(owner, projection)
+        const secondRegistry = AtomRegistry.make()
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => secondRegistry.dispose()),
+        )
+        secondRegistry.mount(second.rows)
+        yield* eventually(
+          check(() => {
+            const result = secondRegistry.get(second.rows)
+            expect(AsyncResult.isFailure(result)).toBe(true)
+            if (!AsyncResult.isFailure(result)) return
+            expect(result.cause.reasons.some(Cause.isDieReason)).toBe(false)
+            const error = Cause.findErrorOption(result.cause)
+            expect(error._tag).toBe("Some")
+            if (error._tag === "Some") {
+              expect(Schema.is(ProjectionReadError)(error.value)).toBe(true)
+              expect(error.value).toMatchObject({
+                _tag: "ProjectionRepairRequired",
+                reason: "materialization",
+              })
+            }
+            const squashed = Cause.squash(result.cause)
+            expect(Schema.is(ProjectionReadError)(squashed)).toBe(true)
+            expect(squashed).toMatchObject({
+              _tag: "ProjectionRepairRequired",
+              reason: "materialization",
+            })
+          }),
         )
       }),
   )

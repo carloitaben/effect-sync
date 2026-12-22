@@ -6,6 +6,7 @@ import * as Y from "yjs"
 import * as Definition from "../replication/Definition.ts"
 import * as Model from "../replication/Model.ts"
 import * as Mutation from "../replication/Mutation.ts"
+import { ProjectionReadError } from "../replication/projection/ProjectionErrors.ts"
 import * as Query from "../replication/Query.ts"
 import { prefixedStore } from "../replication/ReplicaDescriptor.ts"
 import { Outfit } from "./Outfit.ts"
@@ -96,19 +97,23 @@ export const UpdateCharacterDocument = Mutation.make(
 
 export const ReadCharacter = Query.make("ReadCharacter", {
   success: Schema.Option(CharacterModel.schema),
+  error: ProjectionReadError,
 })
 
 export const ReadCharacterInitialized = Query.make("ReadCharacterInitialized", {
   success: Schema.Boolean,
+  error: ProjectionReadError,
 })
 
 export const ReadOutfit = Query.make("ReadOutfit", {
   payload: OutfitModel.key,
   success: Schema.UndefinedOr(OutfitModel.schema),
+  error: ProjectionReadError,
 })
 
 export const ListOutfits = Query.make("ListOutfits", {
   success: Schema.Array(OutfitModel.schema),
+  error: ProjectionReadError,
 })
 
 export const CharacterDefinition = Definition.make({

@@ -64,14 +64,7 @@ export const layer = Layer.merge(
   ReadBookmarks.toLayer(
     Effect.map(
       BookmarkProjection.get,
-      (projection) => () =>
-        projection.all.pipe(
-          // `ReadBookmarks` has no error channel; a projection storage failure
-          // is a defect carrying the explicit ProjectionError so the Atom is a
-          // visible failure rather than stale/empty healthy rows.
-          Effect.orDie,
-          Effect.map(toBookmarks),
-        ),
+      (projection) => () => projection.all.pipe(Effect.map(toBookmarks)),
     ),
   ),
 )

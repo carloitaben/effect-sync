@@ -67,14 +67,7 @@ export const layer = Layer.merge(
   ReadPreferences.toLayer(
     Effect.map(
       PreferenceProjection.get,
-      (projection) => () =>
-        projection.all.pipe(
-          // `ReadPreferences` has no error channel; a projection storage failure
-          // is a defect carrying the explicit ProjectionError so the Atom is a
-          // visible failure rather than stale/empty healthy defaults.
-          Effect.orDie,
-          Effect.map(preferenceValuesOf),
-        ),
+      (projection) => () => projection.all.pipe(Effect.map(preferenceValuesOf)),
     ),
   ),
 )

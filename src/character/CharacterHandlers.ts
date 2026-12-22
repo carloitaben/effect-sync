@@ -189,7 +189,7 @@ const readCharacterPersistent = ReadCharacter.toLayer(
     const local = yield* Local
     return () =>
       Effect.gen(function* () {
-        const rows = yield* projection.all.pipe(Effect.orDie)
+        const rows = yield* projection.all
         const seed = yield* SubscriptionRef.get(local.seed)
         return characterFrom(characterPresenceOf(rows), seed)
       })
@@ -202,7 +202,7 @@ const readCharacterInitializedPersistent = ReadCharacterInitialized.toLayer(
     const local = yield* Local
     return () =>
       Effect.gen(function* () {
-        const rows = yield* projection.all.pipe(Effect.orDie)
+        const rows = yield* projection.all
         const seed = yield* SubscriptionRef.get(local.seed)
         return (
           resolveCharacter(
@@ -219,7 +219,6 @@ const readOutfitPersistent = ReadOutfit.toLayer(
     const projection = yield* CharacterProjection.get
     return ({ payload }) =>
       projection.all.pipe(
-        Effect.orDie,
         Effect.map((rows) =>
           outfitsOf(rows).find(
             (outfit) => OutfitRow.keyOf(outfit) === OutfitRow.keyOf(payload),
@@ -232,11 +231,7 @@ const readOutfitPersistent = ReadOutfit.toLayer(
 const listOutfitsPersistent = ListOutfits.toLayer(
   Effect.gen(function* () {
     const projection = yield* CharacterProjection.get
-    return () =>
-      projection.all.pipe(
-        Effect.orDie,
-        Effect.map((rows) => outfitsOf(rows)),
-      )
+    return () => projection.all.pipe(Effect.map((rows) => outfitsOf(rows)))
   }),
 )
 

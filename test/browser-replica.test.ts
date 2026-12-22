@@ -28,6 +28,7 @@ import * as BrowserReplica from "../src/replication/BrowserReplica.ts"
 import * as Definition from "../src/replication/Definition.ts"
 import { replayOnly } from "../src/replication/JournalReplay.ts"
 import * as Mutation from "../src/replication/Mutation.ts"
+import type { ProjectionReadError } from "../src/replication/projection/ProjectionErrors.ts"
 import * as Query from "../src/replication/Query.ts"
 import * as Replica from "../src/replication/Replica.ts"
 import * as ReplicaAtom from "../src/replication/ReplicaAtom.ts"
@@ -112,6 +113,7 @@ const checkGraphTypes = () => {
         | BuildError
         | BrowserReplica.UnknownSpace
         | BrowserReplica.UnknownOperation
+        | ProjectionReadError
         | Cause.NoSuchElementError
       >
     >

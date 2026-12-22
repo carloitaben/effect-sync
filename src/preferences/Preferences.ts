@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema"
 import * as Definition from "../replication/Definition.ts"
 import * as Model from "../replication/Model.ts"
 import * as Mutation from "../replication/Mutation.ts"
+import { ProjectionReadError } from "../replication/projection/ProjectionErrors.ts"
 import * as Query from "../replication/Query.ts"
 import { prefixedStore } from "../replication/ReplicaDescriptor.ts"
 
@@ -49,6 +50,7 @@ export const WritePreference = Mutation.make(UserPreferenceAssignment.tag, {
 
 export const ReadPreferences = Query.make("ReadPreferences", {
   success: PreferenceValues,
+  error: ProjectionReadError,
 })
 
 export const PreferencesDefinition = Definition.make({
